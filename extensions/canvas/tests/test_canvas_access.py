@@ -1,23 +1,26 @@
-"""Exercise authorization failures, cross-course leaks and the write boundary."""
-import http.client
+"""Exercise authorization failures, cross-course leaks and the write boundary.
+
+No network: every Canvas response is a Mock.
+"""
 import json
 import pathlib
 import sqlite3
+import sys
 import tempfile
-import threading
 import unittest
 from unittest.mock import Mock, patch
 
-import requests
-from herald import db
-from canvas_access.auth import AuthRequired, CanvasError, TokenStore
-from canvas_access.client import Client
-from canvas_access.files import prepare_file, submit, upload
-from canvas_access.login import decode_qr, handler
-from canvas_access.sync import collect_api, collect_news, require_login
+_EXT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_EXT.parents[1] / "lib"))
+sys.path.insert(0, str(_EXT / "lib"))
+
+from herald import db  # noqa: E402
+from canvas_access.auth import AuthRequired, CanvasError, PersonalToken, base_url  # noqa: E402
+from canvas_access.client import Client  # noqa: E402
+from canvas_access.files import prepare_file, submit, upload  # noqa: E402
+from canvas_access.sync import collect_api, collect_news  # noqa: E402
 
 BASE = "https://school.instructure.com"
-QR = "https://sso.canvaslms.com/canvas/login?domain=school.instructure.com&code=test-code"
 RESTRICTED = {"id": 132, "name": "Object-Oriented Programming II", "course_code": "202608-CMSC132-0101", "default_view": "wiki"}
 NORMAL = {"id": 120, "name": "FIRE120", "course_code": "FIRE120", "default_view": "syllabus"}
 POISON = "CMSC132 COURSE CONTENT MUST NEVER BE STORED"
@@ -49,71 +52,57 @@ def tearDownModule():
 
 
 class AuthTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.session = Mock()
-        self.tokens = TokenStore(self.tmp.name, BASE, session=self.session, clock=lambda: 1000)
+    """A personal access token: read from secrets, never refreshed, and a
+    rejection of the token we hold is final."""
 
-    def seed(self, **overrides):
-        record = {"base_url": BASE, "client_id": "test-id", "client_secret": "test-client-secret",
-                  "access_token": "test-access", "refresh_token": "test-refresh", "expires_at": 2000}
-        self.tokens.save(record | overrides)
+    def secret(self, value):
+        return patch("canvas_access.auth.config.secret",
+                     side_effect=lambda key, default=None: value if key == "canvas.token" else default)
 
-    def test_qr_connection_never_persists_one_time_code(self):
-        self.session.request.side_effect = [response({"authorized": True, "client_id": "test-id", "client_secret": "test-client-secret", "base_url": BASE + "/"}),
-                                             response({"access_token": "test-access", "refresh_token": "test-refresh", "expires_in": 3600})]
-        self.assertEqual(self.tokens.connect(QR), {"connected": True})
-        stored = pathlib.Path(self.tmp.name, "oauth.json")
-        self.assertNotIn("test-code", stored.read_text())
-        self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(pathlib.Path(self.tmp.name).stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.tokens.read()["expires_at"], 4600)
+    def test_token_comes_from_the_secret(self):
+        with self.secret("test-token"):
+            self.assertEqual(PersonalToken(BASE).access_token(), "test-token")
 
-    def test_refresh_preserves_refresh_token_when_server_omits_it(self):
-        self.seed(expires_at=999)
-        self.session.request.return_value = response({"access_token": "test-new", "expires_in": 3600})
-        self.assertEqual(self.tokens.access_token(), "test-new")
-        self.assertEqual(self.tokens.read()["refresh_token"], "test-refresh")
-        self.assertEqual(self.session.request.call_args.kwargs["data"]["grant_type"], "refresh_token")
+    def test_missing_token_says_how_to_make_one(self):
+        with self.secret(None), self.assertRaisesRegex(AuthRequired, "New Access Token"):
+            PersonalToken(BASE).access_token()
 
-    def test_concurrent_refresh_already_completed_avoids_second_grant(self):
-        self.seed(access_token="new-test-access")
-        self.assertEqual(self.tokens.access_token(rejected="old-test-access"), "new-test-access")
-        self.session.request.assert_not_called()
+    def test_rejected_token_is_final_not_retried(self):
+        with self.secret("test-token"), self.assertRaisesRegex(AuthRequired, "rejected"):
+            PersonalToken(BASE).access_token(rejected="test-token")
 
-    def test_revocation_is_actionable_without_response_body(self):
-        self.seed(expires_at=0)
-        self.session.request.return_value = response({"secret": "sensitive-response"}, 400)
-        with self.assertRaisesRegex(AuthRequired, "revoked"):
-            self.tokens.access_token()
+    def test_a_newer_token_than_the_rejected_one_is_used(self):
+        with self.secret("test-new"):
+            self.assertEqual(PersonalToken(BASE).access_token(rejected="test-old"), "test-new")
 
-    def test_missing_and_wrong_institution(self):
-        with self.assertRaises(AuthRequired):
-            self.tokens.access_token()
-        self.seed(base_url="https://different.instructure.com")
-        with self.assertRaises(AuthRequired):
-            self.tokens.access_token()
+    def test_base_url_defaults_to_umd_and_must_be_a_bare_https_origin(self):
+        with patch("canvas_access.auth.config.get", return_value=None):
+            self.assertEqual(base_url(), "https://umd.instructure.com")
+        for bad in ("http://school.instructure.com", "https://user:pw@school.instructure.com",
+                    "https://school.instructure.com/courses", "https://school.instructure.com:8443"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                PersonalToken(bad)
 
-    def test_invalid_qr_never_contacts_discovery(self):
-        for value in (QR.replace("school.instructure", "other.instructure"), QR.replace("sso.canvaslms.com", "evil.example"),
-                      QR + "&code=duplicate", "https://sso.canvaslms.com/canvas/login?code=123"):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                self.tokens.connect(value)
-        self.session.request.assert_not_called()
+    def test_rejected_token_on_a_live_request_raises_without_the_token(self):
+        session = Mock()
+        session.request.return_value = response({"errors": "test-token"}, 401)
+        with self.secret("test-token"):
+            client = Client(PersonalToken(BASE), session=session, sleep=lambda _: None)
+            with self.assertRaises(AuthRequired) as caught:
+                client._request("GET", "/api/v1/users/self")
+        self.assertNotIn("test-token", str(caught.exception))
+        self.assertEqual(session.request.call_count, 1)
+        self.assertEqual(session.request.call_args.kwargs["headers"]["Authorization"], "Bearer test-token")
 
-    def test_discovery_cannot_change_token_destination(self):
-        self.session.request.return_value = response({"authorized": True, "client_id": "test-id", "client_secret": "test-secret", "base_url": "https://evil.example"})
-        with self.assertRaises(CanvasError):
-            self.tokens.connect(QR)
-        self.assertEqual(self.session.request.call_count, 1)
-
-    def test_network_error_does_not_expose_token_request(self):
-        self.seed(expires_at=0)
-        self.session.request.side_effect = requests.RequestException("test-refresh test-client-secret")
-        with self.assertRaises(CanvasError) as caught:
-            self.tokens.access_token()
-        self.assertNotIn("test-refresh", str(caught.exception))
+    def test_network_error_does_not_expose_the_token(self):
+        import requests
+        session = Mock()
+        session.request.side_effect = requests.RequestException("Bearer test-token")
+        with self.secret("test-token"):
+            client = Client(PersonalToken(BASE), session=session)
+            with self.assertRaises(CanvasError) as caught:
+                client._request("GET", "/api/v1/users/self")
+        self.assertNotIn("test-token", str(caught.exception))
 
 
 class ClientTests(unittest.TestCase):
@@ -232,7 +221,7 @@ class CollectionTests(unittest.TestCase):
         db.put_fact(self.con, "canvas", "course", external_id="132", data=RESTRICTED)
         client = Mock()
         client.news_signature.return_value = {"hash": "first", "updated_at": "now", "url": BASE + "/courses/132"}
-        with patch("canvas_access.sync.notify.tell", return_value=True) as tell:
+        with patch("canvas_access.sync.notify.push", return_value=True) as tell:
             collect_news(self.con, client)
             tell.assert_not_called()
             client.news_signature.return_value["hash"] = "second"
@@ -246,7 +235,7 @@ class CollectionTests(unittest.TestCase):
         client.news_signature.return_value = {"hash": "a", "url": BASE}
         collect_news(self.con, client)
         client.news_signature.return_value = {"hash": "b", "url": BASE}
-        with patch("canvas_access.sync.notify.tell", side_effect=[False, True]) as tell:
+        with patch("canvas_access.sync.notify.push", side_effect=[False, True]) as tell:
             self.assertEqual(collect_news(self.con, client)["news_changes"], 0)
             self.assertEqual(collect_news(self.con, client)["news_changes"], 1)
             self.assertEqual(tell.call_count, 2)
@@ -254,7 +243,7 @@ class CollectionTests(unittest.TestCase):
     def test_revoked_auth_notifies_once_without_deleting_existing_facts(self):
         client = Mock()
         client.catalog.side_effect = AuthRequired("revoked")
-        with patch("canvas_access.sync.notify.tell", return_value=True) as tell:
+        with patch("canvas_access.sync.notify.push", return_value=True) as tell:
             collect_api(self.con, client)
             collect_api(self.con, client)
             tell.assert_called_once()
@@ -277,10 +266,6 @@ class FileTests(unittest.TestCase):
                 client._request.assert_not_called()
                 client.write.assert_not_called()
 
-    def test_invalid_image_has_safe_error(self):
-        with self.assertRaises(ValueError):
-            decode_qr(b"not an image")
-
     def test_storage_request_has_no_bearer_and_changed_origin_is_refused(self):
         client = Mock(base=BASE)
         client._request.return_value = ({"upload_url": BASE + "/upload", "upload_params": {"key": "test-upload-key"}}, None)
@@ -295,49 +280,6 @@ class FileTests(unittest.TestCase):
         with patch("canvas_access.files.red.acting", return_value=1), self.assertRaises(CanvasError):
             upload(client, "120", "1", file, b"work")
         client.session.request.assert_not_called()
-
-
-class LoginPageTests(unittest.TestCase):
-    def test_tailnet_identity_origin_and_csrf_then_exact_code_exchange(self):
-        from http.server import HTTPServer
-        store = Mock()
-        settings = {"canvas.login_users": ["test-user"], "canvas.login_url": "https://private.ts.net:8447"}
-        with patch("canvas_access.login.config.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            server = HTTPServer(("127.0.0.1", 0), handler(store))
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                def call(method, path, headers, body=None):
-                    con = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
-                    try:
-                        con.request(method, path, body=body, headers=headers)
-                        res = con.getresponse()
-                        return res.status, res.read().decode()
-                    finally:
-                        con.close()
-                headers = {"Host": "private.ts.net:8447", "Tailscale-User-Login": "test-user"}
-                self.assertEqual(call("GET", "/", {"Host": "private.ts.net:8447"})[0], 403)
-                self.assertEqual(call("POST", "/connect", headers, b"invalid")[0], 403)
-                code, page = call("GET", "/", headers)
-                self.assertEqual(code, 200)
-                import re
-                token = re.search(r'name="csrf" value="([^"]+)"', page)[1]
-                def multipart(token):
-                    return (f'--test-boundary\r\nContent-Disposition: form-data; name="csrf"\r\n\r\n{token}\r\n'
-                            f'--test-boundary\r\nContent-Disposition: form-data; name="qr_url"\r\n\r\n{QR}\r\n--test-boundary--\r\n').encode()
-                post_headers = headers | {"Origin": "https://private.ts.net:8447", "Content-Type": "multipart/form-data; boundary=test-boundary"}
-                for origin in ("null", "https://evil.example"):
-                    self.assertEqual(call("POST", "/connect", post_headers | {"Origin": origin}, multipart(token))[0], 403)
-                store.connect.assert_not_called()
-                self.assertEqual(call("POST", "/connect", post_headers, multipart("incorrect"))[0], 400)
-                store.connect.assert_not_called()
-                self.assertEqual(call("POST", "/connect", post_headers, multipart(token))[0], 200)
-                store.connect.assert_called_once_with(QR)
-                self.assertTrue(server.connected)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=3)
 
 
 if __name__ == "__main__":

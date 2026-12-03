@@ -23,9 +23,9 @@ def render(p):
         lines += ["Course: " + client.course(match[1])["name"]]
     lines += ["", json.dumps(p["data"], indent=2, ensure_ascii=False)]
     text = "\n".join(lines)
-    # Telegram's limit must never silently truncate an approval's exact body.
+    # A chat message's limit must never silently truncate an approval's exact body.
     if len(text.encode("utf-16-le")) // 2 > 3500:
-        raise ValueError("This payload exceeds a complete Telegram approval; shorten it")
+        raise ValueError("This payload is too long for one approval message; shorten it")
     return text
 
 
@@ -52,7 +52,7 @@ def render_submit(p):
         lines.append(p.get("text") or p["url"])
     text = "\n".join(lines)
     if len(text.encode("utf-16-le")) // 2 > 3500:
-        raise ValueError("This submission exceeds a complete Telegram approval; shorten it")
+        raise ValueError("This submission is too long for one approval message; shorten it")
     return text
 
 

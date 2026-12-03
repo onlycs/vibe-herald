@@ -8,8 +8,7 @@ from urllib.parse import urlsplit
 
 import requests
 from herald import config, red
-from .auth import AuthRequired, CanvasError, TokenStore, checked_json, http
-from .session import SessionStore
+from .auth import AuthRequired, CanvasError, PersonalToken, checked_json, http
 
 
 COURSE_FIELDS = ("id", "name", "course_code", "workflow_state", "default_view", "enrollments", "html_url")
@@ -65,35 +64,13 @@ def canonical(path):
 
 class Client:
     def __init__(self, tokens=None, session=None, sleep=time.sleep):
-        self.tokens = tokens or SessionStore()
+        self.tokens = tokens or PersonalToken()
         self.base = self.tokens.base
         self.session = session or requests.Session()
         self.sleep = sleep
         self.courses = None
 
     def _request(self, method, path, *, params=None, data=None):
-        if isinstance(self.tokens, SessionStore):
-            try:
-                response = self.tokens.request(method, path, params=params, json=data)
-            except AuthRequired:
-                if method != "GET":
-                    raise  # Never replay an approved write automatically.
-                from .browser import login
-                login(self.tokens, lifetime=45)
-                response = self.tokens.request(method, path, params=params)
-            if method == "GET":
-                for _ in range(2):
-                    if response.status_code != 429:
-                        break
-                    try:
-                        delay = min(max(float(response.headers.get("Retry-After", "2")), 1), 20)
-                    except ValueError:
-                        delay = 2
-                    self.sleep(delay)
-                    response = self.tokens.request(method, path, params=params)
-            if response.status_code == 204:
-                return None, response
-            return checked_json(response), response
         token = self.tokens.access_token()
         url = self.base + path
         response = http(self.session, method, url, params=params, json=data,

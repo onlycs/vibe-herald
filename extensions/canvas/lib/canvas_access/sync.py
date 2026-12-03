@@ -18,7 +18,12 @@ def require_login(con):
     prior = json.loads(row[0]) if row else {}
     told = prior.get("login_notified", False)
     if not told:
-        told = notify.tell("Canvas needs you to reconnect", "Your Canvas authorization expired or was revoked. Ask for the private Canvas login page.")
+        # notify.push returns whether it landed, so a failed delivery is
+        # tried again on the next run rather than recorded as told.
+        told = notify.push("Canvas needs a new access token",
+                           "Canvas rejected Herald's access token, or none is stored. "
+                           "Create one in Canvas (Account > Settings > Approved Integrations > "
+                           "New Access Token) and ask Herald for the secret page for canvas.token.")
     status(con, connected=False, login_required=True, login_notified=bool(told))
     return {"login_required": 1}
 
@@ -88,7 +93,7 @@ def collect_news(con, client=None):
             return require_login(con)
         if old and old.get("hash") != signature["hash"]:
             label = course.get("course_code") or course.get("name") or "A restricted course"
-            if not notify.tell(f"{label} News changed", f"Your {label} News page was updated.\n{signature['url']}"):
+            if not notify.push(f"{label} News changed", f"Your {label} News page was updated.\n{signature['url']}"):
                 continue  # Keep the old signature so the next run retries delivery.
             changed += 1
         db.put_fact(con, "canvas", "status", external_id=key, ts=db.now(),

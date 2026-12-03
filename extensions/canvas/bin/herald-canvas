@@ -1,21 +1,24 @@
 #!/usr/bin/env python
-"""Read Canvas and request approved actions without exposing OAuth credentials."""
+"""Read Canvas and request approved actions, without ever printing the access token."""
 import argparse, json, os, pathlib, shutil, sys
 _EXT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_EXT / "lib"))
-_root = os.environ.get("HERALD_ROOT") or str(pathlib.Path(shutil.which("herald")).resolve().parents[1])
-sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
+_root = os.environ.get("HERALD_ROOT")
+if not _root and (_herald := shutil.which("herald")):
+    _root = str(pathlib.Path(_herald).resolve().parents[1])
+if _root:
+    sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
 from herald import config, db, red
-from canvas_access.auth import AuthRequired, CanvasError
+from canvas_access.auth import AuthRequired, CanvasError, base_url
 from canvas_access.client import Client
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("login", help="Open the private browser login view for 15 minutes")
-    sub.add_parser("keepalive", help="Renew your browser session, with silent SSO recovery")
-    sub.add_parser("status", help="Connection state without displaying credentials")
+    status = sub.add_parser("status", help="Connection state without displaying credentials")
+    status.add_argument("--live", action="store_true",
+                        help="also ask Canvas who the token belongs to")
     sub.add_parser("courses")
     get = sub.add_parser("get")
     get.add_argument("path")
@@ -37,21 +40,16 @@ def main():
     submit.add_argument("--show", action="store_true")
     args = parser.parse_args()
     try:
-        if args.command == "login":
-            from canvas_access.session_login import serve
-            serve()
-            return 0
-        if args.command == "keepalive":
-            from canvas_access.browser import keepalive
-            value = keepalive()
-            print(json.dumps(value))
-            return 0
         if args.command == "status":
             with db.session() as con:
                 row = con.execute("SELECT data FROM facts WHERE source='canvas' AND kind='status' AND external_id='api'").fetchone()
-            saved = (pathlib.Path(config.get("canvas.auth_dir")) / "session.json").exists()
-            value = json.loads(row[0]) if row else {"connected": False, "awaiting_first_login": not saved}
-            value["authorization_saved"] = saved
+            saved = bool(config.secret("canvas.token"))
+            value = json.loads(row[0]) if row else {"connected": False, "awaiting_first_sync": True}
+            value["token_stored"] = saved
+            value["base_url"] = base_url()
+            if args.live:
+                me = Client().get("/api/v1/users/self")
+                value["token_user"] = me.get("name")
         elif args.command == "courses":
             value = Client().catalog()
         elif args.command == "get":

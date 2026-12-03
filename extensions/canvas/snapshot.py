@@ -7,7 +7,7 @@ def section(con, ctx):
         return None
     state = json.loads(status[0])
     if state.get("login_required"):
-        return "## Canvas\nYour Canvas authorization needs reconnecting."
+        return "## Canvas\nCanvas needs a new access token (`herald secret request canvas.token`)."
     lines = ["## Canvas", "Last successful sync: " + state.get("last_sync", "unknown")]
     for row in con.execute("SELECT id,title,ts,data FROM facts WHERE source='canvas' AND kind='announcement' AND substr(ts,1,10)>=? ORDER BY ts DESC LIMIT 8", (ctx.today.isoformat(),)):
         data = json.loads(row["data"])

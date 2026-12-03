@@ -1,17 +1,32 @@
-"""OAuth grants and refreshes, isolated from ordinary Canvas writes."""
+"""Canvas authorization: a personal access token, and the HTTP helpers that
+keep response bodies and credentials out of every error message.
+
+Upstream logged in through a real browser on the server (a noVNC page on the
+tailnet, a keepalive timer renewing cookies every ten minutes), with a QR
+mobile-OAuth path beside it. Neither fits a container: there is no display,
+no Tailscale serve, and nobody to finish Duo on a timer. A personal access
+token is what Canvas offers for exactly this, so it is the only path here:
+
+    Canvas > Account > Settings > Approved Integrations > + New Access Token
+
+stored as the secret `canvas.token` and sent as `Authorization: Bearer`.
+It lasts until its expiry date (or forever, if none is set), and when Canvas
+rejects it the collectors say so once and stop, rather than retrying a dead
+credential every half hour.
+"""
 from __future__ import annotations
 
-from contextlib import contextmanager
-import fcntl
 import json
-import os
-from pathlib import Path
-import tempfile
-import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 from herald import config
+
+#: UMD's Canvas ("ELMS"). `canvas.base_url` overrides it.
+DEFAULT_BASE = "https://umd.instructure.com"
+
+NEW_TOKEN = ("create one in Canvas (Account > Settings > Approved Integrations > "
+             "New Access Token) and store it with `herald secret request canvas.token`")
 
 
 class AuthRequired(RuntimeError):
@@ -31,6 +46,10 @@ def origin(value):
     return f"https://{p.hostname.lower()}"
 
 
+def base_url():
+    return origin(config.get("canvas.base_url") or DEFAULT_BASE)
+
+
 def checked_json(response, *, auth=False):
     # Neither a response body nor a requests exception is safe to log here.
     if response.status_code in (400, 401) and auth:
@@ -40,7 +59,7 @@ def checked_json(response, *, auth=False):
     try:
         return response.json()
     except ValueError:
-        # Cookie-authenticated API responses carry Canvas's JSON guard.
+        # Some API responses carry Canvas's JSON guard.
         try:
             text = response.text
             if not text.startswith("while(1);"):
@@ -57,97 +76,22 @@ def http(session, method, url, **kwargs):
         raise CanvasError("Canvas network request failed") from None
 
 
-class TokenStore:
-    def __init__(self, directory=None, base_url=None, session=None, clock=time.time):
-        self.directory = Path(directory or config.get("canvas.auth_dir") or config.HOME / "canvas")
-        self.base = origin(base_url or config.get("canvas.base_url"))
-        self.session = session or requests.Session()
-        self.clock = clock
+class PersonalToken:
+    """The token source `Client` asks before each request.
 
-    @contextmanager
-    def locked(self):
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.directory.chmod(0o700)
-        fd = os.open(self.directory / "oauth.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
+    `access_token(rejected=...)` is the interface the client uses to retry a
+    401 once. A personal token cannot be refreshed, so a rejection of the token
+    we hold is final: the user has to make a new one.
+    """
 
-    def read(self):
-        try:
-            record = json.loads((self.directory / "oauth.json").read_text())
-        except (OSError, ValueError):
-            raise AuthRequired("Canvas is not connected; open the private login page") from None
-        if record.get("base_url") != self.base:
-            raise AuthRequired("Canvas authorization belongs to a different institution")
-        return record
-
-    def save(self, record):
-        fd, tmp = tempfile.mkstemp(prefix="oauth-", dir=self.directory)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                json.dump(record, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, self.directory / "oauth.json")
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-
-    def grant(self, record, fields):
-        response = http(self.session, "POST", self.base + "/login/oauth2/token", data={
-            "client_id": record["client_id"], "client_secret": record["client_secret"],
-            **fields,
-            **({"redirect_uri": record["redirect_uri"]} if record.get("redirect_uri") else {}),
-        })
-        result = checked_json(response, auth=True)
-        if not result.get("access_token") or result.get("token_type", "bearer").lower() != "bearer":
-            raise CanvasError("Canvas did not issue a bearer token")
-        record.update(access_token=result["access_token"],
-                      expires_at=self.clock() + float(result.get("expires_in", 3600)),
-                      refresh_token=result.get("refresh_token", record.get("refresh_token")),
-                      user=result.get("user", record.get("user", {})))
-        if not record.get("refresh_token"):
-            raise CanvasError("Canvas did not issue a refresh token")
-        return record
-
-    def connect(self, qr_url):
-        # Accept the app's QR deep link; never trust its domain as a destination.
-        parsed = urlsplit(qr_url.strip())
-        query = parse_qs(parsed.query)
-        code = (query.get("code") or [None])[0]
-        domain = (query.get("domain") or [parsed.hostname])[0]
-        if (parsed.scheme != "https" or parsed.hostname != "sso.canvaslms.com" or
-                parsed.path != "/canvas/login" or parsed.username or parsed.password or parsed.port or
-                not code or not domain or len(query.get("code", [])) != 1 or len(query.get("domain", [])) != 1):
-            raise ValueError("Choose the QR for Mobile Login from your Canvas account")
-        if domain.lower().rstrip("/") != urlsplit(self.base).hostname:
-            raise ValueError("The QR belongs to a different Canvas institution")
-        if len(code) > 4096:
-            raise ValueError("Invalid Canvas login code")
-        with self.locked():
-            response = http(self.session, "GET", "https://sso.canvaslms.com/api/v1/mobile_verify.json",
-                            params={"domain": urlsplit(self.base).hostname},
-                            headers={"Accept": "application/json", "User-Agent": "Herald Canvas integration"})
-            mobile = checked_json(response)
-            if not mobile.get("authorized") or not mobile.get("client_id") or not mobile.get("client_secret"):
-                raise AuthRequired("Canvas mobile authorization is unavailable for this institution")
-            if origin(mobile.get("base_url", self.base)) != self.base:
-                raise CanvasError("Canvas mobile discovery returned a different institution")
-            record = {"base_url": self.base, "client_id": mobile["client_id"],
-                      "client_secret": mobile["client_secret"]}
-            self.save(self.grant(record, {"grant_type": "authorization_code", "code": code}))
-        return {"connected": True}
+    def __init__(self, base_url_=None, token=None):
+        self.base = origin(base_url_) if base_url_ else base_url()
+        self._token = token
 
     def access_token(self, rejected=None):
-        with self.locked():
-            record = self.read()
-            # A different process may already have refreshed the rejected token.
-            refresh = (self.clock() >= record.get("expires_at", 0) - 90 or
-                       rejected is not None and rejected == record.get("access_token"))
-            if refresh:
-                record = self.grant(record, {"grant_type": "refresh_token", "refresh_token": record["refresh_token"]})
-                self.save(record)
-            return record["access_token"]
+        token = self._token or config.secret("canvas.token")
+        if not token:
+            raise AuthRequired(f"Canvas has no access token: {NEW_TOKEN}")
+        if rejected is not None and rejected == token:
+            raise AuthRequired(f"Canvas rejected canvas.token (expired or revoked): {NEW_TOKEN}")
+        return token
