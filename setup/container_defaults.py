@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Make the bundled extensions this install runs by default real, at start.
+
+`config/defaults.json` turns canvas, umd, transit and purelymail on (and their
+capabilities), so `herald collect` and the supervisor see them with no step
+at all. Two things only happen when an extension is installed or enabled by
+hand, and a bundled one is never installed:
+
+1. the setting defaults its manifest declares (`canvas.base_url`,
+   `calendars.write.campus_event`, ...) are written into the user's
+   config.json, never over a value already there; and
+2. `extensions.sync()` links its skills where sessions load them and writes
+   a launcher for each of its commands (`herald-canvas`, `herald-transit`)
+   into `extensions.bin_dir` (default `~/.local/bin`).
+
+This does both, for every enabled extension. It is idempotent and cheap, so
+the container entrypoint runs it on every start, before the supervisor:
+
+    python setup/container_defaults.py
+
+It never fails the start: a problem is printed and it exits 0, because a
+missing launcher is not a reason for the whole agent to be down. It prints
+what each extension still needs (secrets and settings nobody has given it).
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from herald import config, extensions  # noqa: E402
+
+
+def main() -> int:
+    if not config.HOME.exists():
+        print(f"container defaults: {config.HOME} does not exist yet; skipped")
+        return 0
+    for ext in extensions.enabled():
+        try:
+            written = extensions.apply_defaults(ext)
+        except Exception as exc:  # noqa: BLE001 -- never block the start
+            print(f"container defaults: {ext.name}: could not write defaults: {exc}")
+            continue
+        if written:
+            print(f"container defaults: {ext.name}: set {', '.join(written)}")
+        needed = ext.settings_needed()
+        if needed:
+            print(f"container defaults: {ext.name} still needs "
+                  + ", ".join(f"{key} ({kind})" for key, kind in needed))
+    try:
+        report = extensions.sync()
+    except Exception as exc:  # noqa: BLE001
+        print(f"container defaults: extension sync failed: {exc}")
+        return 0
+    linked = report["commands_linked"] + report["skills_linked"]
+    if linked:
+        print(f"container defaults: linked {', '.join(linked)}")
+    for name in report["commands_skipped"]:
+        print(f"container defaults: {name} exists and is not Herald's; left alone")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

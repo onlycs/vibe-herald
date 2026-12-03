@@ -101,7 +101,21 @@
       "ignored": "Listed in calendars.ignore. The user has said it is not relevant to them: never surface it, never act on it, never treat it as evidence of anything. Outranks roles."
     }
   },
-  "capabilities": {},
+  "capabilities": {
+    "_comment": "vibe-herald is one person's install, so the bundled extensions' capabilities start on. A capability still reports itself off until its secrets and settings exist (`herald status`); set one to false in config.json to switch it off.",
+    "canvas_api": true,
+    "campus_events": true,
+    "mail_events": true,
+    "wmata": true,
+    "purelymail": true
+  },
+  "extensions": {
+    "_comment": "Bundled extensions this install runs. Upstream Herald ships every bundled extension off and leaves enablement to config.json; this fork is a single-user install, so these are on by default, and `herald ext disable <name>` (extensions.<name>.enabled false in config.json) still wins. setup/container_defaults.py writes their setting defaults and links their commands and skills.",
+    "canvas": {"enabled": true},
+    "umd": {"enabled": true},
+    "transit": {"enabled": true},
+    "purelymail": {"enabled": true}
+  },
   "google": {
     "credentials_dir": "~/.config/google-agent"
   },
