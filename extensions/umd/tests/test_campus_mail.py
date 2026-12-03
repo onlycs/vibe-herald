@@ -8,10 +8,16 @@ import sqlite3
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 _EXT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_EXT.parents[1] / "lib"))   # Herald's own lib/
 sys.path.insert(0, str(_EXT / "lib"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fakedoor  # noqa: E402
+from herald import extensions  # noqa: E402
 import umd_mail  # noqa: E402
+import umd_pim  # noqa: E402
 import umd_review  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -32,23 +38,38 @@ def _db():
     con.row_factory = sqlite3.Row
     con.execute("CREATE TABLE facts (id INTEGER PRIMARY KEY, source, kind, external_id,"
                 " ts, title, body, data, ingested_at, UNIQUE (source, kind, external_id))")
-    con.execute("INSERT INTO facts (source, kind, external_id, title) VALUES"
-                " ('gmail','label','Label_9','Maryland')")
     return con
 
 
-def _mail(con, mid, ts, subject, labels=("Label_9",), **extra):
+def _mail(con, mid, ts, subject, folder="Maryland", source="imapmail", **extra):
+    """A message fact as an IMAP collector writes it: the folder in data."""
     con.execute("INSERT INTO facts (source, kind, external_id, ts, title, body, data)"
-                " VALUES ('gmail','message',?,?,?,?,?)",
-                (mid, ts, subject, f"body of {subject}",
-                 json.dumps({"labels": list(labels), "from": "list@umd.edu", **extra})))
+                " VALUES (?,'message',?,?,?,?,?)",
+                (source, mid, ts, subject, f"body of {subject}",
+                 json.dumps({"folder": folder, "from": "list@umd.edu", **extra})))
+
+
+def setUpModule():
+    # Mail is read from every mail-role source; pin which those are so the
+    # tests do not depend on what this install has enabled.
+    global _sources, _door
+    _sources = mock.patch.object(extensions, "mail_sources",
+                                 return_value=("imapmail", "othermail"))
+    _sources.start()
+    _door = fakedoor.installed()
+    _door.__enter__()
+
+
+def tearDownModule():
+    _sources.stop()
+    _door.__exit__(None, None, None)
 
 
 class Unread(unittest.TestCase):
     def test_only_labelled_recent_unread_mail(self):
         con = _db()
         _mail(con, "a", "2026-11-03T12:00:00-05:00", "Digest")
-        _mail(con, "b", "2026-11-03T13:00:00-05:00", "Other", labels=("INBOX",))
+        _mail(con, "b", "2026-11-03T13:00:00-05:00", "Other", folder="INBOX")
         _mail(con, "c", "2026-10-01T12:00:00-04:00", "Too old")
         _mail(con, "d", "2026-11-03T14:00:00-05:00", "Trashed", in_trash=True)
         _mail(con, "e", "2026-11-03T15:00:00-05:00", "Already read")
@@ -56,6 +77,29 @@ class Unread(unittest.TestCase):
                     (umd_mail.SOURCE, umd_mail.READ, "e"))
         got = [m["id"] for m in umd_mail.unread(con, ["Maryland"], NOW)]
         self.assertEqual(got, ["a"])
+
+    def test_nested_folders_other_sources_and_label_shaped_sources(self):
+        con = _db()
+        _mail(con, "a", "2026-11-03T12:00:00-05:00", "Nested", folder="INBOX/Maryland")
+        _mail(con, "b", "2026-11-03T13:00:00-05:00", "Dotted", folder="INBOX.maryland")
+        _mail(con, "c", "2026-11-03T14:00:00-05:00", "Not mail", source="notmail")
+        con.execute("INSERT INTO facts (source, kind, external_id, title) VALUES"
+                    " ('othermail','label','L9','Maryland')")
+        _mail(con, "d", "2026-11-03T15:00:00-05:00", "Labelled", source="othermail",
+              folder="", labels=["L9"])
+        _mail(con, "e", "2026-11-03T16:00:00-05:00", "Elsewhere", folder="Marylander")
+        got = [m["id"] for m in umd_mail.unread(con, ["Maryland"], NOW)]
+        self.assertEqual(got, ["a", "b", "d"])
+
+    def test_folders_setting_falls_back_to_upstreams_labels_key(self):
+        values = {"umd.event_mail_labels": ["Maryland"]}
+        with mock.patch.object(umd_pim.config, "get",
+                               side_effect=lambda k, d=None: values.get(k, d)):
+            self.assertEqual(umd_pim.event_mail_folders(), ["Maryland"])
+        values["umd.event_mail_folders"] = ["Campus"]
+        with mock.patch.object(umd_pim.config, "get",
+                               side_effect=lambda k, d=None: values.get(k, d)):
+            self.assertEqual(umd_pim.event_mail_folders(), ["Campus"])
 
     def test_no_labels_reads_nothing(self):
         con = _db()

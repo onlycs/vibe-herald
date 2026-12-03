@@ -1,16 +1,21 @@
 {
   "name": "umd",
-  "description": "UMD campus events on a Google calendar of their own: TerpLink and CS department feeds, calendar.umd.edu, STAMP, Careers and the campus mail you label, with a model deciding once per event whether it belongs, by your own criteria.",
-  "version": "0.3.0",
-  "enabled": true,
-  "requires_capabilities": [
-    "google"
-  ],
+  "description": "UMD campus events on a calendar of their own: TerpLink and CS department feeds, calendar.umd.edu, college calendars, STAMP, Careers and the campus mail you file, with a model deciding once per event whether it belongs, by your own criteria.",
+  "version": "0.3.0+vibe.1",
+  "upstream": "https://github.com/benmross/herald-umd",
+  "enabled": false,
+  "requires_capabilities": [],
   "setup": [
     {
+      "key": "umd.contact_email",
+      "prompt": "Your UMD email, sent with every scrape so a campus webmaster can contact you instead of blocking you",
+      "example": "you@umd.edu"
+    },
+    {
       "key": "calendars.write.campus_event",
-      "prompt": "The name of the Google calendar campus events should go on. Create it first; Herald manages everything on it",
-      "default": "UMD Campus Events"
+      "prompt": "The name of the calendar campus events should go on. Create it first; Herald manages everything on it",
+      "default": "UMD Campus Events",
+      "required": false
     },
     {
       "key": "umd.review_criteria",
@@ -18,18 +23,13 @@
       "required": false
     },
     {
-      "key": "umd.event_mail_labels",
-      "prompt": "Gmail labels holding campus mail to read for events (listservs, department newsletters, club mail). Every message under them is read once and its events are judged like the scraped ones",
+      "key": "umd.event_mail_folders",
+      "prompt": "Mail folders holding campus mail to read for events (listservs, department newsletters, club mail). Every message filed there is read once and its events are judged like the scraped ones",
       "example": [
         "Maryland"
       ],
       "type": "list",
       "required": false
-    },
-    {
-      "key": "umd.contact_email",
-      "prompt": "Your UMD email, sent with every scrape so a campus webmaster can contact you instead of blocking you",
-      "example": "you@umd.edu"
     },
     {
       "key": "calendars.campus_events.window_days",
@@ -45,10 +45,17 @@
     }
   ],
   "steps": [
-    "Create a Google calendar with the name you chose (Google Calendar > Settings > Add calendar > Create new calendar). Herald writes to it and nothing else; you can hide it when you only want your own events.",
-    "Install the scrapers' packages into Herald's venv: ~/herald/venv/bin/pip install beautifulsoup4 lxml",
-    "If your criteria are long, they can live in your ledger instead: a section headed \"## Campus events calendar review\" in identity/preferences.md is read in place of umd.review_criteria.",
-    "Turn it on with herald ext enable umd, then herald services install for the review timer. The first scrape takes about a minute; the first review runs within six hours, or now with herald cycle campus_review."
+    "Create a calendar named UMD Campus Events (or the name you chose) in your Purelymail calendars. Herald writes to it and nothing else; you can hide it when you only want your own events.",
+    "Tell Herald what you want on it: umd.review_criteria, or a section headed \"## Campus events calendar review\" in identity/preferences.md, which is read in its place.",
+    "Optional: file campus mail (listservs, newsletters) into a folder with a mail rule, and name that folder in umd.event_mail_folders.",
+    "The first scrape runs on the next collector pass and takes about a minute; the review runs at 01:45, 07:45, 13:45 and 19:45, or now with herald cycle campus_review."
+  ],
+  "jobs": [
+    {
+      "name": "campus_review",
+      "command": "herald cycle campus_review",
+      "at": ["01:45", "07:45", "13:45", "19:45"]
+    }
   ],
   "provides_capabilities": [
     {
@@ -56,7 +63,6 @@
       "title": "UMD campus events",
       "summary": "Every event the university publishes, judged by your criteria, on a calendar of its own.",
       "settings": [
-        "calendars.write.campus_event",
         "umd.contact_email"
       ],
       "setup_hint": "herald ext setup umd"
@@ -64,9 +70,9 @@
     {
       "key": "mail_events",
       "title": "Events from campus mail",
-      "summary": "Events announced only by email, read out of the labels you choose and judged with the rest. Scout leaves event mail alone while this is on.",
+      "summary": "Events announced only by email, read out of the folders you choose and judged with the rest. Scout leaves event mail alone while this is on.",
       "settings": [
-        "umd.event_mail_labels"
+        "umd.event_mail_folders"
       ],
       "setup_hint": "herald ext setup umd"
     }

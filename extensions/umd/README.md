@@ -1,11 +1,16 @@
 # umd
 
-UMD campus events, on a Google calendar Herald
+> Vendored from https://github.com/benmross/herald-umd at commit
+> 4e377613d6829cf5c52345e9be9c803b294dccac, no license file upstream (the same
+> author's Herald is MIT), by Ben Ross. Adapted for this container (no
+> Google, no Telegram, no systemd): see "Changes from upstream" below.
+
+UMD campus events, on a calendar Herald
 keeps for you.
 
 Once a day it collects the central campus calendar, student organizations,
 college calendars, libraries, STAMP and Careers, and merges listings of the
-same event. It also reads the campus mail you label
+same event. It also reads the campus mail you file into the folders you name
 (listservs, department newsletters, club mail): each message once, in a
 session that must list the events in it or say why there are none, and those
 events join the scraped ones. A model then reads each new or changed
@@ -52,34 +57,67 @@ The Art Gallery calendar is covered by ARHU. RecWell coverage is the public
 intramural calendar, not its separate PDF group-fitness timetables or any
 registration portal. Those sources should not be claimed as collected.
 
-## Install
+## Deploy: what it needs
 
-Send your Herald this repository's URL and ask it to install it. It will ask
-you for the settings below and walk you through the steps. By hand:
+It is bundled with this Herald and on by default.
 
-```bash
-herald ext install https://github.com/benmross/herald-umd
-~/herald/venv/bin/pip install beautifulsoup4 lxml
-herald ext setup umd
-herald ext enable umd
-herald services install
-```
+| key | kind | needed | what |
+|---|---|---|---|
+| `umd.contact_email` | setting | yes | your UMD address, in the scrapers' User-Agent so a campus webmaster can reach you rather than block you |
+| `umd.review_criteria` | setting | yes, unless `identity/preferences.md` has a `## Campus events calendar review` section | what you want kept and dropped, in plain sentences |
+| `calendars.write.campus_event` | setting | no | the calendar's display name, default `UMD Campus Events`; create the calendar first (CalDAV, in Purelymail) |
+| `umd.event_mail_folders` | setting | no | IMAP folders whose mail is read for events (upstream's `umd.event_mail_labels` is still read if this is unset). Needs `capabilities.mail_events` on; while it is, scout leaves event mail alone |
+| `calendars.campus_events.window_days` | setting | no | how far ahead, default 365 |
+| `calendars.campus_events.review_model` | setting | no | the model that judges events; default is the install's own |
+| `calendars.campus_events.colors` | setting | no | colour ids for `social`, `academic`, `cancelled` |
+| `umd.sources` | setting | no | source overrides; `ics_sources` and `school_sites` merge over bundled entries; a school entry can set `enabled: false` |
+| `umd.extra_sources` | setting | no | paths to extra source modules, each with `collect(cfg, start, end, known_keys)` |
 
-It needs Herald's Google access (the `google` capability) and a calendar you
-created for it.
+No secrets of its own. Writing the calendar needs Herald's calendar write door
+(Purelymail CalDAV; see `lib/umd_pim.py`), and reading campus mail needs a
+mail-role source (the IMAP collector). Packages: `beautifulsoup4`, `lxml`,
+`icalendar`, `python-dateutil`, `requests` (all in `requirements.txt`).
 
-## Settings
+## What runs
 
-| key | what |
-|---|---|
-| `calendars.write.campus_event` | the calendar's name, default `UMD Campus Events` |
-| `umd.review_criteria` | what you want kept and dropped, in plain sentences. A `## Campus events calendar review` section in `identity/preferences.md` takes its place if present |
-| `umd.contact_email` | your UMD address, in the scrapers' User-Agent |
-| `umd.event_mail_labels` | optional: Gmail labels whose mail is read for events. Needs `capabilities.mail_events` on; while it is, scout leaves event mail alone |
-| `calendars.campus_events.window_days` | how far ahead, default 365 |
-| `calendars.campus_events.review_model` | the model that judges events |
-| `umd.sources` | optional source overrides; `ics_sources` and `school_sites` merge over bundled entries; a school entry can set `enabled: false` |
-| `umd.extra_sources` | optional: paths to extra source modules, each with `collect(cfg, start, end, known_keys)` |
+| what | when | how |
+|---|---|---|
+| `umd_events` collector | daily | Herald's shared collector timer (`CADENCE_MINUTES = 1440`) |
+| `campus_calendar` collector | every 6 hours, and after each review | shared collector timer (`CADENCE_MINUTES = 360`) |
+| `campus_review` cycle | 01:45, 07:45, 13:45, 19:45 (configured timezone) | manifest `jobs` entry, run by the container supervisor (launchd or a generated systemd timer elsewhere) |
+
+`herald cycle campus_review --dry-run` shows what would be judged;
+`python collectors/campus_calendar.py --dry-run` (or `--audit`) shows the
+calendar plan and writes nothing.
+
+## Changes from upstream
+
+- **No Google.** Every mail read and every calendar write is in one file,
+  `lib/umd_pim.py`, so retargeting is a one-file change:
+  - mail is read from Herald's `facts` table (`message` facts of every
+    mail-role source, matched by IMAP folder in `data.folder` or by label),
+    never from IMAP directly and never from Gmail;
+  - calendar writes go through Herald's single write door (assumed to be
+    `lib/herald/pimwrite.py`, with the calendar API `gwrite.py` has) and core
+    `calsync`, never direct HTTP. Until that door exists the calendar pass
+    reports "unavailable" and writes nothing; the review still judges.
+  - Each assumption is marked `TODO(pim-merge)`.
+  - `REQUIRES` no longer names `google`; `umd.event_mail_labels` became
+    `umd.event_mail_folders` (the old key is read as a fallback).
+- **No systemd.** The review timer became a manifest `jobs` entry, run by
+  whatever scheduler the platform has.
+- **No pinned engine.** The review used `engine="claude"`; it now uses the
+  install's default engine.
+- The calendar window default is 365 days everywhere (the collector's code
+  default was 14 while the manifest said 365).
+- After a review, the calendar pass is run as `$HERALD_ROOT/bin/herald`
+  rather than whatever `herald` is on `PATH`.
+- Tests use a fake calendar door (`tests/fakedoor.py`) and IMAP-shaped mail
+  facts; they need no network and import nothing of Google's.
+
+The CMNS college calendar is a public `.ics` that the college publishes on
+calendar.google.com; reading it is an anonymous HTTP GET like the other feeds,
+not a Google account.
 
 ## Being a good guest
 

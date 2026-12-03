@@ -8,14 +8,15 @@ were never extracted, and nothing recorded that the digest had been read and
 found empty. And events went on before the review saw them, so the review
 deleted a day later what scout had added (the user called it churn).
 
-So the campus review does both halves now. A message from one of
-`umd.event_mail_labels` is read once, in a session of its own, which must
+So the campus review does both halves now. A message filed in one of
+`umd.event_mail_folders` is read once, in a session of its own, which must
 account for every message: the events in it, or why there are none. Each
 event becomes a `campus_mail/event` fact, a listing like any scraped one, and
 reaches the calendar only through the same verdict as everything else.
 
-A message's reading is a `campus_mail/read` fact keyed by its Gmail id. It is
-never redone: mail does not change after it arrives.
+A message's reading is a `campus_mail/read` fact keyed by its mail fact's
+external id. It is never redone: mail does not change after it arrives.
+Upstream read Gmail labels; this reads mail facts through `umd_pim.py`.
 """
 
 from __future__ import annotations
@@ -40,35 +41,20 @@ SESSION_CHARS = 160_000
 MESSAGE_CHARS = 30_000
 
 
-def label_ids(con, labels: list[str]) -> set[str]:
-    if not labels:
-        return set()
-    marks = ",".join("?" for _ in labels)
-    return {r[0] for r in con.execute(
-        "SELECT external_id FROM facts WHERE source='gmail' AND kind='label'"
-        f" AND title IN ({marks})", labels)}
+def unread(con, folders: list[str], now: dt.datetime) -> list[dict]:
+    """Campus mail from the lookback window with no reading yet, oldest first.
 
-
-def unread(con, labels: list[str], now: dt.datetime) -> list[dict]:
-    """Labelled messages from the lookback window with no reading yet, oldest first."""
-    ids = label_ids(con, labels)
-    if not ids:
+    Which messages are campus mail, and where they are read from, is
+    `umd_pim.campus_mail`'s business: mail facts of every mail-role source,
+    filed under one of `folders`.
+    """
+    if not folders:
         return []
+    import umd_pim  # noqa: PLC0415
     done = {r[0] for r in con.execute(
         "SELECT external_id FROM facts WHERE source=? AND kind=?", (SOURCE, READ))}
-    since = (now - dt.timedelta(days=LOOKBACK_DAYS)).isoformat()
-    out = []
-    for r in con.execute("""SELECT external_id, ts, title, body, data FROM facts
-                            WHERE source='gmail' AND kind='message' AND ts >= ?
-                            ORDER BY ts""", (since,)):
-        if r["external_id"] in done:
-            continue
-        d = json.loads(r["data"] or "{}")
-        if d.get("in_trash") or d.get("in_spam") or not set(d.get("labels") or []) & ids:
-            continue
-        out.append({"id": r["external_id"], "ts": r["ts"], "subject": r["title"] or "",
-                    "from": d.get("from") or "", "body": r["body"] or ""})
-    return out
+    since = now - dt.timedelta(days=LOOKBACK_DAYS)
+    return [m for m in umd_pim.campus_mail(con, folders, since) if m["id"] not in done]
 
 
 def batches(messages: list[dict], text) -> list[list[dict]]:

@@ -6,6 +6,7 @@ import sys
 import unittest
 
 _EXT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_EXT.parents[1] / "lib"))   # Herald's own lib/
 sys.path.insert(0, str(_EXT / "lib"))
 _spec = importlib.util.spec_from_file_location("campus_review", _EXT / "cycles" / "campus_review.py")
 cr = importlib.util.module_from_spec(_spec)

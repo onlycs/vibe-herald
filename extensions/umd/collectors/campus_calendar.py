@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Keep the `UMD Campus Events` Google Calendar current, deterministically.
+"""Keep the `UMD Campus Events` calendar current, deterministically.
 
 This is the writing half of umd-calendar-sync, folded into Herald. The user's
 old service scraped UMD's event sites (`collectors/umd_events.py` still runs
@@ -13,9 +13,12 @@ the window is now a year, which is a bound on the API reads rather than a
 policy -- nothing on campus publishes further ahead than that.
 
 So this is a collector in the scaffolding sense (a cadence, failure streaks,
-one function) but it writes outward rather than inward. It is the only
-collector that does, and every write goes through `lib/herald/gwrite.py`,
-which records each one in the `actions` table for the morning digest.
+one function) but it writes outward rather than inward. Every write goes
+through Herald's single write door (reached only through `lib/umd_pim.py`,
+which isolates this extension's calendar and mail access so it can be
+retargeted in one file), and the door records each one in the `actions`
+table for the morning digest. Upstream wrote a Google calendar through
+gwrite; this install keeps its calendars on CalDAV.
 
 What it does each pass:
 
@@ -40,7 +43,7 @@ What it does each pass:
      de-duplicator folded into another, is removed, not greyed -- it was
      never cancelled, it is simply unwanted, and a calendar of false
      cancellations is worse than none. Only clean scraper-written events
-     nobody has edited qualify; see `gwrite.calendar_delete_synced`.
+     nobody has edited qualify; see calsync's `purge`.
   7. Events the campus review read out of campus mail (`campus_mail/event`,
      `mail:` keys, since 4 Nov 2026) are listings like the scraped ones and
      go through steps 1 to 6 the same way. Scout's older `email:` events are
@@ -72,20 +75,24 @@ if not _root and (_herald := shutil.which("herald")):
 if _root:
     sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
 
-from herald import calsync, collector, config, db, gwrite  # noqa: E402
+from herald import collector, config, db  # noqa: E402
 import umd_mail  # noqa: E402
+import umd_pim  # noqa: E402
 import umd_review  # noqa: E402
 
 NAME = "campus_calendar"
-REQUIRES = ('google', 'campus_events')
+# TODO(pim-merge): add the capability the pim branch defines for calendar
+# writes (upstream required 'google'), once it exists. Until then a missing
+# door is reported by `umd_pim.available()` and the pass is skipped.
+REQUIRES = ('campus_events',)
 # Four passes a day. The scrape behind it runs once a day; the extra passes
 # pick up anything the user edits by hand. The review runs this itself after
 # judging, so mail events do not wait for a pass.
 CADENCE_MINUTES = 360
 
 ACTOR = f"collector:{NAME}"
-CALENDAR_NAME = config.get("calendars.write.campus_event", "UMD Campus Events")
-WINDOW_DAYS = int(config.get("calendars.campus_events.window_days", 14) or 14)
+CALENDAR_NAME = umd_pim.calendar_name()
+WINDOW_DAYS = int(config.get("calendars.campus_events.window_days", 365) or 365)
 COLORS = {"social": "6", "academic": "9", "cancelled": "8"}
 COLORS.update(config.get("calendars.campus_events.colors", {}) or {})
 
@@ -189,7 +196,7 @@ def desired_events(con, lo: dt.datetime, hi: dt.datetime,
         if (d.get("status") or "confirmed") == "cancelled":
             cancelled.add(key)
             continue
-        body = gwrite.build_event(
+        body = umd_pim.build_event(
             summary=r["title"], start=r["ts"], end=d.get("end"),
             all_day=bool(d.get("all_day")), location=d.get("location") or "",
             description=_description(r, d), color_id=COLORS[_category(d)],
@@ -238,11 +245,11 @@ def _already_shown(con, live: list[dict], want: dict) -> dict[str, str]:
     Maryland Athletics calendar they keep shown. A dozen had come in through
     campus mail (`email:` keys) and sat beside the athletics feed's own copy.
     The calendars are `calendars.already_shown` in config; the matching is
-    `calsync.covered_elsewhere`. A wanted event is dropped before it is
+    core calsync's `covered_elsewhere`. A wanted event is dropped before it is
     created, and a copy already on the calendar is removed like any other
     event the review dropped, so a hand-edited one stays.
     """
-    shown = calsync.covered_elsewhere(con)
+    shown = umd_pim.covered_elsewhere(con)
     out: dict[str, str] = {}
     for key, body in list(want.items()):
         start = body["start"].get("dateTime") or body["start"].get("date")
@@ -271,11 +278,12 @@ def collect(con) -> dict:
     lo = dt.datetime.combine(today, dt.time.min, tzinfo=tz)
     hi = lo + dt.timedelta(days=WINDOW_DAYS)
 
-    cal_id = gwrite.calendar_id(CALENDAR_NAME)
-    if not cal_id:
-        raise RuntimeError(f"no calendar named {CALENDAR_NAME!r} on this account")
+    if why := umd_pim.available():
+        print(f"  {why}", file=sys.stderr)
+        return {"calendar_unavailable": 1}
+    cal_id = umd_pim.calendar_id(CALENDAR_NAME)
 
-    live = gwrite.calendar_window(cal_id, lo, hi)
+    live = umd_pim.calendar_window(cal_id, lo, hi)
     hold = umd_review.healthy(con, dt.datetime.now(tz))
     want, cancelled, ignored, held = desired_events(
         con, lo, hi, {e["syncKey"] for e in live if e["syncKey"]}, hold)
@@ -284,13 +292,13 @@ def collect(con) -> dict:
     if not hold:
         print("  campus review has not succeeded in 36h; unreviewed events go on",
               file=sys.stderr)
-    ops = calsync.plan(live, want, cancelled, VANISH_SOURCES, today, ignored)
+    ops = umd_pim.plan(live, want, cancelled, VANISH_SOURCES, today, ignored)
     # `--max-purges N` lifts the cap for one supervised pass, as when a new
     # rule has a backlog to clear (18 Oct 2026: about 600 recurring meetings).
     cap = MAX_PURGES_PER_PASS
     if "--max-purges" in sys.argv:
         cap = int(sys.argv[sys.argv.index("--max-purges") + 1])
-    ops = calsync.guard(ops, max_cancels=MAX_CANCELS_PER_PASS,
+    ops = umd_pim.guard(ops, max_cancels=MAX_CANCELS_PER_PASS,
                         max_purges=cap,
                         report=lambda m: print(f"  {m}", file=sys.stderr))
 
@@ -301,10 +309,10 @@ def collect(con) -> dict:
               f"{sum(1 for e in live if e['user_modified'])} hand-edited), "
               f"{len(cancelled)} cancelled at source, {len(ignored)} dropped or "
               f"duplicate, {held} held for review")
-        for line in calsync.describe(ops):
+        for line in umd_pim.describe(ops):
             print(f"  {line}")
 
-    counts = calsync.apply(
+    counts = umd_pim.apply(
         con, ops, actor=ACTOR, cal_id=cal_id, cal_name=CALENDAR_NAME,
         cancelled_color=COLORS["cancelled"], purgeable_prefixes=PURGEABLE_PREFIXES,
         dry_run=dry, report=lambda m: print(f"  {m}", file=sys.stderr))

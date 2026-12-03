@@ -21,7 +21,7 @@ campus mail (`campus_mail`, `mail:` keys, since 4 Nov 2026; see
 `lib/umd_mail.py`), and the older events scout wrote from mail (`email:` keys
 on the calendar), which until 18 Oct were never reviewed at all.
 
-Mail comes first in a run. Every message from `umd.event_mail_labels` that has
+Mail comes first in a run. Every message in `umd.event_mail_folders` that has
 not been read is put to a session that must answer for each one: the events in
 it, or why there are none. Those events become listings and are judged with
 the rest of their day, so nothing from mail reaches the calendar unjudged.
@@ -60,8 +60,9 @@ if not _root and (_herald := shutil.which("herald")):
 if _root:
     sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
 
-from herald import capabilities, config, db, gwrite, mailtext, notify, think  # noqa: E402
+from herald import capabilities, config, db, mailtext, notify, think  # noqa: E402
 import umd_mail  # noqa: E402
+import umd_pim  # noqa: E402
 import umd_review  # noqa: E402
 
 CYCLE = "campus_review"
@@ -69,7 +70,7 @@ LABEL = f"cycle:{CYCLE}"
 BATCH = 200
 WINDOW_DAYS = 365
 SECTION = "## Campus events calendar review"
-CALENDAR_NAME = config.get("calendars.write.campus_event", "UMD Campus Events")
+CALENDAR_NAME = umd_pim.calendar_name()
 
 SCHEMA = {
     "type": "object",
@@ -232,7 +233,9 @@ def read_mail(con, messages: list[dict], model: str | None,
     for mid, m in m_ids.items():
         parts.append(f"\n### [{mid}]\n{_mail_text(m)}")
     prompt = MAIL_INSTRUCTIONS + "\n" + "\n".join(parts) + "\n"
-    result = think.think(prompt, label=LABEL, engine="claude", model=model,
+    # No engine pinned (upstream said "claude"): the install's default
+    # engine judges, which here is the OpenCode one.
+    result = think.think(prompt, label=LABEL, model=model,
                          cwd=config.ROOT, json_schema=MAIL_SCHEMA, timeout=1500)
     if not result.ok:
         raise RuntimeError(result.error or "mail session failed")
@@ -431,7 +434,7 @@ def review(con, days: list[str], todo: list[dict], live: list[dict], facts: set[
             parts.append(_line(nid, e["title"], e["ts"], e["data"], e["body"]))
 
     prompt = f"{INSTRUCTIONS}\n## Criteria\n\n{rules}\n\n## Listings\n\n" + "\n".join(parts) + "\n"
-    result = think.think(prompt, label=LABEL, engine="claude", model=model,
+    result = think.think(prompt, label=LABEL, model=model,
                          cwd=config.ROOT, json_schema=SCHEMA, timeout=1500)
     if not result.ok:
         raise RuntimeError(result.error or "review session failed")
@@ -459,14 +462,16 @@ def main() -> int:
     con = db.connect()
     tz = config.tz()
     lo = dt.datetime.combine(dt.datetime.now(tz).date(), dt.time.min, tzinfo=tz)
-    cal_id = gwrite.calendar_id(CALENDAR_NAME)
-    if not cal_id:
-        raise RuntimeError(f"no calendar named {CALENDAR_NAME!r}")
+    # Without the calendar the review still judges, against no calendar
+    # context; the calendar pass applies the verdicts once it can write.
+    unavailable = umd_pim.available()
+    cal_id = None if unavailable else umd_pim.calendar_id(CALENDAR_NAME)
+    if unavailable:
+        print(f"{unavailable}; judging without the calendar's events", file=sys.stderr)
     model = config.get("calendars.campus_events.review_model", None)
     # The same switch scout checks, so exactly one of the two reads event mail.
-    labels = (list(config.get("umd.event_mail_labels", []) or [])
-              if capabilities.available("mail_events") else [])
-    mail = umd_mail.unread(con, labels, dt.datetime.now(tz)) if labels else []
+    folders = umd_pim.event_mail_folders() if capabilities.available("mail_events") else []
+    mail = umd_mail.unread(con, folders, dt.datetime.now(tz)) if folders else []
     mail_plan = umd_mail.batches(mail, _mail_text)
     print(f"{len(mail)} campus message(s) to read in {len(mail_plan)} session(s)")
     if mail and not dry:
@@ -480,7 +485,8 @@ def main() -> int:
             notify.push("Herald: campus mail reading failed", str(exc)[:300],
                         priority="default", tags="warning")
 
-    live = gwrite.calendar_window(cal_id, lo, lo + dt.timedelta(days=WINDOW_DAYS))
+    live = (umd_pim.calendar_window(cal_id, lo, lo + dt.timedelta(days=WINDOW_DAYS))
+            if cal_id else [])
     todo, facts = gather(con, live)
     plan = batches(todo, limit)
     queued = sum(1 for e in todo if (e["ts"] or "")[:10] in {d for b in plan for d in b})
@@ -508,7 +514,9 @@ def main() -> int:
     _mark_success(con)
 
     # Apply now, so kept events appear and dropped ones go in this pass.
-    subprocess.run(["herald", "collect", "campus_calendar"], cwd=str(config.ROOT))
+    if cal_id:
+        subprocess.run([str(config.ROOT / "bin" / "herald"), "collect", "campus_calendar"],
+                       cwd=str(config.ROOT))
     return 0
 
 

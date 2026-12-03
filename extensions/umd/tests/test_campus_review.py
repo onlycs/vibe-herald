@@ -9,7 +9,10 @@ import sys
 import unittest
 
 _EXT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_EXT.parents[1] / "lib"))   # Herald's own lib/
 sys.path.insert(0, str(_EXT / "lib"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fakedoor  # noqa: E402
 import umd_review  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -18,6 +21,17 @@ cc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cc)
 
 TS = "2026-10-20T19:00:00-04:00"
+
+
+def setUpModule():
+    # Event bodies are built by the calendar door; a fake one, offline.
+    global _door
+    _door = fakedoor.installed()
+    _door.__enter__()
+
+
+def tearDownModule():
+    _door.__exit__(None, None, None)
 
 
 def _db(events, verdicts):
