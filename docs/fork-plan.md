@@ -62,10 +62,17 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [ ] tests (mock IMAP/SMTP/DAV)
 
 ### 4. Bundled extensions canvas, umd, transit (branch: wip/ext)
-- [ ] vendored under `extensions/` with upstream attribution
-- [ ] no Google, no Telegram, no systemd; supervisor jobs
-- [ ] Canvas headless login (API token)
-- [ ] enabled by default for this install; keys documented
+- [x] vendored under `extensions/` with upstream attribution (f0d5d2a; each
+      README's header names the upstream commit, author and licence status)
+- [x] no Google, no Telegram, no systemd; supervisor jobs (manifest `jobs`,
+      89ecb8d; umd 0c8a479; transit 4c50e88)
+- [x] Canvas headless login (API token `canvas.token`, a4bca68)
+- [x] enabled by default for this install; keys documented (88c6e60,
+      04f829a; each extension README has a "Deploy: what it needs" table)
+- [ ] after wip/pim merges: resolve every `TODO(pim-merge)` in
+      `extensions/umd/lib/umd_pim.py` and `collectors/campus_calendar.py`
+- [ ] container entrypoint runs `python setup/container_defaults.py` before
+      `bin/herald-supervisor` (coordinator owns `docker/`)
 
 ### 5. Container image and CI (branch: main)
 - [ ] `docker/Dockerfile`: checkout + venv baked in, signal-cli, one volume
@@ -120,6 +127,52 @@ Keep it current: tick items as they land on `main`, add commit hashes.
    bubblewrap version.
 8. Root bot (`herald-rootd`) is dropped: no root in the container.
 
+### Extensions
+
+9. **Vendored, not installed.** canvas, umd and transit are copied into
+   `extensions/` (upstream `git archive`, no nested `.git`) rather than
+   `herald ext install`ed into `$HERALD_HOME`, so the image carries them and
+   `herald ext update` never fast-forwards over the container changes. None of
+   the three upstream repositories has a LICENSE file; the author's Herald is
+   MIT, and each README records that.
+10. **Enabled by default through `config/defaults.json`.** `extensions.<name>.enabled`
+    and `capabilities.<key>` for canvas, umd, transit and purelymail, because
+    `Extension.enabled` and `capabilities.enabled` already read the merged
+    config: no new code path, and the user's config.json still wins. Rejected:
+    a first-run config file the entrypoint seeds (a second source of truth that
+    only exists in the container). What a bundled extension never gets without
+    an install step (its manifest's setting defaults, launchers for its
+    commands, skill links) is done by `setup/container_defaults.py`, idempotent,
+    which the entrypoint runs at every start.
+11. **Extension jobs are a manifest field, not unit files.** `"jobs": [{"name",
+    "command", "every_minutes" | "at" | "keepalive"}]`. `setup/services.py`
+    adds them to the launchd table (which *is* the supervisor's table), and
+    renders `herald-ext-<ext>-<job>` service/timer units on systemd. Only umd
+    needed one (the campus review at 01:45/07:45/13:45/19:45); canvas's
+    keepalive/login units died with the browser login, and transit's schedule
+    rebuild was already a collector on the shared timer.
+12. **Canvas: personal access token only.** Upstream's noVNC-over-Tailscale
+    browser login with a ten-minute cookie keepalive, and its mobile-OAuth QR
+    path, cannot work headless; both were removed rather than kept dormant.
+    `canvas.base_url` defaults to `https://umd.instructure.com`.
+13. **umd: one adapter, `extensions/umd/lib/umd_pim.py`.** Mail is read from
+    mail-role `message` facts by IMAP folder (`umd.event_mail_folders`,
+    falling back to upstream's `umd.event_mail_labels`); calendar reads and
+    writes go through the write door, assumed to be `herald.pimwrite` with
+    gwrite's calendar API, plus core `calsync` (assumed retargeted by
+    wip/pim). Until the door exists, the calendar pass reports
+    `calendar_unavailable` and writes nothing, and the review still judges.
+14. **`tools/check.py` now scans enabled bundled extensions** (tier rules and
+    collector contract) as it already scanned personal ones.
+
 ## Needs from Angad
 
 - (filled in as work proceeds)
+- Canvas personal access token -> secret `canvas.token`
+  (ELMS: Account > Settings > Approved Integrations > New Access Token).
+- WMATA API key (developer.wmata.com, Default Tier) -> secret
+  `transit.wmata_api_key`.
+- `umd.contact_email` (UMD address for the scrapers' User-Agent) and
+  `umd.review_criteria` (what campus events to keep), plus a CalDAV calendar
+  named "UMD Campus Events"; optionally a mail folder for campus mail named in
+  `umd.event_mail_folders`.
