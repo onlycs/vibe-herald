@@ -57,7 +57,17 @@ class Defaults(unittest.TestCase):
             self.assertFalse(canvas.enabled)
 
     def test_their_capabilities_are_registered(self):
-        keys = set(capabilities.registry())
+        shipped = json.loads((ROOT / "config" / "defaults.json").read_text())["extensions"]
+        real = config.get
+
+        def get(key, default=None):
+            parts = key.split(".")
+            if len(parts) == 3 and parts[0] == "extensions" and parts[2] == "enabled":
+                return (shipped.get(parts[1]) or {}).get("enabled")
+            return real(key, default)
+
+        with mock.patch.object(config, "get", side_effect=get):
+            keys = set(capabilities.registry())
         self.assertLessEqual({"canvas_api", "campus_events", "mail_events", "wmata"}, keys)
 
     def test_umd_review_is_a_job(self):
