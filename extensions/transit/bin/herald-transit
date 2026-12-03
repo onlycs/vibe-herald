@@ -9,8 +9,11 @@ import argparse, datetime, json, os, pathlib, re, shutil, sys
 
 _EXT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_EXT / "lib"))
-_root = os.environ.get("HERALD_ROOT") or str(pathlib.Path(shutil.which("herald")).resolve().parents[1])
-sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
+_root = os.environ.get("HERALD_ROOT")
+if not _root and (_herald := shutil.which("herald")):
+    _root = str(pathlib.Path(_herald).resolve().parents[1])
+if _root:
+    sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
 
 from herald import geo
 from transit import gtfs, live, plan as planner
@@ -41,17 +44,17 @@ def place(text, con=None):
 
 
 def here():
-    """The newest `current` fact from any source: a location shared on
-    Telegram, or a location server. Says how old it is, because a fix from
-    this morning is not where someone is now."""
+    """The newest `current` fact from any source: a location shared in chat,
+    or a location server. Says how old it is, because a fix from this morning
+    is not where someone is now."""
     from herald import db
     import json as _json
     with db.session() as con:
         row = con.execute("SELECT ts, title, data FROM facts WHERE kind='current' "
                           "ORDER BY ts DESC LIMIT 1").fetchone()
     if not row:
-        raise SystemExit("No location on file. Share your location with Herald on "
-                         "Telegram (live, to keep it current), or give a place.")
+        raise SystemExit("No location on file. Share your location with Herald in "
+                         "chat (live, to keep it current), or give a place.")
     data = _json.loads(row["data"] or "{}")
     try:
         then = datetime.datetime.fromisoformat(row["ts"])

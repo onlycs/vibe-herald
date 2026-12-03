@@ -2,6 +2,7 @@
 import pathlib, sys, unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[2] / "lib"))   # Herald's own lib/
 sys.path.insert(0, str(HERE.parent / "lib"))
 
 from transit import live, plan

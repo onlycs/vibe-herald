@@ -1,8 +1,9 @@
 {
   "name": "transit",
   "description": "Live and scheduled transit for the DC region: WMATA Metrobus and Metrorail through WMATA's API and GTFS feeds, Montgomery County Ride On through its published GTFS and the live data behind RideOn.app, and a trip planner over all three.",
-  "version": "0.3.0",
-  "enabled": true,
+  "version": "0.3.0+vibe.1",
+  "upstream": "https://github.com/benmross/herald-transit",
+  "enabled": false,
   "provides_capabilities": [
     {
       "key": "wmata",
@@ -23,9 +24,8 @@
     }
   ],
   "steps": [
-    "Get a free WMATA API key: register at developer.wmata.com and copy the default-tier primary key (Herald asks for it through the secret page).",
-    "Install the realtime decoder: ~/herald/venv/bin/pip install gtfs-realtime-bindings",
-    "Turn it on with herald ext enable transit, then build the schedule once: herald-transit gtfs update (about a minute).",
-    "To plan from where you are, share your location with Herald on Telegram, live if you want it kept current."
+    "Get a free WMATA API key: register at developer.wmata.com, subscribe to the Default Tier product and copy its primary key (Herald asks for it through the secret page, never in chat).",
+    "The schedule database builds itself on the next collector run (about a minute); herald-transit gtfs update builds it now.",
+    "To plan from where you are, share your location with Herald in chat, or say where you are."
   ]
 }
