@@ -397,6 +397,7 @@ def main() -> int:
         for unit in ext.units():
             if not unit.name.startswith("herald-"):
                 problems.append(f"unit {unit.name} should be named herald-*")
+        problems += extensions.job_problems(ext)
         if problems:
             c.fail(f"extensions/{ext.name}", "; ".join(problems))
         else:
@@ -568,6 +569,7 @@ def main() -> int:
         else:
             c.ok(p.name)
     ext_units = {u.name for ext in extensions.all_extensions() for u in ext.units()}
+    ext_units |= set([] if in_container else services.extension_units())
     for live in sorted(dest.glob("herald-*")):
         if live.name in ext_units or (ROOT / "systemd" / live.name).exists():
             continue
