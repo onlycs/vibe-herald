@@ -14,8 +14,8 @@ Three things about it are load-bearing rather than incidental:
 
 **It binds to 127.0.0.1 only**, with one exception: inside the Docker image
 it binds every interface of the container, and compose publishes the port to
-the host's 127.0.0.1 (see `engine.listen_host`). This page can read the machine's Google
-credentials and write its config; it has no business being reachable from the
+the host's 127.0.0.1 (see `engine.listen_host`). This page can write the mail app password
+and the config; it has no business being reachable from the
 network. Someone setting Herald up on a server gets an SSH port-forward
 instruction rather than a bind address.
 
@@ -23,8 +23,8 @@ instruction rather than a bind address.
 other machines out; the token keeps *other users on this machine* out, which is
 the case a bind address does not cover.
 
-**Long steps run in a worker thread** and are polled. The Google consent flow
-waits for a human to click through a sign-in on another device, and the
+**Long steps run in a worker thread** and are polled. The mail step logs in to
+four protocols in turn, and the
 interview's write-up is a model pass that takes minutes -- neither can be an
 HTTP request that either blocks a single-threaded server or times out.
 """

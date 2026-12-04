@@ -18,7 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "collectors"))
 
-import gcal  # noqa: E402
+import calendars  # noqa: E402
 
 CONF = {"calendars.roles": {"Family": "mine", "Classes": "mine"},
         "calendars.ignore": ["Family", "someone@example.com"]}
@@ -30,12 +30,12 @@ def _get(path, default=None):
 
 class Roles(unittest.TestCase):
     def test_ignore_outranks_roles(self):
-        with mock.patch.object(gcal.config, "get", _get):
-            self.assertEqual(gcal._role({"summary": "Family", "id": "x"}), "ignored")
-            self.assertEqual(gcal._role({"summary": "Mum", "id": "someone@example.com"}),
-                             "ignored")
-            self.assertEqual(gcal._role({"summary": "Classes", "id": "y"}), "mine")
-            self.assertEqual(gcal._role({"summary": "Other", "id": "z"}), "feed")
+        with mock.patch.object(calendars.config, "get", _get):
+            self.assertEqual(calendars._role("Family", "x", False), "ignored")
+            self.assertEqual(calendars._role("Mum", "someone@example.com", False), "ignored")
+            self.assertEqual(calendars._role("Classes", "y", False), "mine")
+            self.assertEqual(calendars._role("Other", "z", False), "feed")
+            self.assertEqual(calendars._role("Other", "z", True), "mine")
 
     def test_amber_refuses_ignored_even_if_roles_say_mine(self):
         # The live config had Family as "mine" in roles *and* in ignore; the

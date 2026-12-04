@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 
-from herald import db, deadlines, gwrite  # noqa: E402
+from herald import db, deadlines, pimwrite  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('calendar_feeds', ROOT / 'collectors/calendar_feeds.py')
 feeds = importlib.util.module_from_spec(spec)
@@ -64,7 +64,7 @@ class FeedRemovals(unittest.TestCase):
         other = deadlines.add(self.con, source='lms', ref='b', course='FIRE120', kind='due',
                               title='FIRE120 Other Thing', due=self.day)
         now = dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', ts=now,
+        db.put_fact(self.con, 'mail', 'message', external_id='m', ts=now,
                     title='Assignment Due Date Changed: Stream Outcome, FIRE120')
         rows = self.con.execute('SELECT id,title,course FROM deadlines').fetchall()
         found = deadlines.disputes(self.con, rows)
@@ -75,8 +75,8 @@ class FeedRemovals(unittest.TestCase):
         """A live event read back with no colour or location must not crash the cancel."""
         existing = {'summary': 'Essay', 'start': '2026-10-30', 'end': '2026-10-31',
                     'location': None, 'description': None, 'colorId': None}
-        projected = gwrite._projected(existing, {'summary': 'CANCELLED: Essay'})
-        self.assertEqual(gwrite.field_hash(projected), gwrite.field_hash(
+        projected = pimwrite._projected(existing, {'summary': 'CANCELLED: Essay'})
+        self.assertEqual(pimwrite.field_hash(projected), pimwrite.field_hash(
             {'summary': 'CANCELLED: Essay', 'start': {'date': '2026-10-30'}, 'end': {'date': '2026-10-31'}}))
 
     def test_a_user_cancelled_deadline_is_not_revived(self):

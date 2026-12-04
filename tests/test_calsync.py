@@ -16,7 +16,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from herald import calsync, gwrite  # noqa: E402
+from herald import calsync, pimwrite  # noqa: E402
 
 
 class CalendarPlanner(unittest.TestCase):
@@ -25,7 +25,7 @@ class CalendarPlanner(unittest.TestCase):
         self.today = dt.date(2026, 9, 9)
 
     def _want(self, key, title, start="2026-09-10T18:00:00-04:00", aliases=()):
-        body = gwrite.build_event(summary=title, start=start, end=None, all_day=False,
+        body = pimwrite.build_event(summary=title, start=start, end=None, all_day=False,
                                   location="Stamp", description="d", color_id="6",
                                   sync_key=key)
         body["_aliases"] = list(aliases)
@@ -33,13 +33,13 @@ class CalendarPlanner(unittest.TestCase):
         return body
 
     def _live(self, key, title, start="2026-09-10T18:00:00-04:00", **over):
-        body = gwrite.build_event(summary=title, start=start, end=None, all_day=False,
+        body = pimwrite.build_event(summary=title, start=start, end=None, all_day=False,
                                   location="Stamp", description="d", color_id="6",
                                   sync_key=key or "x")
         props = ({"syncKey": key,
                   "syncHash": body["extendedProperties"]["private"]["syncHash"]}
                  if key else {})
-        e = gwrite.summarize({"id": f"id-{title}", "summary": title,
+        e = pimwrite.summarize({"id": f"id-{title}", "summary": title,
                               "start": body["start"], "end": body["end"],
                               "location": "Stamp", "description": "d", "colorId": "6",
                               "extendedProperties": {"private": props}})

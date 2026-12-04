@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "lib"))
 
 from cycles import scout
-from herald import context, db, gwrite, think
+from herald import context, db, pimwrite, think
 
 
 def payload():
@@ -155,9 +155,9 @@ class CalendarInput(unittest.TestCase):
             {"title": "Date overflow", "start": "9999-12-31"},
             {"title": "Time overflow", "start": "9999-12-31T23:30:00+00:00"},
         ]
-        with mock.patch.object(gwrite, "calendar_id", return_value="cal"), \
-                mock.patch.object(gwrite, "calendar_window", return_value=[]), \
-                mock.patch.object(gwrite, "calendar_insert") as insert, \
+        with mock.patch.object(pimwrite, "calendar_id", return_value="cal"), \
+                mock.patch.object(pimwrite, "calendar_window", return_value=[]), \
+                mock.patch.object(pimwrite, "calendar_insert") as insert, \
                 mock.patch("herald.calsync.covered_elsewhere", return_value=lambda *a: None), \
                 mock.patch.object(scout.db, "session"), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -188,7 +188,7 @@ class MailImages(unittest.TestCase):
             self.assertIn("could not be saved", err.getvalue())
 
     def test_optional_image_failures_leave_text_available_for_both_mail_sources(self):
-        for source in ("gmail", "purelymail"):
+        for source in ("mail", "purelymail"):
             for error in (OSError("cache unavailable"), LookupError("unknown charset")):
                 with self.subTest(source=source, error=error), tempfile.TemporaryDirectory() as tmp:
                     with mock.patch.object(scout.config, "RAW", pathlib.Path(tmp)), \

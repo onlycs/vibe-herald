@@ -7,7 +7,7 @@ something is different on the two platforms this supports.
 
 **Linux: systemd user units.** The unit files in `systemd/` are templates:
 `{{ROOT}}` for the checkout, `{{HOME}}` for $HERALD_HOME (so an extension's unit
-can name its own files), `{{GOOGLE}}` for the credentials directory, `%h`
+can name its own files), `%h`
 for the home directory (systemd's own). They used to hardcode `%h/herald`, which
 worked exactly as long as everyone kept Herald in the same place.
 
