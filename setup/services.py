@@ -126,7 +126,8 @@ SYSTEMD_UNITS = [
     ("herald-collect.timer", "ingestion, every 30 minutes", True),
     ("herald-cycle-dawn.timer", "the morning digest", True),
     ("herald-cycle-scout.timer", "opportunities, twice a day", True),
-    ("herald-telegram.service", "the Telegram bridge", None),      # if configured
+    ("herald-signal.service", "signal-cli's daemon for Signal", None),  # if Signal is configured
+    ("herald-chat.service", "the chat bridge (Signal, Matrix)", None),  # if configured
     ("herald-brain.service", "optional Claude Remote Control", False),
     ("herald-watchdog.timer", "restarts anything that stops working", True),
     ("herald-secrets.service", "the page a secret is pasted into", False),  # if a URL is set
@@ -207,9 +208,12 @@ def launchd_jobs() -> dict[str, dict]:
         f"{LABEL_PREFIX}.scout": _plist(
             f"{LABEL_PREFIX}.scout", [herald, "cycle", "scout"],
             calendar=[{"Hour": 8, "Minute": 15}, {"Hour": 16, "Minute": 45}]),
-        f"{LABEL_PREFIX}.telegram": _plist(
-            f"{LABEL_PREFIX}.telegram",
-            [python, str(config.ROOT / "bin" / "herald-telegram")], keepalive=True),
+        # signal-cli's daemon comes before the bridge, which reads its events.
+        f"{LABEL_PREFIX}.signal": _plist(
+            f"{LABEL_PREFIX}.signal", [herald, "chat", "signal-daemon"], keepalive=True),
+        f"{LABEL_PREFIX}.chat": _plist(
+            f"{LABEL_PREFIX}.chat",
+            [python, str(config.ROOT / "bin" / "herald-chat")], keepalive=True),
         # The brain lives in a tmux session; `ensure` starts it if it is not
         # there and restarts it if claude has died inside it. Run at load and
         # every five minutes, it is the brain's launcher and its watchdog in
@@ -222,6 +226,10 @@ def launchd_jobs() -> dict[str, dict]:
     }
     if not config.remote_control_enabled():
         jobs.pop(f"{LABEL_PREFIX}.brain", None)
+    if not signal_wanted():
+        jobs.pop(f"{LABEL_PREFIX}.signal", None)
+    if not chat_wanted():
+        jobs.pop(f"{LABEL_PREFIX}.chat", None)
     if secretintake.enabled():
         jobs[f"{LABEL_PREFIX}.secrets"] = _plist(
             f"{LABEL_PREFIX}.secrets",
@@ -231,6 +239,20 @@ def launchd_jobs() -> dict[str, dict]:
             f"{LABEL_PREFIX}.browser",
             [python, str(config.ROOT / "bin" / "herald-browser")], keepalive=True)
     return jobs
+
+
+def signal_wanted() -> bool:
+    """The signal-cli daemon runs where Signal is enabled and configured.
+    `signal.manage_daemon` false leaves it to something else (a sidecar)."""
+    from herald import chat  # noqa: PLC0415
+    return ("signal" in chat.configured()
+            and config.get("signal.manage_daemon", True) is not False)
+
+
+def chat_wanted() -> bool:
+    """The bridge runs once any chat transport is configured."""
+    from herald import chat  # noqa: PLC0415
+    return chat.available()
 
 
 def _browse_daemon_wanted() -> bool:
@@ -285,12 +307,10 @@ def supervisor_state_path() -> pathlib.Path:
 
 def container_jobs() -> dict[str, dict]:
     """What the supervisor runs: the launchd table, which is already a list
-    of commands with an interval, times of day, or keep-alive. The Telegram
-    bridge is in it only once there is a bot to connect to."""
-    jobs = launchd_jobs()
-    if not config.secret("telegram.bot_token"):
-        jobs.pop(f"{LABEL_PREFIX}.telegram", None)
-    return jobs
+    of commands with an interval, times of day, or keep-alive. The chat
+    bridge is in it only once a transport is configured, and signal-cli's
+    daemon only when Signal is; it is listed first so it starts first."""
+    return launchd_jobs()
 
 
 def supervisor_state() -> dict:
@@ -353,10 +373,14 @@ def install(labels: list[str] | None = None, force: bool = False) -> dict:
     return {"platform": "none", "written": [], "note": unavailable_reason()}
 
 
-def wanted_units(telegram_configured: bool) -> list[str]:
+def wanted_units(chat_configured: bool | None = None) -> list[str]:
+    if chat_configured is None:
+        chat_configured = chat_wanted()
     if platform_name() == "systemd":
         return [u for u, _, default in SYSTEMD_UNITS
-                if default or (default is None and telegram_configured)
+                if default
+                or (u == "herald-chat.service" and chat_configured)
+                or (u == "herald-signal.service" and chat_configured and signal_wanted())
                 or (u == "herald-brain.service" and config.remote_control_enabled())
                 or (u == "herald-secrets.service" and secretintake.enabled())
                 or (u == "herald-debug.service" and config.get("debug.url"))
@@ -364,7 +388,7 @@ def wanted_units(telegram_configured: bool) -> list[str]:
                 or (u == "herald-browse-daemon.service" and _browse_daemon_wanted())]
     if platform_name() in ("launchd", "container"):
         return [label for label in launchd_jobs()
-                if telegram_configured or not label.endswith(".telegram")]
+                if chat_configured or not label.endswith((".chat", ".signal"))]
     return []
 
 
@@ -393,7 +417,7 @@ def status() -> list[tuple[str, str]]:
 def restart(unit: str) -> tuple[bool, str]:
     """Restart one background job on whichever scheduler this platform has.
 
-    `unit` is the systemd name (`herald-telegram.service`); on macOS it is
+    `unit` is the systemd name (`herald-chat.service`); on macOS it is
     mapped to the launchd label. Both `herald restart` and an update's
     post-restart go through here, which is what stops either from being a
     bare `systemctl` that fails on a Mac with "command not found".

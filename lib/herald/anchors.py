@@ -37,7 +37,7 @@ OFFSET = 150
 LATE = 60                # a ping this far behind schedule still counts as on it
 HISTORY_DAYS = 42
 REPLAN_DAYS = 7
-INTERACTIVE = ("telegram", "ask")
+INTERACTIVE = ("chat", "telegram", "ask")
 # Costs per average run a day. A run in the gap breaks the schedule until the
 # next day, which is worse than one run spending a little of the window.
 GAP_COST = 20
@@ -181,7 +181,7 @@ def maintain(con, snapshots: dict[str, dict], plan: dict | None,
     if not plan:
         return 0
     now = now or dt.datetime.now(config.tz())
-    last = con.execute("SELECT MAX(ts) FROM runs WHERE label LIKE 'telegram%' OR label LIKE 'ask%'"
+    last = con.execute("SELECT MAX(ts) FROM runs WHERE label LIKE 'chat%' OR label LIKE 'telegram%' OR label LIKE 'ask%'"
                        ).fetchone()[0]
     idle_days = float(config.get("usage.anchors.idle_days", 7))
     if not last or (now - dt.datetime.fromisoformat(last).astimezone(now.tzinfo)

@@ -1,6 +1,6 @@
 """Step 6: what else to plug in.
 
-Google is the spine and Telegram is the voice; everything here is optional and
+Google is the spine and chat is the voice; everything here is optional and
 most people will want two or three of them. Each one is a capability with a
 credential or a setting behind it, and each is verified before this step calls
 itself done -- a source that is switched on but cannot actually be read is worse
@@ -57,7 +57,7 @@ OFFERS = [
 
 #: What a person sees for each source's internal name.
 FRIENDLY = {
-    "google": "Google", "telegram": "Telegram", "github": "GitHub",
+    "google": "Google", "chat": "Chat", "github": "GitHub",
     "jobs": "job postings", "calendar_feeds": "calendar links",
     "imessage": "Messages (iMessage and texts)",
 }
@@ -78,7 +78,7 @@ def _platform_ok(ext) -> bool:
 
 def status(state: State) -> tuple[str, str]:
     on = [k for k in capabilities.registry()
-          if capabilities.enabled(k) and k not in ("google", "telegram")]
+          if capabilities.enabled(k) and k not in ("google", "chat")]
     broken = [k for k in on if not capabilities.available(k)]
     if not state.step("sources").get("chosen"):
         return TODO, "nothing chosen yet"

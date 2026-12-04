@@ -9,7 +9,8 @@ not system units — everything Herald touches belongs to the user's account, an
     herald-cycle-dawn.timer              06:30
     herald-cycle-scout.timer             08:15 and 16:45
     herald-brain.service                 optional Claude Remote Control
-    herald-telegram.service              the Telegram bridge
+    herald-signal.service                signal-cli's daemon, when Signal is set up
+    herald-chat.service                  the chat bridge (Signal and Matrix)
     herald-health-webhook.service        inbound Apple Health data
     herald-watchdog.service / .timer     health probes, every 5 min
 
@@ -22,7 +23,7 @@ Check on things with:
     journalctl --user -u herald-cycle@dawn -n 100
 
 `herald-watchdog` replaced `herald-brain-watchdog` on 8 Sep 2026. The old one
-only restarted the brain, so when herald-telegram wedged on an fd leak it stayed
+only restarted the brain, so when the chat bridge (then herald-telegram) wedged on an fd leak it stayed
 `active (running)` and silently deaf for two hours. The new one probes fd
 pressure and a real heartbeat as well, and covers every long-lived unit --
 see the module docstring in `bin/herald-watchdog`.

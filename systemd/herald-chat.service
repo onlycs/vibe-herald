@@ -1,5 +1,5 @@
 [Unit]
-Description=Herald — Telegram bridge (one session per conversation, not one forever)
+Description=Herald — chat bridge on Signal and Matrix (one session per conversation)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -19,8 +19,8 @@ Environment=PYTHONPATH={{GOOGLE}}
 # this service prints sits in the buffer indefinitely -- the journal showed the
 # service starting and nothing else while it was happily answering messages.
 Environment=PYTHONUNBUFFERED=1
-Environment=HERALD_WORKER_PARENT=herald-telegram.service
-ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald-telegram
+Environment=HERALD_WORKER_PARENT=herald-chat.service
+ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald-chat
 Restart=always
 RestartSec=5
 

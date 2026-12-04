@@ -428,12 +428,12 @@ def finish_update() -> dict:
 def restart_services(report=None) -> str:
     """Restart what is running, without killing a live conversation.
 
-    `herald restart --defer` waits for the Telegram bridge to be idle. The
+    `herald restart --defer` waits for the chat bridge to be idle. The
     brain has no idle signal, so it is restarted directly -- a session there is
-    resumable, where a Telegram turn mid-answer is not.
+    resumable, where a chat turn mid-answer is not.
     """
     r = subprocess.run([str(config.ROOT / "bin" / "herald"), "restart", "--defer",
-                        "--reason", "update applied", "herald-telegram.service"],
+                        "--reason", "update applied", "herald-chat.service"],
                        capture_output=True, text=True)
     out = (r.stdout or "").strip()
     import sys as _sys

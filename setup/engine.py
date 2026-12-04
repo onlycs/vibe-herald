@@ -206,7 +206,7 @@ def steps() -> list[Step]:
     broken.
     """
     from . import (basics, catalog, done, google, home, install,  # noqa: PLC0415
-                   interview, preflight, providers, rules, sources, telegram,
+                   chat, interview, preflight, providers, rules, sources,
                    tutorial, updates)
     return [
         providers.STEP,
@@ -218,7 +218,7 @@ def steps() -> list[Step]:
         # by reaching for a setting, and that shapes every step after it.
         updates.STEP,
         google.STEP,
-        telegram.STEP,
+        chat.STEP,
         sources.STEP,
         interview.STEP,
         rules.STEP,
@@ -226,7 +226,7 @@ def steps() -> list[Step]:
         # Last before the summary: optional, specific, and safe to skip.
         catalog.STEP,
         done.STEP,
-        # After the summary: a tour of Telegram for someone about to use it.
+        # After the summary: a tour of the chat commands for someone about to use them.
         tutorial.STEP,
     ]
 

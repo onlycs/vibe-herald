@@ -1,0 +1,21 @@
+[Unit]
+Description=Herald — signal-cli daemon (JSON-RPC over HTTP on loopback) for the chat bridge
+After=network-online.target
+Wants=network-online.target
+Before=herald-chat.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Slice=herald-control.slice
+WorkingDirectory={{ROOT}}
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart={{ROOT}}/venv/bin/python {{ROOT}}/bin/herald chat signal-daemon
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
