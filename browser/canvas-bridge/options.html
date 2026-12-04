@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Herald Canvas Bridge</title>
+<style>
+  body { font: 15px system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin: 1rem 0 .3rem; font-weight: 600; }
+  input, select, button { font: inherit; padding: .35rem; }
+  input[type=text], input[type=url], select { width: 100%; box-sizing: border-box; }
+  .row { display: flex; gap: .5rem; margin-top: 1rem; }
+  #status { margin-top: 1.5rem; padding: .6rem; background: #f3f3f3; white-space: pre-wrap; }
+  small { color: #555; }
+</style>
+</head>
+<body>
+<h1>Herald Canvas Bridge</h1>
+<p>Hands your Canvas session to your own Herald whenever it changes. It reads
+only cookies for the Canvas address below, sends only to the bridge URL you
+pair with, and never opens anything.</p>
+
+<label for="bridgeUrl">Herald bridge URL</label>
+<input id="bridgeUrl" type="url" placeholder="https://herald-bridge.example.org">
+
+<label for="code">Pairing code <small>(send <code>/pair</code> to Herald in chat; works once, ten minutes)</small></label>
+<input id="code" type="text" autocomplete="off" placeholder="K4F2-9QXM">
+<div class="row"><button id="pair">Pair</button></div>
+
+<label for="origin">Canvas address</label>
+<input id="origin" type="url">
+<small>UMD's ELMS is https://umd.instructure.com. Another school's address asks for permission to read its cookies.</small>
+
+<label for="storeId">Container</label>
+<select id="storeId"></select>
+<small>Where you sign in to Canvas, if you use Firefox containers.</small>
+
+<label><input id="verify" type="checkbox"> Ask Canvas whether the session is signed in before sending</label>
+<small>Leave on unless you use first-party isolation, where this check cannot see your session; Herald checks every cookie either way.</small>
+
+<div class="row"><button id="save">Save</button><button id="send">Send now</button></div>
+<div id="status">…</div>
+<script src="lib.js"></script>
+<script src="options.js"></script>
+</body>
+</html>
