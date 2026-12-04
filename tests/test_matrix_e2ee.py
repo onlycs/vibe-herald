@@ -99,6 +99,7 @@ class EncryptedChatTests(unittest.TestCase):
         self.hs.add_user(BOT, "botpw")
         self.hs.add_user(OWNER, "ownerpw")
         self.flags: list[str] = []
+        self.state: dict = {}
         settings = {"matrix.homeserver": self.hs.url, "matrix.user_id": BOT, "matrix.owner": OWNER,
                     "matrix.home_room": None, "matrix.data_dir": str(self.home / "matrix"),
                     "matrix.device_id": None}
@@ -106,7 +107,9 @@ class EncryptedChatTests(unittest.TestCase):
         for p in (mock.patch.object(config, "get", side_effect=lambda k, d=None: settings[k] if k in settings else real_get(k, d)),
                   mock.patch.object(config, "SECRETS_PATH", self.home / "secrets.json"),
                   mock.patch.dict(os.environ, {"HERALD_MATRIX_PASSWORD": "botpw"}),
-                  mock.patch("herald.notify.send", side_effect=lambda text, **k: self.flags.append(text) or True)):
+                  mock.patch("herald.notify.send", side_effect=lambda text, **k: self.flags.append(text) or True),
+                  mock.patch("herald.chat.state.get", side_effect=lambda k, d=None: self.state.get(k, d)),
+                  mock.patch("herald.chat.state.put", side_effect=lambda k, v: self.state.__setitem__(k, v))):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop("HERALD_MATRIX_ACCESS_TOKEN", None)

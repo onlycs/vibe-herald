@@ -552,7 +552,7 @@ class MatrixTransport(Transport):
                        "cross-signing key). Herald has stopped sending on Matrix. If you reset your "
                        "keys yourself, send `/matrix trust` (or verify Herald with emoji in "
                        "Element); if not, someone may have your Matrix password.", every=True)
-        if c.should_query_keys or owner not in c.device_store.users:
+        if force or c.should_query_keys or owner not in c.device_store.users:
             c.users_for_key_query.add(owner)
             await c.keys_query()
         for device in c.device_store.active_user_devices(owner):
@@ -641,7 +641,7 @@ class MatrixTransport(Transport):
             elif isinstance(ev, KeyVerificationKey):
                 sas = c.key_verifications.get(ev.transaction_id)
                 info = self._sas.setdefault(ev.transaction_id, {})
-                if sas and sas.other_key_set and info.get("state") != "shown":
+                if sas and getattr(sas, "their_sas_key", None) and info.get("state") != "shown":
                     info["state"] = "shown"
                     emoji = "  ".join(f"{e} {name}" for e, name in sas.get_emoji())
                     self._flag(f"sas:{ev.transaction_id}",

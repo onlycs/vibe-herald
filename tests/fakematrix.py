@@ -172,6 +172,8 @@ class FakeHomeserver:
             return 200, {"one_time_keys": out, "failures": {}}, None
         m = re.fullmatch(r"/_matrix/client/v3/sendToDevice/([^/]+)/([^/]+)", p)
         if m:
+            with self.lock:
+                self.pos += 1    # like a real server: to-device traffic moves the sync token
             for u, devs in (data.get("messages") or {}).items():
                 targets = self.device_keys.get(u, {}).keys() if "*" in devs else devs.keys()
                 for d in targets:
