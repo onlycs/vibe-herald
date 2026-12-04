@@ -300,7 +300,7 @@ CREATE TABLE IF NOT EXISTS chat_turns (
 CREATE INDEX IF NOT EXISTS idx_chat_turns_pending ON chat_turns(status,created_at);
 
 -- Completed replies and terminal progress edits awaiting delivery
--- (lib/herald/chat/outbox.py). `method` is send or edit; `params` holds the
+-- (lib/herald/chat/outbox.py). `method` is send or edit, `params` holds the
 -- Markdown text and, for an edit, the message id.
 CREATE TABLE IF NOT EXISTS chat_outbox (
     id INTEGER PRIMARY KEY,
@@ -348,7 +348,7 @@ CREATE TABLE IF NOT EXISTS chat_state (
 
 -- Messages that ask for an answer without buttons (lib/herald/chat/cards.py):
 -- approvals, questions, pickers. Each has a short code (A7, Q3, M12) the owner
--- quotes, replies with, or reacts to. `options` is [[label, data], ...];
+-- quotes, replies with, or reacts to. `options` is [[label, data], ...],
 -- `data` is the routing string the bridge dispatches on. Consumed once.
 CREATE TABLE IF NOT EXISTS chat_cards (
     id INTEGER PRIMARY KEY,

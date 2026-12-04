@@ -19,14 +19,13 @@ def _exists(con, table: str) -> bool:
 
 
 def apply(con) -> str:
+    import re
     from herald import db
     # db.connect has normally created the new tables already; make sure.
-    start = db.SCHEMA.index("CREATE TABLE IF NOT EXISTS chat_turns")
-    end = db.SCHEMA.index("CREATE INDEX IF NOT EXISTS idx_chat_cards_code")
-    end = db.SCHEMA.index(";", end) + 1
-    for statement in db.SCHEMA[start:end].split(";"):
-        if statement.strip():
-            con.execute(statement)
+    for table in ("chat_turns", "chat_outbox", "chat_log", "chat_state", "chat_cards",
+                  "chat_sessions", "chat_messages"):
+        m = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);", db.SCHEMA, re.S)
+        con.execute(re.sub(r"--[^\n]*", "", m.group(0)))
     moved = {}
     if _exists(con, "telegram_sessions"):
         moved["sessions"] = con.execute("""
