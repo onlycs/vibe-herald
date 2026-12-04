@@ -133,11 +133,11 @@ def scenes() -> list[dict]:
         target = GPT if other == "codex" else {"engine": other, "model": None, "effort": None}
         out.append(
             {"title": "Switching provider",
-             "caption": f"/{other} and /claude move a topic to another provider. "
+             "caption": f"/engine {other} moves a topic to another provider. "
                         "It can't read the old provider's conversation, so a new one "
                         "starts with a summary of what the topic was working on.",
              "topics": topics, "topic": "Website", "history": old_site,
-             "steps": [me(f"/{other}"),
+             "steps": [me(f"/engine {other}"),
                        bot(topicstatus.switch_note(target, "claude", True))]})
     out += [
         {"title": "Stop it mid-task",

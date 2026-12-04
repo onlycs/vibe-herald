@@ -1,12 +1,12 @@
 ---
 name: herald-study
-description: Teach and quiz the user on any subject through Telegram quizzes that run without a model call per answer. Use when they ask to be quizzed, tested, drilled or reviewed on a course or topic, want practice before an exam or quiz, send practice material and ask for questions from it, or when a message begins "[The quiz engine wrote this message" (a finished quiz to assess, or one answer to check). Also use before offering a quiz. Never start one they did not ask for; offering is fine.
+description: Teach and quiz the user on any subject through chat quizzes that run without a model call per answer. Use when they ask to be quizzed, tested, drilled or reviewed on a course or topic, want practice before an exam or quiz, send practice material and ask for questions from it, or when a message begins "[The quiz engine wrote this message" (a finished quiz to assess, or one answer to check). Also use before offering a quiz. Never start one they did not ask for; offering is fine.
 ---
 
 # Quizzes
 
 A quiz is one JSON set, written once by a session and delivered by the
-Telegram bridge. Taps and typed answers in that topic are checked by
+chat bridge. Numbered answers, letters and typed answers in that topic are checked by
 `lib/herald/study.py` against what the set already holds, so answering costs no
 model round trip. When the set ends, the bridge sends this topic's session the
 transcript in one turn to assess. Read the module's docstring for the design.
@@ -57,7 +57,7 @@ that is currently assigned for credit.
   spaces and `, ; : .`, maps true/false to t/f, and maps and/or/not, `^ & | ~ !
   ->` and a spaced `v` onto ∧ ∨ ¬ →. So `["FTFTT", "A=F B=T C=F D=T E=T"]` covers
   most ways of typing five truth values. Say in the prompt what shape to reply in.
-- Text is Markdown, converted by `tgtext`. **Telegram cannot render LaTeX.**
+- Text is Markdown, converted by `chat.markdown`. **Signal and Matrix clients do not render LaTeX.**
   Use Unicode (¬ ∧ ∨ → ↔ ⊕ ∀ ∃ ∈ ⊆ ∪ ∩ ≡ ₂ ², fractions as a/b) and put
   truth tables, matrices and anything aligned in a fenced code block.
 - Write solutions in the form the course grades, from its style guide if one is

@@ -74,10 +74,10 @@ sends a notification; the snapshot is free and silent.
    `think.think()`. Herald runs `claude`, `codex` or `kiro-cli` as a subprocess and never
    speaks to a model API. That is what keeps it on the user's subscription instead
    of metered billing, and it is a terms-of-service requirement.
-   The engine is chosen before the run (`engine=`, `/codex`, `/claude`,
+   The engine is chosen before the run (`engine=`, `/engine <name>`,
    `engines.default_engine`); a failure on one never starts the other. The one
    exception is opt-in and lives above think.py: `routing.py`, under
-   `engines.auto.enabled`, moves an unpinned Telegram topic at a quota limit.
+   `engines.auto.enabled`, moves an unpinned chat topic at a quota limit.
 2. **Never `--bare`.** Bare mode does not read the subscription login.
 3. **Never set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.** `config.agent_env()`
    strips both deliberately. An API key would work perfectly and bill them.
@@ -100,7 +100,7 @@ sends a notification; the snapshot is free and silent.
   nothing happened is not nearly free, something is being recomputed.
 - **Anything durable goes in the ledger before the session ends.** The next
   session has the ledger and nothing from this one.
-- **Backgrounding inside a Telegram turn is safe as of 23 Sep 2026, and
+- **Backgrounding inside a chat turn is safe as of 23 Sep 2026, and
   only because `think._run_process` waits for it.** `claude -p` reports
   pending background work (a Bash or Agent call with `run_in_background`, a
   Monitor) as `system/background_tasks_changed` events. A `result` that
@@ -110,7 +110,7 @@ sends a notification; the snapshot is free and silent.
   the phone as the reply, and everything said after the task landed was lost.
   That happened on 8 Sep with an Agent and again on 23 Sep with a Bash
   transcription job. Since 5 Oct 2026 the held reply is also delivered: it
-  goes to `on_progress` as `Progress("interim", ...)`, the Telegram bridge
+  goes to `on_progress` as `Progress("interim", ...)`, the chat bridge
   sends it as a reply at once, and a caller that does not take it gets it
   prepended to the final text. Before that it survived only as narration in
   the progress block. Two consequences are still worth knowing. A reply
@@ -123,33 +123,33 @@ sends a notification; the snapshot is free and silent.
   If you change how turns end, test with a real `sleep 20` background job
   through `think.think()` rather than assuming it works.
 
-- **What a Claude turn says between tool calls reaches Telegram as its own
+- **What a Claude turn says between tool calls reaches the chat as its own
   messages (since 11 Oct 2026).** Only the last message of a turn used to be
   delivered as a reply: everything written before a later tool call lived in
   the monospaced progress block, and a question asked there never read as one.
   The bridge now holds each text block until something follows it. A tool call
   or another block means it was narration and it is sent at once; the block
   that ends the turn is the answer and goes out once, from the caller.
-  `telegram.narration` is `messages` (default) or `transcript` (the old
+  `chat.narration` is `messages` (default) or `transcript` (the old
   single edited block). Codex reasoning summaries stay in the block
   (`Progress("reasoning")`); Codex commentary was already sent as interim
   replies. Write mid-turn text as something a person should read.
   A Claude thinking block that arrives with words in it is sent the same way
-  (since 23 Nov 2026; `telegram.thinking` is `messages`, `transcript` or
+  (since 23 Nov 2026; `chat.thinking` is `messages`, `transcript` or
   `off`). Most carry none. That day the answer to a question sent mid-turn
   came through as one and was dropped, so the user never saw a reply.
-- **To say what reached Telegram, read the log, not the transcript.**
-  `herald telegram log` (since 23 Nov 2026) has every message, edit and file
-  sent, with Telegram's answer, and every update received. A session
+- **To say what reached the user, read the log, not the transcript.**
+  `herald chat log` has every message, edit and file sent, with the
+  network's answer (Signal or Matrix), and every event received. A session
   transcript shows what the model wrote, which is not always what was sent.
 
 ## Never restart the bridge you are answering through
 
-A Telegram turn runs as a child of `herald-telegram`. `herald restart
-herald-telegram` from inside that turn kills the turn with it: the live
+A chat turn runs as a child of `herald-chat`. `herald restart
+herald-chat` from inside that turn kills the turn with it: the live
 message stops updating, the typing indicator goes, and nothing after the
 restart reaches the user. It happened on 23 Sep 2026 at the last step of a long
-build. From a Telegram turn, request `herald restart herald-telegram.service --defer`
+build. From a chat turn, request `herald restart herald-chat.service --defer`
 after everything is committed. It checks first and waits until active turns
 finish. Say in the reply that the reload follows it.
 
@@ -205,7 +205,7 @@ self-hosted service or software only this person runs, it is an extension.
 
 ## Installing an extension somebody sent
 
-When the user sends a repository URL and asks for it (usually from Telegram):
+When the user sends a repository URL and asks for it (usually from chat):
 
 1. `herald ext install <url>`. It clones, writes any defaults the manifest
    gives into their config.json, and leaves the extension **off**. Tell them
@@ -222,7 +222,7 @@ When the user sends a repository URL and asks for it (usually from Telegram):
    through the steps one at a time and confirm each before the next.
 4. When they say to turn it on: `herald ext enable <name>`, then
    `herald services install` and `herald services enable` if it ships units.
-   From a Telegram turn, do not restart the bridge you are answering through.
+   From a chat turn, do not restart the bridge you are answering through.
 5. Follow the README's first-run step (a login, a sync) and show one real
    result.
 
@@ -246,9 +246,10 @@ git -C ~/herald checkout -- <f>   # throw one file away
 git -C ~/herald log --oneline     # every change has a commit explaining why
 ```
 
-**If the Telegram bridge is down**, the user cannot reach you there. Fix it from
-a terminal session through `herald attach`, or they can run
-`systemctl --user restart herald-telegram` themselves.
+**If the chat bridge is down**, the user cannot reach you there. Fix it from
+a terminal session through `herald attach`; `herald chat status` says whether
+signal-cli and the homeserver answer. In the container the supervisor restarts
+`herald-chat` and signal-cli's daemon on its own.
 
 **If the brain is down**, the watchdog restarts it within five minutes.
 
@@ -284,7 +285,8 @@ Never attribute another provider's work to Claude or Codex.
 ```
 bin/herald            the CLI. Subcommands are cmd_* functions.
 bin/herald-brain      optional Claude Remote Control, in tmux
-bin/herald-telegram   the Telegram bridge; sessions keyed per topic
+bin/herald-chat       the chat bridge (Signal, Matrix); sessions keyed per topic
+lib/herald/chat/      transports, cards (approvals/questions), outbox, journal
 lib/herald/think.py   the only place an engine is launched
 lib/herald/db.py      schema and helpers. Change the schema here.
 lib/herald/collector.py  the scaffolding every collector shares
