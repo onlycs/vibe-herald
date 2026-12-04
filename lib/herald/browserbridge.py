@@ -212,9 +212,10 @@ def _norm_code(code: str) -> str:
 
 
 def _prune(folder: pathlib.Path) -> None:
+    """Drop spool entries a day past their expiry."""
     for f in folder.glob("*.json"):
         v = _read(f)
-        if v is None or v.get("expires", 0) < _now() - 86400:
+        if v is None or v.get("expires", v.get("expires_at", 0)) < _now() - 86400:
             f.unlink(missing_ok=True)
 
 
