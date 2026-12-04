@@ -22,24 +22,27 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 
 ## Checklist
 
-### 1. OpenCode engine (branch: main)
-- [ ] `opencode` engine in `lib/herald/think.py` over the OpenCode v2 HTTP API
-      (`lib/herald/opencode.py` holds the HTTP client; think.py stays the only
-      module that starts a model turn)
-- [ ] default engine; config `engines.opencode.*`, env `HERALD_OPENCODE_URL`,
+### 1. OpenCode engine (branch: wip/opencode -> main, c51c24e)
+- [x] `opencode` engine in `lib/herald/think.py` (`_run_opencode`) over the
+      OpenCode v2 HTTP API; `lib/herald/opencode.py` is the HTTP client
+- [x] default engine; config `engines.opencode.*`, env `HERALD_OPENCODE_URL`,
       `OPENCODE_SERVER_PASSWORD`, model default `claude-agent/opus`, effort -> variant
-- [ ] new session per conversation, resume by session ID
-- [ ] streaming progress (SSE `/api/event`) into `Progress`
-- [ ] steering (`delivery: "steer"`), interrupt for `/stop`
-- [ ] `/models` from `GET /api/model`
-- [ ] `runs` / `run_phases` bookkeeping
-- [ ] structured JSON output for cycles (prompt + parse + one repair turn)
-- [ ] Herald MCP server (`bin/herald-mcp`) exposing Herald's filesystem and
-      shell to OpenCode sessions, with `tools/guard.py` rules applied in-process
-- [ ] prose Stop hook ported as a Herald-side post-turn check
-- [ ] private sessions via a read-only MCP identity
+- [x] new session per conversation, resume by session ID
+- [x] streaming progress (SSE `/api/event`) into `Progress`
+- [x] steering (`delivery: "steer"`), interrupt for `/stop` (verified live)
+- [x] `/models` from `GET /api/model`
+- [x] `runs` / `run_phases` bookkeeping (verified live)
+- [x] structured JSON output for cycles (prompt + parse + one repair turn)
+- [x] Herald MCP server (`bin/herald-mcp`, `lib/herald/mcpserver.py`) with
+      `tools/guard.py` applied in-process; MCP `notifications/cancelled` kills
+      the running shell
+- [x] prose Stop hook ported as a Herald-side post-turn check
+- [x] private sessions via `/mcp-private` + `HERALD_MCP_PRIVATE_TOKEN`;
+      `private.destroy` deletes the OpenCode sessions
+- [x] tests: `tests/test_opencode.py` (fake OpenCode server) + `tests/conftest.py`
+      (throwaway HERALD_HOME for the suite, legacy engine config for old tests)
 - [ ] docs/architecture.md: drop "processes, never HTTP APIs", explain why
-- [ ] tests (mock OpenCode server)
+- [ ] supervisor job for `herald-mcp`; token generation at first run
 
 ### 2. Chat surfaces: Signal (primary), Matrix (fallback), Telegram removed (branch: wip/chat)
 - [ ] transport-agnostic chat layer (`lib/herald/chat/`)
@@ -76,6 +79,24 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 ### 6. Tests and checks
 - [ ] `python -m pytest` green
 - [ ] `tools/check.py` green
+
+## Branch state (updated 2026-12-04)
+
+- `wip/opencode`: engine done, full suite green (1204 + 20 new). Merged to main.
+- `wip/ext`: done by its subagent (b6a44a9): canvas/umd/transit vendored,
+  manifest `jobs`, enable-by-default, `setup/container_defaults.py` (entrypoint
+  must run it before the supervisor; `~/.local/bin` on PATH). umd's calendar
+  writes wait on wip/pim (`TODO(pim-merge)` in `extensions/umd/lib/umd_pim.py`).
+  Suite green on its branch (1297 passed).
+- `wip/chat`: subagent hit the usage limit before committing; its worktree
+  was saved as WIP commit 8be1a90. Has `lib/herald/chat/` (base, signal,
+  matrix, sessions, outbox, turns, cards, commands, markdown...), `bin/herald-chat`,
+  Telegram and root bot deleted. Tests NOT adapted yet (old Telegram tests fail
+  to import). Subagent session `ses_dc21ff0f8ffeCBQAUA9FM5uL36` resumed.
+- `wip/pim`: same, saved as WIP a217141. Has `lib/herald/pim.py`, `dav.py`,
+  `pimwrite.py`, `pimcli.py`, collectors `mail.py`, `calendars.py`, `tasks.py`;
+  Google modules deleted. Tests NOT adapted yet. Subagent session
+  `ses_dc2208b5fffeqPwMHvv7w30FcR` resumed.
 
 ## Decisions
 
