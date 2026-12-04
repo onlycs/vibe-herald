@@ -1162,8 +1162,10 @@ def handle(update: dict, state: dict) -> None:
     journal_root = None
 
     def snapshot(**extra):
-        return dict(ts, engine=engine, model=model,
-                    effort=effort if effort is not None else config.get(f"engines.{engine}.effort"), **extra)
+        snap = dict(ts, engine=engine, model=model,
+                    effort=effort if effort is not None else config.get(f"engines.{engine}.effort"))
+        snap.update(extra)
+        return snap
 
     def save_progress(ev, working):
         if getattr(ev, "kind", None) == "session":
@@ -2130,17 +2132,21 @@ def _dispatch(update: dict, state: dict) -> None:
             return
         if event.kind != "message" or event.edited:
             return
-        if (key not in _private and key not in _ingress_private and not update.get("_limit_resume")
-                and command_word(event.text) != "/stop"):
-            existing = state.get("threads", {}).get(key)
-            if existing:
-                limitresume.cancel(existing)
         word = command_word(event.text)
         if word == "/stop":
             _handle_stop(update, state)
-        elif _card_answer(update, state):
-            pass
-        elif word in DEBUG_COMMANDS:
+            return
+        if _card_answer(update, state):
+            return
+        # The owner's own message decides what happens next, so a continuation
+        # waiting for a usage limit to reset is dropped -- at ingress, before
+        # waiting on the topic lock. (Answering the limit card itself is not
+        # such a message; it was handled above.)
+        if key not in _private and key not in _ingress_private and not update.get("_limit_resume"):
+            existing = state.get("threads", {}).get(key)
+            if existing:
+                limitresume.cancel(existing)
+        if word in DEBUG_COMMANDS:
             _handle_debug(update, state)
         elif word == "/usage":
             _handle_usage(update, state)
