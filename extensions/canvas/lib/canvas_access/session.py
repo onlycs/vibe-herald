@@ -21,9 +21,11 @@ from Angad's own Canvas client):
 - Expired looks like 401, a redirect to the login page or off Canvas, any
   redirect from /api/v1/users/self, or an HTML page where JSON was expected.
 
-How a cookie gets here: `connect()` (the user pasted it, see
-`herald-canvas connect`) or `save_browser()` (recovery.py exported it from
-its headless browser after an SSO round trip).
+How a cookie gets here: `connect()`, a cookie the user pasted in chat (the
+chat bridge hands it to `herald-canvas connect` on stdin), or
+`connect_cookies()`, cookies the browser extension delivered through Herald's
+browser bridge (`herald-canvas connect --cookies-json`). See relogin.py for
+how Herald asks for one.
 """
 from __future__ import annotations
 
@@ -224,25 +226,35 @@ class SessionStore:
 
     # -- getting a session --------------------------------------------------
     def connect(self, text: str) -> dict:
-        """Check a pasted cookie against /api/v1/users/self and keep it only
-        if Canvas says who it belongs to. Returns {"name": ..., "id": ...}."""
+        """A pasted cookie (see `parse_cookies`)."""
         pasted = parse_cookies(text)
-        cookies = [{"name": n, "value": v, "domain": self.host, "path": "/", "expires": -1,
-                    "secure": True, "httpOnly": True, "sameSite": "Lax"} for n, v in pasted.items()]
+        return self.connect_cookies([{"name": n, "value": v, "domain": self.host, "path": "/",
+                                      "expires": -1, "secure": True, "httpOnly": True,
+                                      "sameSite": "Lax"} for n, v in pasted.items()])
+
+    def connect_cookies(self, cookies: list[dict]) -> dict:
+        """Check cookies against /api/v1/users/self and keep them only if
+        Canvas says who they belong to. Returns {"id", "name"}. Cookies for
+        any other host are dropped first."""
+        cookies = [c for c in cookies if isinstance(c, dict) and self._ours(c)
+                   and isinstance(c.get("name"), str) and isinstance(c.get("value"), str)]
+        if not any(c["name"] in SESSION_COOKIES for c in cookies):
+            raise AuthRequired("there is no canvas_session cookie for " + self.host)
         with self.locked():
             self.session.cookies = self._jar(cookies)
             self.session.headers.pop("Authorization", None)
             response = self._send("GET", "/api/v1/users/self")
             if self._expired("/api/v1/users/self", response):
-                raise AuthRequired("Canvas did not accept that cookie (expired, or from another "
-                                   "browser session that has since logged out)")
+                raise AuthRequired("Canvas did not accept that cookie (expired, or from a "
+                                   "session that has since logged out)")
             user = checked_json(response)
             if not isinstance(user, dict) or not isinstance(user.get("id"), int):
                 raise AuthRequired("Canvas did not say who that cookie belongs to")
-            try:
-                self._refresh_csrf()
-            except (AuthRequired, CanvasError):
-                pass  # reads work without it; a write fetches it again
+            if not self._csrf():
+                try:
+                    self._refresh_csrf()
+                except (AuthRequired, CanvasError):
+                    pass  # reads work without it; a write fetches it again
             kept = []
             try:
                 kept = [c for c in self.read().get("cookies", []) if not self._ours(c)]
@@ -250,28 +262,3 @@ class SessionStore:
                 pass
             self.save(kept + self._dump())
         return {"id": user["id"], "name": user.get("name") or user.get("short_name") or ""}
-
-    def save_browser(self, cookies):
-        """Cookies exported from recovery.py's browser context."""
-        with self.locked():
-            self.save([{k: c.get(k) for k in ("name", "value", "domain", "path", "expires",
-                                               "secure", "httpOnly", "sameSite")}
-                       for c in cookies])
-
-    def cookies_for_browser(self):
-        """The saved cookies in Playwright's add_cookies shape (all of them:
-        the SSO ones are what make a silent round trip possible)."""
-        try:
-            record = self.read()
-        except AuthRequired:
-            return []
-        out = []
-        for c in record.get("cookies", []):
-            item = {"name": c["name"], "value": c["value"], "domain": c["domain"],
-                    "path": c.get("path") or "/", "secure": bool(c.get("secure", True)),
-                    "httpOnly": bool(c.get("httpOnly", False)),
-                    "sameSite": c.get("sameSite") if c.get("sameSite") in ("Strict", "Lax", "None") else "Lax"}
-            if c.get("expires") and c["expires"] > 0:
-                item["expires"] = c["expires"]
-            out.append(item)
-        return out

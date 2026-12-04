@@ -318,7 +318,7 @@ def get_request(request_id: str) -> dict | None:
     return None
 
 
-def _fulfil(integration: str) -> None:
+def fulfil(integration: str) -> None:
     """A fresh, verified cookie satisfies every open request for its
     integration, whoever sent it and whether or not it named one."""
     with _lock("requests"):
@@ -407,7 +407,7 @@ def deliver(device: str, integration: str, body: dict) -> tuple[int, dict]:
         _audit("bridge.cookies", integration, f"refused {len(cookies)} cookies from {device}: "
                                               f"{line[:120] or 'not accepted'}", device)
         return 422, {"error": line[:200] or "not accepted"}
-    _fulfil(integration)
+    fulfil(integration)
     _audit("bridge.cookies", integration,
            f"kept {len(cookies)} cookies from {device}" + (f" for {request_id}" if request_id else ""),
            request_id or device)
