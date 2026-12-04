@@ -91,10 +91,11 @@ class Wording(unittest.TestCase):
 
 class Guide(unittest.TestCase):
     def test_lists_only_enabled_providers(self):
-        with patch.object(config, 'enabled_engines', return_value=('claude',)):
-            self.assertNotIn('/codex', topicstatus.guide())
-        with patch.object(config, 'enabled_engines', return_value=('claude', 'codex')):
-            self.assertIn('/claude, /codex  Switch provider', topicstatus.guide())
+        with patch.object(config, 'enabled_engines', return_value=('opencode',)):
+            self.assertNotIn('/engine', topicstatus.guide())
+        with patch.object(config, 'enabled_engines', return_value=('opencode', 'codex')):
+            self.assertIn('/engine <name>  Switch engine (opencode, codex)', topicstatus.guide())
+        self.assertIn('yes A7', topicstatus.guide())
 
 
 

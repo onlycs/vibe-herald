@@ -10,7 +10,7 @@ request was refused on one engine and silently allowed on the other, and the
 user could not change what either did without editing the engine's own flags.
 The day this was written, auto mode refused (correctly, by its own lights) to let
 Herald finish a feature its owner had asked for, and the owner switched the
-Telegram sessions to `bypassPermissions` -- leaving Claude exactly where Codex
+chat sessions to `bypassPermissions` -- leaving Claude exactly where Codex
 already was.
 
 This module is what replaces the borrowed half. Every rule here is a setting
@@ -795,7 +795,7 @@ def load(root: str, home: str) -> Settings:
 
 
 def engine_mode(surface: str, root: str, home: str) -> str:
-    """auto or herald, for one surface (telegram, cycle, think, brain)."""
+    """auto or herald, for one surface (chat, cycle, think, brain)."""
     raw = raw_config(root, home)
     mode = (raw.get("surfaces") or {}).get(surface) or raw.get("engine_mode") or "auto"
     return mode if mode in ("auto", "herald") else "auto"

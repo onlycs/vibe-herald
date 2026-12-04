@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Notice that a daemon has stopped working, not just that it has stopped.
 
-This exists because of 8 Sep 2026. herald-telegram leaked one SQLite
+This exists because of 8 Sep 2026. The chat bridge (then herald-telegram) leaked one SQLite
 connection per 50s poll (see the comment on db.session), exhausted its 1024-fd
-limit after seven hours, and went completely deaf on Telegram at 08:23 -- while
+limit after seven hours, and went completely deaf at 08:23 -- while
 `systemctl status` showed it green, `active (running)`, the whole time. The old
 watchdog only ran `herald-brain ensure`, so nothing noticed for two hours. The user
 noticed, which is the wrong way to find out.
@@ -20,7 +20,7 @@ job". Three kinds of probe, in rising order of how much they actually prove:
                                                          Telegram outage)
 
 A heartbeat is the real test, so anything long-lived should have one. The
-Telegram bridge already did, for free: `_checkpoint()` writes
+chat bridge already does, for free: `_checkpoint()` writes
 collector_state.last_run on every quiet poll, so that row stops moving the
 instant the poll loop stops working, whatever systemd believes. The health
 webhook is request-driven and has no natural heartbeat, so it gets a socket
@@ -287,7 +287,7 @@ def _expected_exit(rule: str | None, home: str | None = None) -> int:
 def check_guard(state: dict) -> None:
     """Is the guard still registered, and does it still block?
 
-    Since 4 Oct 2026 Telegram sessions may run with Claude's own checks off
+    Since 4 Oct 2026 chat sessions may run with Claude's own checks off
     (`safety.engine_mode: herald`), which leaves tools/guard.py as the only
     thing between a session and the machine -- as it always was for Codex.
     Under bypass a session can edit `.claude/settings.json` like any file, and
@@ -348,7 +348,13 @@ def main() -> int:
         elif out and "already running" not in out:
             log(f"brain: {out}")
 
-    check_daemon("herald-telegram.service", state, heartbeat="telegram")
+    check_daemon("herald-chat.service", state, heartbeat="chat")
+    from herald import chat  # noqa: PLC0415
+    if "signal" in chat.configured() and config.get("signal.manage_daemon", True) is not False:
+        from urllib.parse import urlparse  # noqa: PLC0415
+        from herald.chat import signal as sig  # noqa: PLC0415
+        url = urlparse(sig.rpc_url())
+        check_daemon("herald-signal.service", state, tcp=(url.hostname or "127.0.0.1", url.port or 8080))
     check_daemon("herald-health-webhook.service", state,
                  tcp=(config.secret("health.webhook_bind", "127.0.0.1"), 8790))
 

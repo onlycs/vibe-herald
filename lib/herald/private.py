@@ -1,6 +1,6 @@
 """Private sessions: Herald may read anything and can save or change nothing.
 
-A private session is asked for by name (`/private` in a Telegram topic,
+A private session is asked for by name (`/private` in a chat topic,
 `herald think --private`). For as long as it lasts, the engine and everything
 it starts run inside a bubblewrap sandbox in which the whole filesystem is
 mounted read-only. A prompt asking the model to write nothing would hold only
@@ -37,7 +37,7 @@ which read `HERALD_PRIVATE` from the environment the sandbox sets:
   the accident and the misled session. It cannot stop a determined one.
 
 Herald's own bookkeeping stays out as well: no `runs` row, no anomaly log, no
-Telegram session record, and the bridge keeps a private session's pointer in
+chat session record, and the bridge keeps a private session's pointer in
 memory only.
 
 Standard library only, like `safety.py`: the guard reads `ENV` by name and the

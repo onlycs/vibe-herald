@@ -28,7 +28,7 @@ LOG="$HERALD_ROOT/logs/brain.log"
 # while the actual memory sat in files it could re-read for free. A fresh
 # session that reads the ledger is the same Herald and starts cheap.
 #
-# Telegram runs as its own service (herald-telegram) rather than through
+# Chat runs as its own service (herald-chat) rather than through
 # --channels, which only attaches to a single interactive session and would have
 # reintroduced exactly that problem for the surface the user uses most.
 
@@ -43,9 +43,9 @@ case "${1:-status}" in
   stop|attach) ;;
   *) if ! "$HERALD_ROOT/venv/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]+"/lib"); from herald import config; sys.exit(0 if config.remote_control_enabled() else 1)' "$HERALD_ROOT"; then
        # Stop a previously opted-in server if the provider was disabled.
-       # It is this surface's tmux session, never a Telegram turn.
+       # It is this surface's tmux session, never a chat turn.
        tmux has-session -t "$SESSION" 2>/dev/null && tmux kill-session -t "$SESSION" 2>/dev/null || true
-       echo "Claude Remote Control is disabled; use herald attach or Telegram."
+       echo "Claude Remote Control is disabled; use herald attach or chat."
        exit 0
      fi ;;
 esac

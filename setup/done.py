@@ -27,7 +27,7 @@ def prompt(state: State) -> Prompt:
     exts = [e.name for e in extensions.enabled()]
     jobs = services.status()
     from herald import chat as _chat
-    telegram = _chat.available()
+    chat_ready = _chat.available()
 
     lines = [
         (f"**{agent} is yours now, {who['first']}.**" if config.get("user.name")
@@ -38,7 +38,7 @@ def prompt(state: State) -> Prompt:
         "- every 30 minutes: it reads whatever you connected ("
         + (friendly(on) or "nothing yet") + ")",
         "- 06:30: a digest of what matters that day"
-        + (", sent to chat" if telegram else
+        + (", sent to chat" if chat_ready else
            ". **Nothing carries it to your phone yet.** It is written to a file "
            "in your Herald folder and that is all. `herald setup --step "
            "chat` fixes that in five minutes."),
@@ -49,7 +49,7 @@ def prompt(state: State) -> Prompt:
         "**How to talk to it**",
         "",
     ]
-    if telegram:
+    if chat_ready:
         lines.append("- message the bot. That is a real conversation with the "
                      "same agent. It remembers through its notes, not through "
                      "the chat history.")

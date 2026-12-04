@@ -40,7 +40,7 @@ def status(state: State) -> tuple[str, str]:
 def prompt(state: State) -> Prompt:
     kind = services.platform_name()
     from herald import chat as _chat
-    telegram = _chat.available()
+    chat_ready = _chat.available()
     lines = []
     why = services.unavailable_reason()
     if why and kind == "systemd":
@@ -54,7 +54,7 @@ def prompt(state: State) -> Prompt:
                      "reading what you connected every 30 minutes, a digest at "
                      "06:30, a look for opportunities twice a day, and a check "
                      "every 5 minutes that everything is still working"
-                     + (", plus the chat connection." if telegram else "."))
+                     + (", plus the chat connection." if chat_ready else "."))
         ok, how = services.enable_linger()
         if not ok:
             lines.append(f"\n**One command needs your password**, and setup "
@@ -65,14 +65,14 @@ def prompt(state: State) -> Prompt:
         lines.append("The container will start running Herald's jobs: reading "
                      "what you connected every 30 minutes, a digest at 06:30 in "
                      "your timezone, and a look for opportunities twice a day"
-                     + (", plus the chat connection." if telegram else ".")
+                     + (", plus the chat connection." if chat_ready else ".")
                      + "\n\nThey run for as long as the container does. Docker "
                      "starts it again after a restart of the computer.")
     elif kind == "launchd":
         lines.append("Herald will set itself up to run in the background: "
                      "reading what you connected every 30 minutes, a digest at "
                      "06:30, and a look for opportunities twice a day"
-                     + (", plus the chat connection." if telegram else "."))
+                     + (", plus the chat connection." if chat_ready else "."))
         lines.append("\nOn a laptop, something scheduled for 06:30 runs when "
                      "the laptop next wakes, so the digest arrives late rather "
                      "than not at all.")
@@ -97,7 +97,7 @@ def prompt(state: State) -> Prompt:
 def apply(state: State, answers: dict) -> Outcome:
     warnings = []
     from herald import chat as _chat
-    telegram = _chat.available()
+    chat_ready = _chat.available()
 
     try:
         result = services.install()
@@ -109,7 +109,7 @@ def apply(state: State, answers: dict) -> Outcome:
     if result["platform"] == "none":
         warnings.append(result.get("note", ""))
     else:
-        units = services.wanted_units(telegram)
+        units = services.wanted_units(chat_ready)
         if result["platform"] == "systemd":
             for unit, ok, err in services.enable_systemd(units):
                 if not ok:

@@ -28,8 +28,8 @@ refuses:
 
 **confirm**
     Sends only after you tap yes on your phone. The request goes into the
-    `approvals` table, Telegram shows you the exact recipient and the exact
-    text with two buttons, and this process waits for the answer. The Telegram
+    `approvals` table, chat shows you the exact recipient and the exact
+    text as a card to answer, and this process waits for the answer. The chat
     bridge only records the decision -- it never sends the message -- so
     nothing here can approve itself, and an unanswered request expires rather
     than eventually going through.

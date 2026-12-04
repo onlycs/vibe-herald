@@ -1,7 +1,7 @@
 """Who is actively mid-turn, right now, across Herald's conversational surfaces.
 
 Restarting a service out from under a live turn kills it before its reply goes
-out. Telegram's send() only happens after the turn's subprocess exits, so a
+out. The chat bridge's send() only happens after the turn's subprocess exits, so a
 `systemctl restart` issued while that turn is still running kills the very
 process that was going to deliver the answer -- silently, with nothing left to
 explain why the user never heard back.
@@ -9,7 +9,7 @@ explain why the user never heard back.
 The design this exists for: a session that just edited Herald's own code never
 restarts anything itself. It calls `herald restart --defer`, which only ever
 writes a request file (see `request_restart` / `pending_restart`) -- always
-safe, even from inside the live turn asking for it. `bin/herald-telegram`'s
+safe, even from inside the live turn asking for it. `bin/herald-chat`'s
 own dispatcher is what actually watches for that request and acts on it, and
 it only ever checks *after* a turn's Turn has already exited, never from
 inside one -- so there is no "am I my own blocker" question to answer here.
@@ -92,7 +92,7 @@ def request_restart(units: list[str], reason: str) -> None:
     """Ask for a restart without performing one.
 
     Safe to call from inside a live turn -- it only ever writes a file.
-    Whichever surface next finds itself idle (see `bin/herald-telegram`'s
+    Whichever surface next finds itself idle (see `bin/herald-chat`'s
     main loop) is responsible for noticing this and acting on it.
     """
     RESTART_REQUEST.parent.mkdir(parents=True, exist_ok=True)

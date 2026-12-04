@@ -1,4 +1,4 @@
-"""Continue a Telegram turn that a usage limit stopped, once the limit has reset.
+"""Continue a chat turn that a usage limit stopped, once the limit has reset.
 
 A turn that runs out of quota now waits for the user's limit-choice button,
 and an unanswered card defaults to waiting once the reset arrives (13 Nov 2026).

@@ -382,7 +382,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_cards_code ON chat_cards (code);
 CREATE TABLE IF NOT EXISTS actions (
     id          INTEGER PRIMARY KEY,
     ts          TEXT NOT NULL,
-    actor       TEXT NOT NULL,          -- collector:campus_calendar, cycle:scout, telegram, ...
+    actor       TEXT NOT NULL,          -- collector:campus_calendar, cycle:scout, chat, ...
     tier        TEXT NOT NULL,          -- green | amber | red
     kind        TEXT NOT NULL,          -- calendar.create, task.create, gmail.label, ...
     target      TEXT,                   -- the thing acted on: calendar name, list, message id
@@ -528,7 +528,7 @@ def connect() -> sqlite3.Connection:
 # pass does. In a short-lived collector that is invisible. In a daemon it is
 # fatal: the old Telegram bridge checkpointed once per 50s poll, leaked one connection
 # (two fds, counting the WAL) each time, and hit the 1024-fd limit after ~7
-# hours -- going deaf on Telegram while systemd still showed it green.
+# hours -- going deaf while systemd still showed it green.
 # 8 Sep 2026.
 @contextlib.contextmanager
 def session():
