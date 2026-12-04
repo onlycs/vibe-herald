@@ -47,9 +47,12 @@ def _fresh_config():
 
     from herald import config
     want = os.environ.get("HERALD_HOME")
-    if want and str(config.HOME) != str(pathlib.Path(want).expanduser()):
+    default = pathlib.Path("~/.herald").expanduser()
+    if want and pathlib.Path(config.HOME) == default != pathlib.Path(want).expanduser():
         # test_config/test_capabilities reload the module without HERALD_HOME
-        # in their tearDown, which points it at ~/.herald.
+        # in their tearDown, which points it at the real ~/.herald. Only that
+        # is repaired: a class that patches config.HOME for all its tests
+        # (test_browse_daemon) keeps its own home.
         importlib.reload(config)
     config.reload()
     yield
