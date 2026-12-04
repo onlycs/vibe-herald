@@ -537,3 +537,19 @@ class OverlayTests(unittest.TestCase):
                 self.assertEqual(config.secret("purelymail.password"), "from-secret")
             config._secrets = None
             config.reload()
+
+
+class PreflightTests(unittest.TestCase):
+    def test_opencode_preflight_checks_the_server_and_model(self):
+        sys.path.insert(0, str(ROOT))
+        from setup import preflight
+        fake = FakeOpenCode()
+        self.addCleanup(fake.close)
+        with mock.patch.dict(os.environ, {"HERALD_OPENCODE_URL": fake.url, "OPENCODE_SERVER_PASSWORD": "x"}):
+            rows = preflight.opencode_checks()
+            self.assertTrue(all(r["ok"] for r in rows), rows)
+            with mock.patch.dict(os.environ, {"HERALD_OPENCODE_MODEL": "claude-agent/nope"}):
+                self.assertFalse(preflight.opencode_checks()[1]["ok"])
+        with mock.patch.dict(os.environ, {"HERALD_OPENCODE_URL": "http://127.0.0.1:9"}):
+            row, = preflight.opencode_checks()
+            self.assertFalse(row["ok"])

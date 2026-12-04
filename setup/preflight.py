@@ -82,6 +82,30 @@ INSTALL = {
 LOGIN = {"kiro": "kiro-cli login", "claude": "claude auth login", "codex": "codex login"}
 
 
+def opencode_checks() -> list[dict]:
+    """The OpenCode server answers, accepts the password, and offers the
+    configured model. No prompt is sent."""
+    from herald import opencode as oc  # noqa: PLC0415
+    url = oc.base_url()
+    try:
+        models = oc.Client(timeout=10).models(oc.location())
+    except oc.OpenCodeError as exc:
+        auth = exc.status in (401, 403)
+        return [dict(name="OpenCode server", ok=False, required=True,
+                     detail="password refused" if auth else "unreachable",
+                     fix=("Set OPENCODE_SERVER_PASSWORD to the server's password." if auth else
+                          f"Check HERALD_OPENCODE_URL ({url}) and that the server is up."))]
+    want = oc.model_ref(oc.default_model())
+    found = any(m.get("providerID") == want["providerID"] and m.get("id") == want["id"]
+                for m in models)
+    return [dict(name="OpenCode server", ok=True, required=True, detail=f"reachable at {url}",
+                 fix=""),
+            dict(name="OpenCode model", ok=found, required=True,
+                 detail=f"{want['providerID']}/{want['id']}" + ("" if found else " not offered"),
+                 fix="Sign the provider in on the OpenCode server, or set HERALD_OPENCODE_MODEL "
+                     "to a model `herald` lists under /models.")]
+
+
 def provider_checks() -> list[dict]:
     """Only selected CLIs and their subscription logins are required.
 
@@ -93,6 +117,9 @@ def provider_checks() -> list[dict]:
         return [dict(name="Model provider choice", ok=False, required=True,
                      detail="not chosen", fix="Run `herald setup --step providers`.")]
     for engine in config.enabled_engines():
+        if engine == "opencode":
+            out += opencode_checks()
+            continue
         name = {"claude": "Claude Code", "codex": "Codex CLI", "kiro": "Kiro CLI"}[engine]
         cmd = config.engine_settings(engine).get("cmd") or engine
         installed = bool(shutil.which(cmd, path=config.agent_env()["PATH"]))

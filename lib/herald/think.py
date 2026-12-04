@@ -3060,11 +3060,11 @@ def think(prompt: str, *, label: str,
     # Explicit auto leaves the selected CLI's native effort default.
     effort = (None if isinstance(effort, str) and effort.strip().lower() == "auto" else
               normalize_effort(effort) or normalize_effort(config.get(f"{block}.effort")))
-    if model is None:
-        model = config.get(f"{block}.model")
     if model is None and engine == "opencode":
         from . import opencode as oc  # noqa: PLC0415
-        model = oc.default_model()
+        model = oc.default_model()  # HERALD_OPENCODE_MODEL, then engines.opencode.model
+    if model is None:
+        model = config.get(f"{block}.model")
     # Who decides what a Claude session may do without asking. Since 4 Oct 2026
     # this is Herald's `safety.engine_mode`, per surface: "auto" keeps Claude's
     # own classifier on top of Herald's guard; "herald" makes the guard
