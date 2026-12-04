@@ -199,6 +199,11 @@ class Transport:
         chat, or a group or room whose only human member is the owner."""
         raise NotImplementedError
 
+    def maintain(self) -> list[str]:
+        """Periodic housekeeping (accepting the owner's invitations). Returns
+        the conversations it joined."""
+        return []
+
     # -- receiving -----------------------------------------------------------
 
     def fetch(self, attachment: Attachment, dest_dir: pathlib.Path) -> pathlib.Path | None:

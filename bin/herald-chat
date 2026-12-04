@@ -2348,6 +2348,21 @@ def _retry_deliveries() -> None:
         time.sleep(5)
 
 
+def _maintain(state: dict) -> None:
+    """Every few minutes: let each transport accept the owner's invitations,
+    and greet a conversation that became a topic that way."""
+    while True:
+        for name in chat.configured():
+            try:
+                joined = chat.get(name).maintain()
+            except Exception as exc:  # noqa: BLE001
+                print(f"{name}: maintenance skipped ({type(exc).__name__})", file=sys.stderr)
+                continue
+            for conversation in joined:
+                _welcome(Event(transport=name, conversation=conversation, kind="membership"), state)
+        time.sleep(300)
+
+
 def _receiver(name: str, state: dict, inbox: queue.Queue, stop: threading.Event) -> None:
     """One transport's incoming events, onto the shared queue."""
     while not stop.is_set():
@@ -2408,6 +2423,7 @@ def main() -> int:
           f"({len(state.get('threads', {}))} conversation(s))", flush=True)
     threading.Thread(target=_resume_after_limits, args=(state,), daemon=True).start()
     threading.Thread(target=_retry_deliveries, daemon=True).start()
+    threading.Thread(target=_maintain, args=(state,), daemon=True).start()
     _recover_turns(state)
     _notify_service("READY=1\nWATCHDOG=1")
     inbox: queue.Queue = queue.Queue()

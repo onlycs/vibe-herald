@@ -180,6 +180,18 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(names["g.MINE"], True)
         self.assertEqual(names["g.SHARED"], False)
 
+    def test_invitations_to_owner_only_groups_are_accepted(self):
+        self.cli.results["listGroups"] = [
+            {"id": "OWNERS", "name": "Plans", "isMember": False,
+             "members": [{"number": OWNER_NUMBER, "uuid": OWNER}], "pendingMembers": [{"number": BOT}]},
+            {"id": "CROWD", "name": "Party", "isMember": False,
+             "members": [{"uuid": OWNER}, {"number": "+15553333"}], "pendingMembers": [{"number": BOT}]},
+            {"id": "MINE", "name": "Work", "isMember": True, "members": [{"uuid": OWNER}, {"number": BOT}]},
+        ]
+        self.assertEqual(self.t.maintain(), ["g.OWNERS"])
+        accepted = [c["params"] for c in self.cli.calls if c["method"] == "updateGroup"]
+        self.assertEqual(accepted, [{"groupId": "OWNERS"}])
+
     def test_owner_is_recognised_by_aci_or_alias(self):
         event = self.t.parse({"envelope": {"sourceUuid": OWNER, "sourceNumber": OWNER_NUMBER,
                                            "timestamp": 5, "dataMessage": {"timestamp": 5, "message": "hi"}}})

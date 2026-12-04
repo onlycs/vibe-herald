@@ -302,6 +302,29 @@ class SignalTransport(Transport):
             self._groups_at = 0.0
         return f"g.{gid}"
 
+    def maintain(self) -> list[str]:
+        """Accept invitations to groups whose only other member is the owner.
+
+        A group the owner creates and adds the bot to can leave the bot a
+        pending member until it accepts (`updateGroup` on that group). Any
+        group with somebody else in it stays declined."""
+        joined = []
+        mine = self._self_ids()
+        for gid, group in self._refresh_groups(force=True).items():
+            pending = self._members(group.get("pendingMembers"))
+            if group.get("isMember") or not any(m & mine for m in pending):
+                continue
+            everyone = list(group.get("members") or []) + list(group.get("pendingMembers") or [])
+            if not self._group_eligible({**group, "isMember": True, "members": everyone}):
+                continue
+            result, error, _ = self.rpc("updateGroup", {"groupId": gid}, timeout=60)
+            chatlog.sent(NAME, "acceptGroup", f"g.{gid}", ok=result is not None, error=error or None)
+            if result is not None:
+                joined.append(f"g.{gid}")
+        if joined:
+            self._groups_at = 0.0
+        return joined
+
     def eligible(self, conversation: str) -> bool:
         if conversation == "dm":
             return True
