@@ -41,6 +41,17 @@ NS = {
 for _p, _u in NS.items():
     ET.register_namespace(_p if _p != "d" else "D", _u)
 
+def _qname(prop: str) -> str:
+    """The element name for a "prefix:local" property in a PROPFIND body.
+
+    Only the DAV: prefix is rewritten (to the declared `D`). A substring
+    replace once turned "card:addressbook-home-set" into "carD:...", an
+    undeclared prefix, and Purelymail rejected the body with 400.
+    """
+    prefix, _, local = prop.partition(":")
+    return f"D:{local}" if prefix == "d" else prop
+
+
 READ_METHODS = {"PROPFIND", "REPORT", "GET", "OPTIONS", "HEAD"}
 TIMEOUT = 45
 MAX_REDIRECTS = 5
@@ -119,7 +130,7 @@ class Client:
     def propfind(self, url: str, props: list[str], depth: str = "0") -> list[dict]:
         body = ("<?xml version='1.0' encoding='utf-8'?><D:propfind xmlns:D='DAV:' "
                 + " ".join(f"xmlns:{p}='{u}'" for p, u in NS.items() if p != "d")
-                + "><D:prop>" + "".join(f"<{p.replace('d:', 'D:')}/>" for p in props)
+                + "><D:prop>" + "".join(f"<{_qname(p)}/>" for p in props)
                 + "</D:prop></D:propfind>")
         r = self.request("PROPFIND", url, body=body, headers={"Depth": depth})
         return parse_multistatus(r.content, r.final_url)
