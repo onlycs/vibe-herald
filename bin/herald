@@ -1846,6 +1846,8 @@ def cmd_secret(args) -> int:
         print(state)
         return 0 if state == "stored" else 1
 
+    if args.chat or args.handler or not secretintake.enabled():
+        return _secret_in_chat(args)
     try:
         req, url = secretintake.request(
             args.path, why=args.why or "", as_json=args.json, minutes=args.minutes,
@@ -1862,6 +1864,37 @@ def cmd_secret(args) -> int:
     else:
         # Nowhere to push, so this is someone at a terminal: the link is theirs.
         print(f"request {req['id']}: chat did not take it. Open:\n  {url}")
+    if args.wait:
+        state = secretintake.wait(req["id"])
+        print(state)
+        return 0 if state == "stored" else 1
+    return 0
+
+
+def _secret_in_chat(args) -> int:
+    """`herald secret request --chat`: the card goes to the conversation the
+    asking turn is in, and the chat bridge takes the answer."""
+    from herald import chat, notify, secretintake  # noqa: PLC0415
+    topic = notify.live_topic() or (chat.home_topic(create=False) if chat.available() else None)
+    if not topic:
+        print("no chat conversation to ask in: run this from a chat turn, or set up a chat "
+              "transport (or an intake page: surfaces.secret_intake.url)", file=sys.stderr)
+        return 1
+    try:
+        req = secretintake.request_chat(args.path, why=args.why or "", topic=topic,
+                                        minutes=args.minutes, actor=args.actor,
+                                        as_json=args.json, handler=args.handler)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    sent = chat.send(topic, secretintake.chat_card(req))
+    if not sent.ok:
+        secretintake.cancel_chat(req)
+        print(f"chat did not take the request card: {sent.error}", file=sys.stderr)
+        return 1
+    secretintake.set_card(req, (sent.message_ids or [None])[0])
+    print(f"request {req['id']} ({req['code']}): asked for {req['path']} in {topic}; the "
+          f"answer goes straight to {'its handler' if req['handler'] else 'secrets.json'}")
     if args.wait:
         state = secretintake.wait(req["id"])
         print(state)
@@ -2738,6 +2771,13 @@ def main() -> int:
     sr.add_argument("--minutes", type=int, default=15, help="how long the link works")
     sr.add_argument("--wait", action="store_true", help="block until stored or expired")
     sr.add_argument("--actor", default="session")
+    sr.add_argument("--chat", action="store_true",
+                    help="take it in this chat conversation instead of a link (the default "
+                         "when no intake page is set): the bridge consumes the reply before "
+                         "any model, log or transcript sees it")
+    sr.add_argument("--handler",
+                    help="give the value on stdin to this program (in an enabled extension's "
+                         "bin/) instead of writing secrets.json; it checks and stores it")
     sh = se_sub.add_parser("has", help="whether a path is set (never its value)")
     sh.add_argument("path")
     ss = se_sub.add_parser("status", help="recent requests and their state")

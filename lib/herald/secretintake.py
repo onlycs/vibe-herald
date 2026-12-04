@@ -262,3 +262,200 @@ def prune(days: int = 7) -> int:
             f.unlink(missing_ok=True)
             n += 1
     return n
+
+
+# --------------------------------------------------------------------------
+# Over chat, when there is no intake page
+#
+# A deployment with no page exposed to the user's phone (this fork's
+# container) can still take a secret without a model seeing it: the chat
+# bridge itself takes it. `request_chat` opens a request bound to one
+# conversation and returns a card to post there. The bridge calls
+# `claim_chat` on every owner message *before* journaling or logging it; a
+# message that answers a pending request is consumed there and never becomes
+# a turn, a log row, a transcript line or model input. The value then goes to
+# secrets.json, or to a handler: a program inside an enabled extension's
+# bin/ that reads it on stdin, checks it and keeps it where it belongs (the
+# canvas extension's `herald-canvas connect` verifies a session cookie and
+# saves it in its own store).
+#
+# What answers a request: a message starting with the request's code
+# (`K4F2 <value>`), a reply quoting the card, or, for a request with a
+# handler (which checks what it gets), simply the next message in that
+# conversation. `cancel` (or `<code> cancel`) withdraws it. A failed check
+# leaves the request open and says so without repeating the value.
+#
+# What the chat network keeps is outside Herald's control: the pasted
+# message stays on the user's device and the network's servers, as any
+# message does, so the confirmation asks the user to delete it.
+
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+HANDLER_TIMEOUT = 180
+
+
+def _code() -> str:
+    return "".join(_random.choice(CODE_ALPHABET) for _ in range(4))
+
+
+def handler_argv(handler: list[str] | str | None) -> list[str] | None:
+    """The handler as an argv, if it is allowed: its program must be a file
+    inside the bin/ directory of an enabled extension. Anything else could
+    hand the pasted value to an arbitrary program."""
+    if not handler:
+        return None
+    import shlex  # noqa: PLC0415
+    argv = shlex.split(handler) if isinstance(handler, str) else list(handler)
+    if not argv:
+        return None
+    from . import extensions  # noqa: PLC0415
+    prog = pathlib.Path(argv[0])
+    for ext in extensions.enabled():
+        bindir = (ext.path / "bin").resolve()
+        candidate = (bindir / prog.name) if not prog.is_absolute() else prog.resolve()
+        if candidate.is_file() and candidate.resolve().parent == bindir:
+            return [str(candidate.resolve()), *argv[1:]]
+    raise ValueError(f"a handler must be a program in an enabled extension's bin/ "
+                     f"directory; {argv[0]!r} is not")
+
+
+def request_chat(path: str, *, why: str, topic: str, minutes: int = DEFAULT_MINUTES,
+                 actor: str = "session", as_json: bool = False,
+                 handler: list[str] | str | None = None) -> dict:
+    """Open a request answered in chat. Returns it; the caller posts
+    `chat_card(req)` to `topic` and records the message id with `set_card`."""
+    if not topic or ":" not in topic:
+        raise ValueError("a chat secret request needs the chat topic it is asked in")
+    argv = handler_argv(handler)
+    if argv is None and (problem := check_path(path)):
+        raise ValueError(problem)
+    why = " ".join((why or "").split())
+    if not why:
+        raise ValueError("say why with --why: the user sees it")
+    if len(why) > MAX_WHY:
+        raise ValueError(f"--why is limited to {MAX_WHY} characters")
+    if not 1 <= minutes <= MAX_MINUTES:
+        raise ValueError(f"--minutes must be between 1 and {MAX_MINUTES}")
+    # One open request per conversation: a newer one replaces the older.
+    for old in pending_chat(topic, all_=True):
+        _set(old, state="replaced")
+    token = _random.token_hex(24)
+    now = _now()
+    req = {"id": _hash(token)[:10], "key": _hash(token), "path": path, "why": why,
+           "json": bool(as_json), "replaces": argv is None and has(path), "actor": actor,
+           "thread_id": topic, "channel": "chat", "topic": topic, "code": _code(),
+           "handler": argv, "bare": argv is not None, "card": None,
+           "created": now, "expires": now + minutes * 60, "state": "pending"}
+    d = spool()
+    d.mkdir(parents=True, exist_ok=True)
+    d.chmod(0o700)
+    _write(req["key"], req)
+    return req
+
+
+def chat_card(req: dict) -> str:
+    how = (f"Send it as your next message here, or as `{req['code']} <value>`."
+           if req.get("bare") else
+           f"Send `{req['code']} <value>`, or reply to this message with it.")
+    minutes = max(1, round((req["expires"] - req["created"]) / 60))
+    return (f"🔑 Herald needs `{req['path']}` (request {req['code']}, open {minutes} minutes).\n\n"
+            f"Why, in the session's words: {req['why']}\n\n"
+            f"{how} Herald's chat bridge takes it before anything else sees it: it is "
+            f"not passed to the model, logged or kept in the conversation. "
+            f"Send `cancel` to withdraw the request.")
+
+
+def _set(req: dict, **changes) -> dict:
+    req.update(changes)
+    _write(req["key"], req)
+    return req
+
+
+def set_card(req: dict, message_id: str | None) -> None:
+    if message_id:
+        _set(req, card=str(message_id))
+
+
+def pending_chat(topic: str, *, all_: bool = False) -> list[dict]:
+    rows = [r for r in all_requests()
+            if r.get("channel") == "chat" and r.get("topic") == topic and r["state"] == "pending"]
+    return rows if all_ else rows[:1]
+
+
+def claim_chat(topic: str, text: str, *, reply_to: str | None = None) -> dict | None:
+    """Whether an owner message in `topic` answers a pending request.
+
+    Returns None (an ordinary message) or {"request": req, "value": str} or
+    {"request": req, "cancel": True}. Called by the bridge before the message
+    is journaled or logged, so None must be cheap and the common case."""
+    if not spool().is_dir():
+        return None
+    rows = pending_chat(topic)
+    if not rows:
+        return None
+    req = rows[0]
+    body = (text or "").strip()
+    if not body:
+        return None
+    head, _, rest = body.partition(" ")
+    if head.upper().rstrip(":") == req["code"]:
+        if rest.strip().lower() == "cancel":
+            return {"request": req, "cancel": True}
+        return {"request": req, "value": rest.strip()}
+    if body.lower() in ("cancel", "/cancel"):
+        return {"request": req, "cancel": True}
+    if req.get("card") and reply_to == req["card"]:
+        return {"request": req, "value": body}
+    if req.get("bare") and not body.startswith("/"):
+        return {"request": req, "value": body}
+    return None
+
+
+def cancel_chat(req: dict) -> None:
+    _set(req, state="cancelled")
+
+
+def fulfil_chat(req: dict, raw: str) -> tuple[bool, str]:
+    """Store or hand over a claimed value. (ok, a line for the user). Neither
+    the line nor anything logged contains the value."""
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    value = (raw or "").strip()
+    if not value:
+        return False, "Nothing was sent."
+    if len(value.encode()) > MAX_VALUE:
+        return False, f"That is longer than {MAX_VALUE // 1024} KB."
+    if req.get("handler"):
+        env = dict(os.environ, HERALD_SECRET_PATH=req["path"], HERALD_SECRET_REQUEST=req["id"])
+        try:
+            r = subprocess.run(req["handler"], input=value, text=True, capture_output=True,
+                               timeout=HANDLER_TIMEOUT, env=env)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"The handler could not run ({type(exc).__name__})."
+        line = next((ln.strip() for ln in (r.stdout or r.stderr or "").splitlines()
+                     if ln.strip()), "")
+        # A handler is trusted not to echo the value; this is a second guard.
+        if value in line:
+            line = ""
+        if r.returncode != 0:
+            return False, line or "It was not accepted."
+        summary = f"handed {req['path']} from chat to its handler"
+        message = line or "Accepted."
+    else:
+        if req["json"]:
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return False, "This one has to be JSON, and what was sent does not parse."
+        if problem := check_path(req["path"]):
+            return False, problem
+        config.set_secret(req["path"], value)
+        summary = (f"stored a value at secrets.{req['path']} from chat"
+                   + (", replacing the old one" if req["replaces"] else ""))
+        message = f"Stored `{req['path']}`."
+    _set(req, state="stored", stored=_now())
+    with db.session() as con:
+        db.record_action(con, actor="secret-intake", tier="green", kind="secret.store",
+                         target=req["path"] if req.get("handler") else f"secrets.{req['path']}",
+                         summary=summary, ref=req["id"])
+        con.commit()
+    return True, message
