@@ -324,7 +324,6 @@ class ApprovalTopic(unittest.TestCase):
         import os
         from chatfake import FakeTransport, install, uninstall
         from herald import notify
-        self.con.executescript(db.SCHEMA)   # the card table, beside this test's own
         signal = FakeTransport("signal")
         install(signal)
         self.addCleanup(uninstall)
