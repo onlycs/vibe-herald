@@ -59,14 +59,25 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [ ] tests (mock signal-cli and homeserver)
 
 ### 3. Purelymail over IMAP/SMTP/CalDAV/CardDAV, Google removed (branch: wip/pim)
-- [ ] IMAP reader with UIDVALIDITY/UID cursors
-- [ ] SMTP send (red, approval every time)
-- [ ] CalDAV events + VTODO tasks with sync-token/ctag cursors
-- [ ] CardDAV contacts
-- [ ] single write door replacing `gwrite.py`, `actions` audit, no iTIP
-- [ ] `herald amber` works on the new door
-- [ ] google-workspace skill and Google setup removed; new skill + setup step
-- [ ] tests (mock IMAP/SMTP/DAV)
+- [x] IMAP reader with UIDVALIDITY/UID cursors (`collectors/mail.py`,
+      `lib/herald/pim.py`)
+- [x] SMTP send (red `mail.send` in `red.py`, approval every time, copy
+      APPENDed to Sent)
+- [x] CalDAV events + VTODO tasks with sync-token/ctag/etag cursors
+      (`lib/herald/dav.py`, `collectors/calendars.py`, `collectors/tasks.py`)
+- [x] CardDAV contacts (`collectors/contacts.py`)
+- [x] single write door `lib/herald/pimwrite.py` replacing `gwrite.py`,
+      `actions` audit, no iTIP (no ATTENDEE added, SCHEDULE-AGENT=CLIENT,
+      `Schedule-Reply: F`, DAV POST classified red)
+- [x] `herald amber` works on the new door (same refusals)
+- [x] google-workspace skill and Google setup removed; `mail-calendar` skill,
+      `herald setup --step mail`, `herald mail|task|calendar|contact`
+- [x] tests (`tests/test_pim.py` with `tests/fakepim.py`: fake IMAP, SMTP,
+      CalDAV/CardDAV)
+- [x] Drive/Docs/Sheets writes removed (no Purelymail equivalent); Google
+      deps dropped from requirements.txt
+- [ ] live test against the real Purelymail account (needs Angad's app
+      password); CalDAV sync-collection and MKCALENDAR support unverified
 
 ### 4. Bundled extensions canvas, umd, transit (branch: wip/ext)
 - [x] vendored under `extensions/` with upstream attribution (f0d5d2a; each
@@ -76,8 +87,10 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [x] Canvas headless login (API token `canvas.token`, a4bca68)
 - [x] enabled by default for this install; keys documented (88c6e60,
       04f829a; each extension README has a "Deploy: what it needs" table)
-- [ ] after wip/pim merges: resolve every `TODO(pim-merge)` in
+- [x] after wip/pim merges: resolve every `TODO(pim-merge)` in
       `extensions/umd/lib/umd_pim.py` and `collectors/campus_calendar.py`
+      (done on wip/pim: the assumed API is the real one; `REQUIRES` adds
+      `calendar`)
 - [ ] container entrypoint runs `python setup/container_defaults.py` before
       `bin/herald-supervisor` (coordinator owns `docker/`)
 
@@ -198,9 +211,80 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 14. **`tools/check.py` now scans enabled bundled extensions** (tier rules and
     collector contract) as it already scanned personal ones.
 
+### PIM
+
+15. **Fact sources renamed to neutral names**: `mail` (kinds `message`,
+    `thread`, `label`), `calendar` (kinds `event`, `calendar`), `tasks`
+    (kinds `task`, `list`), `contacts` (kind `person`). Every consumer
+    (snapshot, scout, search, deadlines, calsync, applications,
+    opportunities, ledger skill) was updated. Collectors are `mail`,
+    `calendars` (not `calendar.py`: a script directory named like the stdlib
+    `calendar` module shadows it for `email` and `http.cookiejar`), `tasks`,
+    `contacts`. Old migrations that mention `gcal` are left as history.
+16. **Message identity is a hash of the Message-ID** (`pim.message_key`,
+    32 hex), stable across folders and moves; `data.folder` (inbox first),
+    `data.locations` ({folder: uid, uidvalidity, flags}), `data.labels` (IMAP
+    keywords plus every folder name), `data.message_id`, `data.thread_id`
+    (hash of the first References id). Raw messages are cached (mode 600)
+    under `ledger/raw/mail/<id>.eml` for images and attachments.
+17. **Event shape kept as gwrite's** (summary, start/end blocks, colorId,
+    extendedProperties.private, attendees, organizer) so calsync, deadlines,
+    amber, scout and umd did not change. `ical.py` maps it to VEVENT; Herald's
+    identity is one `X-HERALD-PRIVATE` JSON property; colorId is a 1-11
+    palette id written as RFC 7986 `COLOR` plus `X-HERALD-COLOR-ID`. Event ids
+    are resource names; one instance of a series is `<resource>#<recurrence
+    id>` and is written as an override. Calendar ids are collection URLs;
+    fact external_ids are `<calendar url>::<event id>`. `syncHash` now hashes
+    instants in UTC so a server's choice of zone cannot read as a hand edit.
+18. **The door's public API** (`lib/herald/pimwrite.py`): reads
+    `calendar_id`, `primary_calendar_name`, `calendars`, `calendar_window`,
+    `calendar_raw_window`, `calendar_event`, `tasklists`, `tasklist_id`,
+    `default_tasklist`, `build_event`, `summarize`, `merge_for_update`,
+    `field_hash`, `norm_title`, `same_start`, `compose`, `keyword`; writes
+    (each takes `con`, `actor`, logs, refuses in private mode)
+    `calendar_insert/update/patch/cancel/restore/delete_own/delete_synced`,
+    `calendar_create`, `task_create/complete/reopen`, `tasklist_create`,
+    `mail_label`, `mail_mark_read`, `mail_move`, `mail_trash`,
+    `mail_folder_create`, `mail_draft`, `contact_set_address`.
+19. **Policy polices protocols, not Google methods.** `policy.find_calls`
+    finds SMTP sends (red), IMAP STORE/COPY/MOVE/APPEND/CREATE/UID EXPUNGE
+    (amber), EXPUNGE/DELETE/SETACL (red), DAV PUT/DELETE/MKCALENDAR/PROPPATCH
+    (amber), POST/ACL (red); each family only in code mentioning its protocol.
+    `guard.decide_google` became `decide_tiers` (herald-mcp calls it
+    unconditionally now).
+20. **Secrets and settings.** One login: secrets `purelymail.username`,
+    `purelymail.password`. Settings `mail.imap_host` (imap.purelymail.com),
+    `mail.imap_port` (993), `mail.smtp_host` (smtp.purelymail.com),
+    `mail.smtp_port` (465), `mail.smtp_security` (ssl|starttls),
+    `mail.folders` (INBOX, \Sent), `mail.addresses`, `mail.initial_days`,
+    `mail.batch_per_folder`, `mail.cache_days`, `dav.url`
+    (https://purelymail.com), `dav.caldav_url`, `dav.carddav_url`,
+    `calendars.primary`, `tasks.default_list`. Capabilities `mail`,
+    `calendar`, `contacts` (on by default; "off" until the secrets exist).
+21. **Purelymail URLs verified** from purelymail.com/docs/setup/technical
+    (IMAP 993 TLS, SMTP 465 TLS or 587 STARTTLS) and /docs/webDav (CalDAV and
+    CardDAV: server https://purelymail.com, per-user URLs at
+    /manage/calDavUrl, /manage/cardDavUrl; "only the basic CalDAV RFC 4791";
+    no calendar UI). `/.well-known/caldav` and `/.well-known/carddav` answer
+    401 with Basic auth (exist). Sync-collection support is not documented,
+    hence the ctag/etag fallback.
+22. **The purelymail extension stays** for routing/Sieve red actions; its
+    `draft` now calls `pimwrite.mail_draft`, and its own mailbox collector is
+    superseded (leave `purelymail.address` unset so mail is read once).
+23. **Removed:** Drive/Docs/Sheets writes (`drive-upload` act kind), Google
+    Tasks/People/Gmail/Calendar code, `setup/google.py`, the
+    `google-workspace` skill, `{{GOOGLE}}` unit placeholders,
+    `google.credentials_dir`.
+
 ## Needs from Angad
 
 - (filled in as work proceeds)
+- Purelymail app password (Account > Security > App passwords), then
+  `herald setup --step mail` (or secrets `purelymail.username`,
+  `purelymail.password`). Optionally `calendars.roles` for each calendar and
+  `mail.folders` to add folders beyond INBOX and Sent (e.g. the umd campus
+  folder). Create "UMD Campus Events" with
+  `herald calendar create 'UMD Campus Events' --said '...'`.
 - Canvas personal access token -> secret `canvas.token`
   (ELMS: Account > Settings > Approved Integrations > New Access Token).
 - WMATA API key (developer.wmata.com, Default Tier) -> secret
@@ -212,10 +296,8 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 
 ## PIM: progress (branch wip/pim)
 
-- Done: `pim.py` (IMAP/SMTP), `dav.py` (read-only CalDAV/CardDAV), `ical.py`,
-  `pimwrite.py` (the door), collectors `mail`, `calendars`, `tasks`,
-  `contacts`; red `mail.send` over SMTP + Sent APPEND; policy/guard/check
-  police IMAP/SMTP/DAV; setup step `mail`; `herald mail|task|contact`; Google
-  code, skill, setup and tests removed. Suite and check green.
-- Next: tests with fake IMAP/SMTP/DAV; merge main + umd `TODO(pim-merge)`;
-  docs (architecture, README, skill `mail-calendar`); decisions below.
+- Done: everything in section 3 except a live test; main merged into
+  wip/pim and the umd `TODO(pim-merge)` markers resolved; docs updated.
+  `python -m pytest`: 1328 passed; `tools/check.py`: architecture holds (the
+  "nothing personal" check fails only when HOME=/data, environment-only).
+- Next: a live run against the real account once credentials exist.
