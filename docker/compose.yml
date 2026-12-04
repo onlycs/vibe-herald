@@ -24,6 +24,8 @@ services:
       - "127.0.0.1:8799:8799"
       # Herald's MCP server must be reachable from the OpenCode server.
       - "127.0.0.1:8790:8790"
+      # The browser bridge, for the canvas-bridge extension and login pings.
+      - "127.0.0.1:8791:8791"
     environment:
       HERALD_OPENCODE_URL: ${HERALD_OPENCODE_URL:-http://host.docker.internal:4096}
       OPENCODE_SERVER_PASSWORD: ${OPENCODE_SERVER_PASSWORD:?set it}

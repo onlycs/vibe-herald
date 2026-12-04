@@ -53,11 +53,17 @@ Back up the PVC; it is the whole person. The program is in the image.
 | port | what | expose |
 |---|---|---|
 | 8790 | `bin/herald-mcp`, Herald's tools for OpenCode sessions (`/mcp`, `/mcp-private`, `/healthz`) | ClusterIP Service `herald` in `assistant`; the OpenCode pod must reach it. Nothing outside the cluster should. A NetworkPolicy allowing only the OpenCode pod is recommended: the endpoint is a shell, protected by a bearer token. |
+| 8791 | `bin/herald-bridge`, the browser bridge: `/v1/pair`, `/v1/cookies/<integration>`, `/v1/push/subscribe`, `/push/` (page + service worker), `/healthz` | **The one port to publish through an ingress** (TLS, any hostname, e.g. `herald-bridge.<your domain>`): the canvas-bridge extension and the `/push/` page run in Angad's browser, wherever it is. Everything on it needs a device token except pairing (one-time codes, rate limited), the push page and health. Service port `bridge` on the same `herald` Service is fine. |
 | 8799 | setup page (`herald setup --web`, only while it runs) | not exposed; use `kubectl port-forward` |
 | 8080 | signal-cli JSON-RPC daemon, bound to 127.0.0.1 inside the pod | never |
 
 With the Service named `herald` the default `HERALD_MCP_URL`
 (`http://herald.assistant.svc.cluster.local:8790/mcp`) is already right.
+
+The ingress for 8791 must route only to port 8791, never to 8790 (a shell
+behind a bearer token) or 8799. Server-sent responses are small JSON; no
+websocket or long-lived connection is needed (login pings go through the
+browser's own push service, not through the ingress).
 
 ## Environment variables
 
@@ -71,6 +77,8 @@ With the Service named `herald` the default `HERALD_MCP_URL`
 | `HERALD_MCP_URL` | no | `http://herald.assistant.svc.cluster.local:8790/mcp` | how the OpenCode server reaches this pod's MCP server |
 | `HERALD_MCP_TOKEN`, `HERALD_MCP_PRIVATE_TOKEN` | no | generated on first start into `secrets.json` | bearer tokens for `/mcp` and `/mcp-private`. Herald serves and registers them itself, so leave unset unless you want them in a Secret |
 | `HERALD_MCP_PORT`, `HERALD_MCP_HOST` | no | `8790`, `0.0.0.0` | MCP listener |
+| `HERALD_BRIDGE_URL` | recommended | config `bridge.url` | the browser bridge's public https URL (the ingress), shown with `/pair` codes and used as the Web Push contact |
+| `HERALD_BRIDGE_PORT`, `HERALD_BRIDGE_HOST` | no | `8791`, `0.0.0.0` | browser bridge listener |
 | `HERALD_SIGNAL_ACCOUNT` | no | config `signal.account` | the account signal-cli is registered under (the bot's ACI, or its number) |
 | `HERALD_MATRIX_ACCESS_TOKEN` | no | secret `matrix.access_token` | Matrix bot token |
 | `HERALD_CONFIG_OVERLAY` | recommended | | path of a JSON file (mount a ConfigMap) merged **over** `config.json` |
@@ -115,7 +123,6 @@ Mount at e.g. `/etc/herald-secrets/secrets.json`, set
 {
   "purelymail": {"username": "<full address>", "password": "<Purelymail app password>"},
   "matrix": {"access_token": "<bot access token>"},
-  "canvas": {"token": "<ELMS personal access token>"},
   "transit": {"wmata_api_key": "<developer.wmata.com key>"}
 }
 ```
@@ -169,7 +176,26 @@ protocols. Leave `purelymail.address` unset unless you want the purelymail
 extension's admin/catch-all features; its mailbox collector would otherwise
 read the same mail the core one does.
 
-**Extensions** (bundled, on by default): canvas needs `canvas.token`; transit
+**Canvas** (bundled, on by default) uses Angad's own browser session, no token:
+
+1. Publish port 8791 through an ingress and set `HERALD_BRIDGE_URL` to it.
+2. Install the canvas-bridge extension (`browser/canvas-bridge/`, signed
+   `.xpi` from the `canvas-bridge-v*` GitHub release once the AMO key is in
+   the repo secrets) in Zen or LibreWolf, send `/pair` to Herald, and enter
+   the bridge URL and code in its options.
+3. Open `<bridge>/push/` in that browser, enter another `/pair` code, allow
+   notifications (LibreWolf: `dom.push.enabled` and
+   `dom.push.connection.enabled` true first). Herald then pings it when the
+   session lapses.
+4. Without the extension: when Herald asks in chat, paste the
+   `canvas_session` cookie as the next message there.
+
+Herald generates and keeps in the volume's `secrets.json`: the VAPID key
+pair (`bridge.push.vapid_*`), device token hashes (`bridge.devices.*`) and
+push subscriptions (`bridge.push.subscriptions.*`). `herald bridge status`
+lists them; `herald bridge revoke <device>` forgets one.
+
+**Other extensions**: transit
 needs `transit.wmata_api_key`; umd needs `umd.contact_email`, a CalDAV
 calendar named "UMD Campus Events" (`calendars.write.campus_event`;
 `herald calendar create "UMD Campus Events"`), and the folder campus mail is
