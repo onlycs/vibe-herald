@@ -1,12 +1,15 @@
-"""Questions in the asking Telegram topic, with durable answers and consent.
+"""Questions in the asking chat topic, with durable answers and consent.
 
 An answer goes back to the session that asked and to no other. A question
-asked from a Telegram turn may wake that same topic; any other asker reads its
+asked from a chat turn may wake that same topic; any other asker reads its
 answer with `result` or `wait`.
 
-Ordinary answers are choices or explicit replies to the question message.
-Consent requires the owner's Approve button. Neither grants a safety override
-nor executes the action described in the question.
+A question is a card (lib/herald/chat/cards.py). Ordinary answers are an
+option (by number, code, quote or reaction) or a quoted reply in the owner's
+own words. Consent needs the owner's explicit yes bound to this card: `yes
+Q7`, a quote of the card saying yes, or a 👍 on it. A "yes" that names no card
+is conversation, never consent. Neither grants a safety override nor executes
+the action described in the question.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import approvals, config, db, notify, private, red, tgtext
+from . import approvals, chat, db, notify, private, red
 
 CALLBACK = "question"
 
@@ -57,31 +60,31 @@ def result(question_id: int) -> dict:
     return row
 
 
-def asked_from(own: object | None, thread_id: int | None) -> bool:
-    """Whether the question lands in the asking process's own Telegram topic.
+def asked_from(own: str | None, topic: str | None) -> bool:
+    """Whether the question lands in the asking process's own chat topic.
 
     Only then may an answer re-enter that topic as a message. A terminal,
-    remote or scheduled session has no topic: its question is shown in Updates
-    (or wherever `--telegram-thread` says), which is somebody else's
+    remote or scheduled session has no topic: its question is shown in the
+    updates topic (or wherever `--topic` says), which is somebody else's
     conversation. Waking it hands the answer to a session that never asked. On
     25 Nov 2026 that session read an approval for a deploy and performed it
     from the question text, while the session that had asked was still
     waiting to do the same thing from its own working tree.
     """
-    return own is not None and notify._resolve(own) == thread_id
+    return own is not None and own == topic
 
 
 def request(question: str, *, options: list[str] | None = None, approval: bool = False,
             actor: str = "session", timeout: int = 86400, wake: bool = True,
-            thread_id: int | None = None) -> dict:
-    private.refuse("A Telegram question")
+            topic: str | None = None) -> dict:
+    private.refuse("A chat question")
     if not isinstance(question, str) or not question.strip():
         raise ValueError("a question needs text")
     if not 1 <= timeout <= 604800:
         raise ValueError("timeout must be between 1 second and 7 days")
     options = list(options or [])
     if approval and options:
-        raise ValueError("approval questions use fixed Approve / Decline buttons")
+        raise ValueError("approval questions use fixed Approve / Decline answers")
     if approval:
         options = ["Approve", "Decline"]
     if len(options) > 8 or len(set(options)) != len(options):
@@ -89,43 +92,38 @@ def request(question: str, *, options: list[str] | None = None, approval: bool =
     if any(not isinstance(o, str) or not o.strip() or len(o) > 80 for o in options):
         raise ValueError("each option must contain 1 to 80 characters")
     text = red.render("consent", {"question": question}) if approval else question
-    if not approval:
-        text += "\n\nTap a choice or reply to this message." if options else "\n\nReply to this message."
-    if len(text.encode("utf-16-le")) // 2 > tgtext.LIMIT - 100:
-        raise ValueError("the complete question must fit one Telegram message")
-    chat = notify._telegram_chat_id()
-    if not chat:
-        raise RuntimeError("Telegram is not configured")
-    own = notify._own_topic_thread(chat)
-    if thread_id is None:
-        thread_id = notify._resolve(own)
-    wake = wake and asked_from(own, thread_id)
+    own = notify.own_topic()
+    if topic is None:
+        topic = notify.ask_topic()
+    if not topic:
+        raise RuntimeError("no chat transport is configured")
+    if len(text) > notify.limit(topic) - 300:
+        raise ValueError("the complete question must fit one chat message")
+    wake = wake and asked_from(own, topic)
     with db.session() as con:
         approval_id = None
         if approval:
             approval_id = con.execute(
                 "INSERT INTO approvals (ts,actor,kind,target,summary,payload,state)"
                 " VALUES (?,?,'consent',?,?,?,'pending')",
-                (db.now(), actor, f"telegram:{chat}:{thread_id or 'main'}", question,
+                (db.now(), actor, f"chat:{topic}", question,
                  json.dumps({"question": question}))).lastrowid
         question_id = con.execute(
             "INSERT INTO questions (ts,actor,question,options,chat_id,thread_id,approval_id,wake,expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            (db.now(), actor, question, json.dumps(options), chat, thread_id,
+            " VALUES (?,?,?,?,?,NULL,?,?,?)",
+            (db.now(), actor, question, json.dumps(options), topic,
              approval_id, int(wake), time.time() + timeout)).lastrowid
-    extra = {"message_thread_id": thread_id} if thread_id else {}
     try:
-        response = notify._telegram_api(
-            "sendMessage", chat_id=chat, text=text,
-            link_preview_options={"is_disabled": True},
-            reply_markup={"inline_keyboard": [
-                [{"text": option, "callback_data": f"{CALLBACK}:{question_id}:{i}"}]
-                for i, option in enumerate(options)]}, **extra)
-        if not response or not response.get("ok") or not response.get("result", {}).get("message_id"):
-            raise RuntimeError("could not deliver the question to Telegram")
+        card = chat.send_card(
+            "question", topic, text,
+            [(option, f"{CALLBACK}:{question_id}:{i}") for i, option in enumerate(options)],
+            yes=0 if approval else None, no=1 if approval else None,
+            ttl=timeout, free_text=not approval, as_markdown=not approval)
+        if not card or not card.get("message_id"):
+            raise RuntimeError("could not deliver the question to chat")
         with db.session() as con:
             con.execute("UPDATE questions SET message_id=? WHERE id=?",
-                        (response["result"]["message_id"], question_id))
+                        (str(card["message_id"]), question_id))
     except Exception:
         with db.session() as con:
             con.execute("UPDATE questions SET state='expired' WHERE id=?", (question_id,))
@@ -136,52 +134,54 @@ def request(question: str, *, options: list[str] | None = None, approval: bool =
     return get(question_id)
 
 
-def answer(question_id: int, text: str, *, sender: int, message: dict,
+def _from_owner(topic: str, sender: str) -> bool:
+    try:
+        transport, _ = chat.transport_for(topic)
+    except (KeyError, ValueError):
+        return False
+    return transport.is_owner(sender)
+
+
+def answer(question_id: int, text: str, *, sender: str, topic: str, message_id: str,
            choice: int | None = None) -> dict | None:
-    """Called by the bridge only. Bind the owner, chat, topic and message."""
-    if sender != config.secret("telegram.user_id"):
-        return None
+    """Called by the bridge only. Binds the owner, the topic and the card."""
     row = get(question_id)
-    if ((message.get("chat") or {}).get("id") != row["chat_id"]
-            or message.get("message_id") != row["message_id"]
-            or (message.get("message_thread_id") or None) != row["thread_id"]):
+    if not _from_owner(topic, sender):
+        return None
+    if str(row["chat_id"]) != topic or str(row["message_id"]) != str(message_id):
         return None
     if choice is not None:
         if not 0 <= choice < len(row["options"]):
             return None
         text = row["options"][choice]
     elif row["approval_id"]:
-        return None  # A text reply, including "yes", cannot grant consent.
+        return None  # Free text, including "yes", cannot grant consent.
     if not text.strip():
         return None
+    by = f"{topic.split(':', 1)[0]}:{sender}"
     with db.session() as con:
         won = con.execute(
             "UPDATE questions SET state='answered',answer=?,answered_at=?,answered_by=?"
             " WHERE id=? AND state='pending' AND expires_at>?",
-            (text, db.now(), f"telegram:{sender}", question_id, time.time())).rowcount
+            (text, db.now(), by, question_id, time.time())).rowcount
         if not won:
             return None
         if row["approval_id"]:
             state = approvals.APPROVED if choice == 0 else approvals.DENIED
             won = con.execute(
                 "UPDATE approvals SET state=?,decided_at=?,decided_by=? WHERE id=? AND state='pending'",
-                (state, db.now(), f"telegram:{sender}", row["approval_id"])).rowcount
+                (state, db.now(), by, row["approval_id"])).rowcount
             if not won:
                 raise PermissionError("the consent request is no longer pending")
     return result(question_id)
 
 
-def reply(msg: dict) -> dict | None:
-    original = msg.get("reply_to_message") or {}
-    chat = (msg.get("chat") or {}).get("id")
-    rows = db.query("SELECT id FROM questions WHERE chat_id=? AND message_id=?",
-                    (chat, original.get("message_id")))
+def reply(topic: str, quoted: str, text: str, *, sender: str) -> dict | None:
+    """A quoted reply to a question card, in the owner's own words."""
+    rows = db.query("SELECT id FROM questions WHERE chat_id=? AND message_id=?", (topic, str(quoted)))
     if not rows:
         return None
-    original = {**original, "chat": msg.get("chat"),
-                "message_thread_id": msg.get("message_thread_id")}
-    return answer(rows[0]["id"], msg.get("text") or "",
-                  sender=(msg.get("from") or {}).get("id"), message=original)
+    return answer(rows[0]["id"], text or "", sender=sender, topic=topic, message_id=quoted)
 
 
 def wait(question_id: int) -> dict:

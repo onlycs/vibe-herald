@@ -221,7 +221,7 @@ def _index_facts(con, ledger, clean) -> int:
 
 def _index_conversations(con, ledger, clean) -> int:
     sessions = {r[0] for r in ledger.execute(
-        "SELECT DISTINCT session_id FROM runs WHERE label LIKE 'telegram%' AND session_id IS NOT NULL")}
+        "SELECT DISTINCT session_id FROM runs WHERE (label LIKE 'chat%' OR label LIKE 'telegram%') AND session_id IS NOT NULL")}
     known = {r["path"]: r["stamp"] for r in con.execute("SELECT * FROM files WHERE path LIKE 'session:%'")}
     changed = 0
     for sid, file in transcripts.locate(sessions).items():

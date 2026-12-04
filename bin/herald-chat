@@ -1,0 +1,2448 @@
+#!/usr/bin/env python3
+"""Chat bridge: Herald's conversational surface on Signal and Matrix.
+
+One process runs every configured chat transport (lib/herald/chat/). Signal
+is the primary network; Matrix runs beside it and is the fallback for
+unsolicited messages. Both look the same from here: an incoming `Event` with
+a sender, a conversation, text, attachments and a quoted message, and a
+`Transport` to answer through.
+
+One agent is not one session. `identity/`, `state/` and `facts.db` are the
+memory; a session is scratch paper. A fresh session that reads them is the
+same Herald, and it starts cheap. So this bridge owns the session lifecycle:
+
+  - a conversation continues while it is live, so follow-ups keep their thread
+  - it renews before its context fills, between turns and without being asked,
+    carrying the topic's work into the next session (see `handoff.py`)
+  - `/new` and `/clear` start over on request; replying to an old message
+    goes back to the session it came from
+
+Topics. Each conversation is a topic with its own session: the Signal direct
+chat with the owner ("General"), each Signal group that holds only the owner
+and the bot, each Matrix room the owner shares with the bot. `/topic <name>`
+opens a new one (a Signal group, a Matrix room).
+
+Only the configured owner can drive it. Everything from anyone else, and
+everything in a conversation where somebody else could read the answers, is
+logged and ignored.
+
+Approvals, questions and pickers are *cards* (lib/herald/chat/cards.py): the
+owner answers with the card's code (`yes A7`), by quoting it, or by reacting.
+The bridge records the answer and never performs the action.
+
+Recovery: a request is journaled (`chat_turns`) before the transport's cursor
+is saved; the native session is checkpointed as soon as the engine names it;
+an interrupted turn resumes on restart, and a completed answer waiting in the
+outbox is delivered without another model call.
+"""
+
+from __future__ import annotations
+
+import difflib
+import fcntl
+import json
+import os
+import pathlib
+import queue
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+
+from herald import activity, approvals, chat, config, db, obligations, questions, sessioninfo, study, think  # noqa: E402
+from herald import handoff, limitchoice, limitresume, private as private_mod, routing, topicstatus, usage  # noqa: E402
+from herald.chat import cards, commands as chatcommands, log as chatlog, markdown, outbox, sessions, state as chatstate, turns  # noqa: E402
+from herald.chat.base import Event, key_for, split_key  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from cycles import _snapshot  # noqa: E402
+
+NAME = "chat"
+# The live transcript: how long before the first one appears, and how much
+# of it to keep. The delay exists so a two-second answer never gets a
+# progress message at all. How often it may be edited is the transport's.
+PROGRESS_AFTER_SECONDS = 6
+PROGRESS_LIMIT = 1600
+PROGRESS_REFRESH_SECONDS = 30
+QUIET_NOTE_SECONDS = 60
+THINKING_NOTE_SECONDS = 20
+THINKING_STALE_SECONDS = 15
+TOOL_BULLET = "‣"
+# A topic is the conversation for as long as the user wants it to be; renewal
+# (context share, turn ceiling) handles growth. General, the direct chat, is
+# where digests land and quick questions go, so it still rotates after five
+# idle hours: a fresh subject there does not need the last one.
+GENERAL_IDLE_ROTATE_HOURS = 5
+IDLE_ROTATE_DAYS = 90
+MAX_TURNS = 250
+INBOX = "documents/inbox"
+MAX_DOWNLOAD = 100 * 1024 * 1024
+
+
+def interactive_tools(engine):
+    """Choose the tool policy the selected adapter can enforce."""
+    tools = ["Read", "Write", "Edit", "Glob", "Grep", "Bash"]
+    if engine != "kiro":
+        tools += ["Skill", "WebSearch", "WebFetch"]
+    return tools
+
+
+# Per-topic thinking level: `/effort high`, or the level as its own command.
+EFFORT_COMMANDS = {f"/{level}": level for level in think.EFFORTS}
+EFFORT_COMMANDS["/effort"] = None
+# Answered by this process from `runs`, never by a model.
+DEBUG_COMMANDS = ("/debug", "/session", "/context")
+OBLIGATION_COMMANDS = ("/obligations",)
+HELP_COMMANDS = ("/help", "/start")
+SESSION_COMMANDS = ("/new", "/clear", "/reset", "/stop", "/private", "/resume")
+TOPIC_COMMANDS = ("/topic", "/topics")
+PROMPT_COMMANDS = {
+    "/update": """The user requests updating this Herald install to the latest tagged release.
+Load the herald-self skill, then run `herald mode` and `herald update --check`.
+If this is a tracking install and a release is available, explain the target
+version briefly and run `herald update` to install it. This command is the user's
+request to update; use the standard updater rather than editing the checkout
+or installing from main. It handles dependencies, migrations, regenerating
+CLAUDE.md, syncing skills, checks and a deferred restart after active turns end.
+`herald update` also fast-forwards every installed extension that is its own
+repository, in every install mode; report which updated, which were current,
+and any it left alone because they were edited here. If the program is already
+current, say so and still run `herald update` for the extensions. Fork and
+maintainer installs do not take program updates; report their mode and any
+available release, without switching modes or cutting a release, and still run
+`herald update` so the extensions update. If local changes, connectivity, permissions or checks block the
+update, report the exact problem and preserve the checkout and personal data.
+Never reset, discard edits, force a merge or bypass a failed check to update.
+Verify the installed version after success, record the outcome in the ledger,
+and tell the user whether the deferred restart is still pending.
+""",
+}
+COMMANDS = (*SESSION_COMMANDS, *EFFORT_COMMANDS, *DEBUG_COMMANDS, *OBLIGATION_COMMANDS,
+            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, "/models", "/usage", "/engine")
+# Commands the engine itself answers, which the bridge passes through.
+ENGINE_COMMANDS_PASSED = ("/compact",)
+
+
+def command_word(text: str) -> str:
+    """The command a message is, or "": the first word, lower-cased, and only
+    if the bridge knows it. `/effort high` carries an argument."""
+    word = (text or "").strip().split(None, 1)[0].lower() if (text or "").strip() else ""
+    return word if word in COMMANDS else ""
+
+
+def command_arg(text: str) -> str:
+    parts = (text or "").strip().split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def unknown_command(text: str) -> str:
+    """The slash word a message starts with, if nothing would answer it.
+
+    Only a bare word counts (`/nwe`), so a message that starts with a path
+    such as `/home/x` is still ordinary text. Skill names stay valid."""
+    first = (text or "").strip().split(None, 1)[0] if (text or "").strip() else ""
+    word = first.lower()
+    if not re.fullmatch(r"/[a-z0-9_-]+", word) or word in COMMANDS or word in ENGINE_COMMANDS_PASSED:
+        return ""
+    if word in chatcommands.commands((*COMMANDS, *ENGINE_COMMANDS_PASSED)):
+        return ""
+    skills = {d.name.lower() for base in (config.ROOT / ".claude" / "skills", config.ROOT / ".agents" / "skills")
+              if base.is_dir() for d in base.iterdir()}
+    return "" if word[1:] in skills else word
+
+
+PREAMBLE = """\
+This message arrived over {network}, the chat where the user talks to Herald
+nearly all the time, from their phone and their computer alike. It is the main
+conversation, not a side channel: do the work it asks for, end to end, and
+report back here.
+
+Reply like a person messaging back: lead with the answer, in plain sentences,
+with no headers. Keep routine answers short. After substantial work, say what
+was done and what is left; send long material as a file (`herald notify
+"title" "caption" --file <path>`) rather than a wall of text. Anything you say
+between tool calls reaches the user too, so write it to be read. To tell the
+user something, say it in this chat; that is the notification.
+
+You have the full ledger and every skill. If you learn something durable about
+them, or do something the user will want a record of, write it to the ledger before you
+reply -- this conversation will be thrown away and the ledger will not.
+
+The same rules apply here as anywhere: read freely, write deliberately, and
+nothing that another person sees goes out without them asking for it in this
+conversation.
+
+The line below "---" gives when the user actually sent this, in their timezone --
+use it. "Sent 11:58 PM" means everything is closed right now even if the user is
+asking in general terms; a question at 7am reads differently than the same
+one at midnight.
+"""
+
+PRIVATE_PREAMBLE = """\
+This message arrived over {network}, the chat where the user talks to Herald
+nearly all the time, from their phone and their computer alike. It is the main
+conversation, not a side channel: do the work it asks for, end to end, and
+report back here.
+
+Reply like a person messaging back: lead with the answer, in plain sentences,
+with no headers. Keep routine answers short. Anything you say between tool
+calls reaches the user too, so write it to be read.
+
+This is a private session. Read whatever helps. Save nothing and change
+nothing: no ledger, no journal, no memory, nothing on any other service.
+
+The line below "---" gives when the user actually sent this, in their timezone --
+use it.
+"""
+
+PRIVATE_ON = (
+    "Private from here in this topic. I can read everything and can save or "
+    "change nothing: the filesystem is read-only for me, the ledger and journal "
+    "included, and no record of this conversation is kept. Its transcript is "
+    "held in memory and deleted when you send /private off, start a /new one, "
+    "or Herald restarts. The chat network keeps these messages on its side, as "
+    "it does any others.")
+
+DOCUMENT_PREAMBLE = """\
+The user has sent you a file. It is already downloaded and archived at the path
+below; the original stays there permanently, so your job is to read it and do
+whatever makes it useful, not to assume any particular kind of document.
+
+**Read it first and work out what it actually is.** Most of what the user sends is
+ordinary: a photo the user wants edited, a screenshot, a receipt, a menu, a
+reference for something the user's building. Handle it on its own terms --
+answer the question it implies, or use your judgment about whether it belongs
+anywhere in the ledger at all. Plenty of things don't, and that's the normal
+case, not an exception worth flagging.
+
+If, and only if, it turns out to be a syllabus or other course document:
+
+- File it in `ledger/state/areas/<AREA>.md` -- one file per ongoing thing in
+  their life: a course, a client, a project, a treatment. Create the file if it
+  does not exist, merge into it if it does, and never silently drop what was
+  already there.
+- Pull out every date -- deadlines, exams, renewals, appointments -- and open a
+  `commitments` row for each one still ahead, kind 'deadline'. Check for
+  duplicates first.
+- Record what isn't a date but will matter later: grading weights, attendance
+  and late policy, office hours, instructor name and contact, required
+  materials, how they prefer to be contacted.
+
+Then reply to them briefly -- what it was and what you did with it, if
+anything. Two or three sentences, like you're texting.
+"""
+
+VOICE_REPLY = (
+    "That came through as audio, which I can't read.\n\n"
+    "Use dictation instead (the mic key on your phone's keyboard). It's "
+    "on-device, better than anything I'd run here, and I get it as text "
+    "straight away.")
+
+NETWORK_NAMES = {"signal": "Signal", "matrix": "Matrix"}
+
+# Topic -> the private session it is in. Never part of `state`, which is
+# what `save_state` writes: a private session's pointer exists only here.
+_private: dict[str, dict] = {}
+_ingress_private: set[str] = set()
+
+
+def _log_private(key: str) -> bool:
+    return key in _private or key in _ingress_private
+
+
+chatlog.private_topic = _log_private
+_journal_lock = threading.RLock()
+_running_turns: dict[str, str] = {}
+_recovered_ids: set[str] = set()
+_model_slots = threading.BoundedSemaphore(max(1, int(config.get("chat.max_parallel_turns", 2))))
+
+
+# -- small helpers -----------------------------------------------------------
+
+def event_of(update: dict) -> Event:
+    return Event.from_dict(update.get("event") or {})
+
+
+def make_update(event: Event) -> dict:
+    ident = f"{event.key}:{event.message_id}" if event.message_id else None
+    return {"id": ident, "event": event.to_dict()}
+
+
+def transport_of(key: str):
+    return chat.transport_for(key)
+
+
+def network(key: str) -> str:
+    return NETWORK_NAMES.get(key.split(":", 1)[0], key.split(":", 1)[0].capitalize())
+
+
+def is_general(key: str) -> bool:
+    return key.endswith(":dm") or key == chat.home_topic(key.split(":", 1)[0], create=False)
+
+
+def owner_of(key: str) -> str | None:
+    try:
+        return transport_of(key)[0].owner()
+    except (KeyError, ValueError):
+        return None
+
+
+def from_owner(event: Event) -> bool:
+    try:
+        return chat.get(event.transport).from_owner(event)
+    except KeyError:
+        return False
+
+
+def sent_at_line(event: Event) -> str:
+    if not event.ts:
+        return ""
+    when = datetime.fromtimestamp(event.ts, tz=config.tz())
+    return f"Sent {when.strftime('%A, %B %-d, %Y, %-I:%M %p %Z')}.\n\n"
+
+
+def topic_state(state: dict, key: str) -> dict:
+    """What this topic is in now: its private session, or its own record."""
+    return _private.get(key) or thread_state(state, key)
+
+
+def thread_state(state: dict, key: str) -> dict:
+    state.setdefault("threads", {})
+    return state["threads"].setdefault(
+        key, {"session_id": None, "turns": 0, "last_ts": 0, "model": None})
+
+
+def _clock(seconds: int) -> str:
+    return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60}s"
+
+
+# -- sending -----------------------------------------------------------------
+
+def send(key: str, text: str, *, as_markdown: bool = True, durable: bool = False,
+         session_id: str | None = None, turn_root: str | None = None,
+         turn_paused: bool = False, reply_to: str | None = None) -> list[str]:
+    """One reply, split at the network's limit. Returns the message ids the
+    network accepted, which is how a reply to one of them finds its session.
+
+    `durable` queues each piece in the outbox first, so an outage or a crash
+    between completion and delivery cannot lose it. `turn_root` additionally
+    marks the journaled turn finished in the same commit as the queueing."""
+    try:
+        transport, conversation = transport_of(key)
+    except (KeyError, ValueError):
+        print(f"[{key}] no transport to send with", file=sys.stderr)
+        return []
+    durable = durable and key not in _private
+    pieces = (markdown.chunks(text, transport.limit) if as_markdown else
+              [text[i:i + transport.limit] for i in range(0, len(text), transport.limit)]) or [""]
+    ids: list[str] = []
+    if turn_root:
+        if not durable:
+            raise ValueError("Journaled replies must use durable delivery")
+        with db.session() as con:
+            queued = [outbox.enqueue_in(con, transport.name, conversation, "send",
+                                        {"text": piece, "markdown": as_markdown},
+                                        session_id=session_id) for piece in pieces]
+            turns.finish_in(con, turn_root, paused=turn_paused)
+        for identifier in queued:
+            try:
+                result = outbox.deliver(identifier)
+                if result is not None and result.ok:
+                    ids += result.message_ids
+            except Exception as exc:  # noqa: BLE001 -- the saved reply remains retryable
+                print(f"completed reply delivery deferred ({type(exc).__name__})", file=sys.stderr)
+        return ids
+    if durable:
+        queued = []
+        for piece in pieces:
+            try:
+                queued.append(outbox.enqueue(transport.name, conversation, "send",
+                                             {"text": piece, "markdown": as_markdown},
+                                             session_id=session_id))
+            except Exception as exc:  # noqa: BLE001 -- bookkeeping must not kill a turn
+                print(f"reply not queued ({type(exc).__name__}); sending directly", file=sys.stderr)
+                queued.append(("direct", piece))
+        for identifier in queued:
+            try:
+                if isinstance(identifier, tuple):
+                    result = transport.send(conversation, identifier[1], markdown=as_markdown)
+                else:
+                    result = outbox.deliver(identifier)
+                if result is not None and result.ok:
+                    ids += result.message_ids
+            except Exception as exc:  # noqa: BLE001
+                print(f"queued reply delivery deferred ({type(exc).__name__})", file=sys.stderr)
+        return ids
+    for i, piece in enumerate(pieces):
+        result = transport.send(conversation, piece, markdown=as_markdown,
+                                reply_to=reply_to if i == 0 else None)
+        if not result.ok:
+            break
+        ids += result.message_ids
+    return ids
+
+
+def edit(key: str, message_id: str | None, text: str, *, as_markdown: bool = True) -> bool:
+    if not message_id:
+        return False
+    transport, conversation = transport_of(key)
+    if not transport.can_edit:
+        return False
+    return transport.edit(conversation, str(message_id), text, markdown=as_markdown).ok
+
+
+def send_card(kind: str, key: str, text: str, options, **kw) -> dict | None:
+    try:
+        return chat.send_card(kind, key, text, options, **kw)
+    except ValueError as exc:
+        send(key, f"That choice could not be shown: {exc}")
+        return None
+
+
+def close_card(card: dict, note: str) -> None:
+    """Write the outcome under a card, where the question was asked."""
+    key = key_for(card["transport"], card["conversation"])
+    if not edit(key, card.get("message_id"), f"{card['text'].rstrip()}\n\n→ {note}"):
+        send(key, f"→ {note} ({card['code']})")
+
+
+class Working:
+    """The turn's liveness and transcript, on a network without bots' perks.
+
+    **The typing indicator** is the liveness signal: refreshed while the turn
+    runs, it vanishes on its own if this process dies.
+
+    **One progress message**, edited as the turn runs, is the transcript: the
+    sentences the model writes between tool calls and the tools it calls. It
+    appears only after PROGRESS_AFTER_SECONDS, so a quick answer has none.
+    Edits are rate limited by the transport (`edit_interval`) and capped
+    (`max_edits`; Signal clients stop applying edits after about ten). When
+    the cap is reached the message is left as it is and the indicator carries
+    on; the last edit is kept for marking it finished.
+
+    With `chat.narration` = messages (the default), what the model says between
+    tool calls is sent as its own message, in order, the moment a tool call
+    shows it was not the answer; the progress block then starts afresh below.
+    """
+
+    def __init__(self, key: str, narration: str | None = None):
+        self.key = key
+        self.transport, self.conversation = transport_of(key)
+        self.narration = narration or config.get("chat.narration", "messages")
+        self._pending: str | None = None
+        self.started = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._lock = threading.Lock()
+        self._publish_lock = threading.RLock()
+        self._lines: list[str] = []
+        self._steps = 0
+        self._dirty = False
+        self._msg_id: str | None = None
+        self._edits = 0
+        self._sent_text = ""
+        self._last_edit = 0.0
+        self._last_event = self.started
+        self._thinking_since: float | None = None
+        self._thinking_last = 0.0
+        self._thinking_tokens = 0
+        self._thinking_shown = False
+        self._settled = False
+        self._finished_failed = False
+        self._sent_replies: list[str] = []
+        self.message_ids: list[str] = []
+        self.journal_root: str | None = None
+
+    def _save_messages(self):
+        if self.journal_root:
+            turns.progress(self.journal_root, self.message_ids)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=3)
+        if not self._settled:
+            self._finish(failed=exc[0] is not None)
+        try:
+            self.transport.typing(self.conversation, on=False)
+        except Exception:  # noqa: BLE001 -- cosmetic
+            pass
+        return False
+
+    @property
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def on_progress(self, event) -> None:
+        kind = getattr(event, "kind", "tool")
+        text = getattr(event, "text", str(event))
+        if not text or kind == "session":
+            return
+        if kind == "thinking_tokens":
+            return self._note_thinking(text)
+        self._last_event = time.monotonic()
+        with self._lock:
+            self._thinking_since, self._thinking_shown = None, False
+        if kind == "retract":
+            with self._lock:
+                self._pending = None
+            return
+        if kind == "interim":
+            self._drop_pending(text)
+            return self._interim(text)
+        if kind == "thinking":
+            mode = config.get("chat.thinking", "messages")
+            if mode == "off":
+                return
+            if mode == "messages" and self.narration == "messages":
+                self._flush_pending()
+                self._post(text)
+                return
+            kind = "reasoning"
+        if self.narration == "messages" and kind == "text":
+            self._flush_pending()
+            with self._lock:
+                self._pending = text
+            return
+        if kind == "tool":
+            self._flush_pending()
+        with self._lock:
+            if kind in ("text", "reasoning"):
+                self._lines.append(text)
+            else:
+                self._steps += 1
+                self._lines.append(f"{TOOL_BULLET} {text}")
+            self._dirty = True
+
+    def _note_thinking(self, text: str) -> None:
+        try:
+            tokens = int(text)
+        except ValueError:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if self._thinking_since is None:
+                self._thinking_since = now
+            self._thinking_last, self._thinking_tokens = now, tokens
+            if not self._thinking_shown and now - self._thinking_since >= THINKING_NOTE_SECONDS:
+                self._thinking_shown, self._dirty = True, True
+
+    def _thinking_note(self, now: float) -> str:
+        with self._lock:
+            since, last, tokens = self._thinking_since, self._thinking_last, self._thinking_tokens
+        if since is None or now - last >= THINKING_STALE_SECONDS or now - since < THINKING_NOTE_SECONDS:
+            return ""
+        count = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
+        return f" · thinking for {_clock(int(now - since))} (~{count} tokens)"
+
+    def _flush_pending(self) -> None:
+        with self._lock:
+            text, self._pending = self._pending, None
+        if text:
+            self._post(text)
+
+    def _drop_pending(self, reply: str) -> None:
+        with self._lock:
+            text = self._pending
+        if not text:
+            return
+        whole, held = self._key(reply), self._key(text)
+        if held and whole and (held in whole or whole in held or held[:40] == whole[:40]):
+            with self._lock:
+                self._pending = None
+        else:
+            self._flush_pending()
+
+    def _post(self, text: str) -> bool:
+        """Send narration as messages; the progress block restarts below it."""
+        with self._publish_lock:
+            with self._lock:
+                shown = self._msg_id is not None
+            if shown:
+                self._publish(done=True)
+            ids = send(self.key, text)
+            with self._lock:
+                self.message_ids += ids
+                self._lines, self._steps = [], 0
+                self._msg_id, self._edits, self._sent_text = None, 0, ""
+                self._dirty = False
+            self._save_messages()
+            return bool(ids)
+
+    def _interim(self, text: str) -> bool:
+        with self._lock:
+            self._drop_tail(text)
+        delivered = self._post(text)
+        if delivered:
+            with self._lock:
+                self._sent_replies.append(text)
+        return delivered
+
+    def already_sent(self, reply: str) -> bool:
+        return self._key(reply) in {self._key(t) for t in self._sent_replies}
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+    def _drop_tail(self, reply: str) -> None:
+        whole = self._key(reply)
+        if not whole:
+            return
+        while self._lines and not self._lines[-1].startswith(TOOL_BULLET):
+            last = self._key(self._lines[-1])
+            if last and (last in whole or last[:40] == whole[:40]):
+                self._lines.pop()
+                continue
+            break
+
+    def _render(self, *, done: bool = False, failed: bool = False) -> str:
+        with self._lock:
+            lines, steps = list(self._lines), self._steps
+        clock = _clock(int(self.elapsed))
+        step_note = f" · {steps} step{'' if steps == 1 else 's'}" if steps else ""
+        if done:
+            head = f"{'stopped' if failed else 'done'} · {clock}{step_note}"
+        else:
+            head = f"working · {clock}{step_note}"
+            now = time.monotonic()
+            quiet = int(now - self._last_event)
+            thinking = self._thinking_note(now)
+            if thinking:
+                head += thinking
+            elif quiet >= QUIET_NOTE_SECONDS:
+                head += f" · nothing new for {_clock(quiet)}"
+        if done and not lines:
+            return f"_{head}_"
+        body = "\n".join(lines) if lines else "thinking..."
+        budget = min(PROGRESS_LIMIT, self.transport.limit - len(head) - 20)
+        if len(body) > budget:
+            marker = "[earlier steps trimmed to fit]\n"
+            body = marker + body[-max(0, budget - len(marker)):]
+        return f"_{head}_\n{markdown.code_block(body)}"
+
+    def _publish(self, *, done: bool = False, failed: bool = False) -> None:
+        with self._publish_lock:
+            done = done or self._settled
+            failed = failed or self._finished_failed
+            text = self._render(done=done, failed=failed)
+            if text == self._sent_text:
+                return
+            if self._msg_id is None:
+                result = self.transport.send(self.conversation, text)
+                if result.ok and result.message_id:
+                    self._msg_id = result.message_id
+                    self._sent_text = text
+                    self.message_ids.append(self._msg_id)
+                    self._save_messages()
+                self._last_edit = time.monotonic()
+                return
+            cap = self.transport.max_edits
+            if not self.transport.can_edit or (cap is not None and self._edits >= cap):
+                return
+            if cap is not None and self._edits == cap - 1 and not done:
+                return  # keep the last edit for "done"
+            result = self.transport.edit(self.conversation, self._msg_id, text)
+            if result.ok:
+                self._sent_text = text
+                self._edits += 1
+            elif done and result.transient and self.key not in _private:
+                try:
+                    outbox.enqueue(self.transport.name, self.conversation, "edit",
+                                   {"message_id": self._msg_id, "text": text},
+                                   key=f"progress:{self.key}:{self._msg_id}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"terminal progress not queued ({type(exc).__name__})", file=sys.stderr)
+            self._last_edit = time.monotonic()
+
+    def settle(self, reply: str = "", *, stopped: bool = False) -> None:
+        """Called once the answer is known, before it is sent: drops the reply
+        from the tail of the transcript so it is not said twice."""
+        if reply:
+            self._drop_pending(reply)
+        self._flush_pending()
+        with self._lock:
+            self._drop_tail(reply)
+        self._settled = True
+        self._finish(failed=stopped)
+
+    def _finish(self, *, failed: bool = False) -> None:
+        self._settled = True
+        self._finished_failed = failed
+        if self._msg_id is None:
+            return
+        self._publish(done=True, failed=failed)
+
+    def _run(self) -> None:
+        last_typing = 0.0
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if now - last_typing >= self.transport.typing_ttl:
+                try:
+                    self.transport.typing(self.conversation, on=True)
+                except Exception:  # noqa: BLE001 -- cosmetic
+                    pass
+                last_typing = now
+            with self._lock:
+                dirty = self._dirty
+            since_edit = now - self._last_edit
+            due = since_edit >= self.transport.edit_interval
+            first = self._msg_id is None and self.elapsed >= PROGRESS_AFTER_SECONDS
+            stale = (self._msg_id is not None and not self._settled
+                     and since_edit >= max(PROGRESS_REFRESH_SECONDS, self.transport.edit_interval))
+            if (dirty and due and self._msg_id is not None) or (first and dirty) or stale:
+                with self._lock:
+                    self._dirty = False
+                self._publish()
+            self._stop.wait(2)
+
+
+# -- attachments -------------------------------------------------------------
+
+def prepare_attachments(update: dict, folder: pathlib.Path | None = None) -> list[pathlib.Path] | None:
+    """Archive once, including when a steer loses its race with turn completion.
+
+    Archived under ledger/documents/inbox with the date in the name. A private
+    session's files go to its scratch directory instead and are not archived."""
+    destination = str(folder) if folder is not None else None
+    prepared = update.get("_prepared_attachments")
+    if prepared and prepared["destination"] == destination:
+        return [pathlib.Path(p) for p in prepared["paths"]]
+    event = event_of(update)
+    paths = []
+    for att in event.attachments:
+        if (att.size or 0) > MAX_DOWNLOAD:
+            return None
+        try:
+            got = chat.get(event.transport).fetch(att, folder or config.LEDGER / INBOX)
+        except Exception as exc:  # noqa: BLE001
+            print(f"attachment fetch failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+            got = None
+        if got is None:
+            return None
+        paths.append(got)
+    if paths:
+        update["_prepared_attachments"] = {"destination": destination, "paths": [str(p) for p in paths]}
+    return paths
+
+
+def attachment_request(paths: list[pathlib.Path], text: str, event: Event) -> str:
+    if len(paths) == 1:
+        files = f"File: `{paths[0]}`"
+    else:
+        files = (f"{len(paths)} files, sent together as one message -- "
+                 "read all of them and treat them as one request:\n"
+                 + "\n".join(f"- `{p}`" for p in paths))
+    return (f"{sent_at_line(event)}{files}\n\n" +
+            (f"What the user said with it: {text}" if text else "The user sent it without a caption."))
+
+
+def _is_audio(event: Event) -> bool:
+    return bool(event.attachments) and all(
+        (a.content_type or "").startswith("audio/") for a in event.attachments)
+
+
+# -- state -------------------------------------------------------------------
+
+def load_state() -> dict:
+    with db.session() as con:
+        row = con.execute("SELECT cursor FROM collector_state WHERE collector = ?", (NAME,)).fetchone()
+    if row and row["cursor"]:
+        try:
+            state = json.loads(row["cursor"])
+            state.setdefault("threads", {})
+            state.setdefault("cursors", {})
+            return state
+        except json.JSONDecodeError:
+            pass
+    return {"threads": {}, "cursors": {}, "provider_choices_version": 1}
+
+
+def save_state(state: dict) -> None:
+    with db.session() as con:
+        con.execute("""
+            INSERT INTO collector_state (collector, last_run, last_ok, cursor)
+            VALUES (?, datetime('now'), datetime('now'), ?)
+            ON CONFLICT (collector) DO UPDATE SET
+                last_run = excluded.last_run, last_ok = excluded.last_ok,
+                cursor = excluded.cursor
+        """, (NAME, json.dumps(state)))
+
+
+_state_lock = threading.Lock()
+_topic_locks_guard = threading.Lock()
+_topic_locks: dict[str, threading.Lock] = {}
+
+
+def _lock_for(key: str) -> threading.Lock:
+    """One lock per topic: two topics never wait on each other; two messages
+    in the same topic queue instead of running two engines on one session."""
+    with _topic_locks_guard:
+        return _topic_locks.setdefault(key, threading.Lock())
+
+
+def _checkpoint(state: dict) -> None:
+    """Persist state. Never fatal: a missed checkpoint costs at most a
+    re-delivered event after a crash, which the journal already makes safe."""
+    try:
+        with _state_lock:
+            save_state(dict(state))
+    except Exception as e:  # noqa: BLE001
+        print(f"checkpoint skipped ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+
+
+# -- sessions ----------------------------------------------------------------
+
+def delta_for(ts: dict) -> str:
+    """What moved in the ledger since this topic's last message. Goes in the
+    user message, never the system prompt. "" when nothing moved."""
+    try:
+        with db.session() as con:
+            from herald import changes
+            changes.scan_documents(con)
+            text, fingerprint = _snapshot.delta(con, ts.get("pulse"))
+        ts["pulse"] = fingerprint
+    except Exception as exc:  # noqa: BLE001 -- never worth failing a turn
+        print(f"delta unavailable ({type(exc).__name__}: {exc})")
+        return ""
+    return f"\n\n{text}" if text else ""
+
+
+def orientation_for(ts: dict, fresh: bool) -> str | None:
+    if not fresh:
+        return ts.get("orientation")
+    try:
+        with db.session() as con:
+            text = _snapshot.orientation(con)
+            if not ts.get("handoff_after_new"):
+                handoff.absorb(ts, ts.get("handoff_from"))
+            text += handoff.brief(con, ts.get("handoff_from"), ts.get("last_ts", 0), ts.get("work"),
+                                  after_new=bool(ts.get("handoff_after_new")))
+    except Exception as exc:  # noqa: BLE001
+        print(f"orientation unavailable ({type(exc).__name__}: {exc})")
+        return None
+    ts["orientation"] = text
+    if ts.get("scratch"):
+        return text
+    try:
+        (config.LEDGER / "state" / "orientation.md").write_text(text)
+    except OSError as exc:
+        print(f"orientation not written to disk ({exc})")
+    return text
+
+
+def session_input(lead: str, body: str, ts: dict, fresh: bool) -> tuple[str, str | None]:
+    card = orientation_for(ts, fresh)
+    if not fresh:
+        return lead + body, card
+    ts["orientation"] = None
+    context = f"\n\n{card}\n" if card else ""
+    return lead + context + body, None
+
+
+def transcript_missing(error: str | None) -> bool:
+    return bool(re.search(
+        r"(?:no (?:conversation|session|thread) found|"
+        r"(?:session|conversation|thread|rollout)[^\n]*(?:not found|does not exist|missing)|"
+        r"(?:could not|cannot|unable to|failed to) (?:find|load) (?:session|conversation|thread|rollout))",
+        error or "", re.I))
+
+
+def should_rotate(ts: dict, general: bool = False) -> str | None:
+    if not ts.get("session_id"):
+        return "no session yet"
+    idle_hours = (time.time() - ts.get("last_ts", 0)) / 3600
+    if general:
+        if idle_hours >= GENERAL_IDLE_ROTATE_HOURS:
+            return f"{idle_hours:.1f} hours since the last message (General)"
+    elif idle_hours / 24 >= IDLE_ROTATE_DAYS:
+        return f"{idle_hours / 24:.0f} days since the last message"
+    window, used = ts.get("context_window"), ts.get("context_tokens")
+    share = float(config.get("engines.renewal_context_share", 0.75))
+    if window and used and used >= window * share:
+        return f"context at {used / window:.0%}"
+    if ts.get("turns", 0) >= MAX_TURNS:
+        return f"{ts['turns']} turns"
+    return None
+
+
+def _clear_context(ts: dict) -> None:
+    ts.pop("context_tokens", None)
+    ts.pop("context_window", None)
+
+
+def _hand_off(ts: dict, session_id: str | None) -> None:
+    ts["handoff_from"] = session_id or ts.get("handoff_from")
+    if session_id:
+        ts.pop("handoff_after_new", None)
+    ts["previous_session"] = session_id or ts.get("previous_session")
+    ts["session_id"] = None
+    ts["turns"] = 0
+    _clear_context(ts)
+
+
+def _move_to(ts: dict, engine: str, key: str, why: str) -> None:
+    with db.session() as con:
+        routing.record(con, key, ts.get("engine"), engine, why)
+    _hand_off(ts, ts.get("session_id"))
+    ts.update(engine=engine, model=None, effort=None)
+    ts.pop("effort_caps", None)
+    print(f"[{key}] moved to {engine}: {why}")
+
+
+def _reply_target(event: Event, key: str, ts: dict):
+    """The earlier session this message asks to resume by replying to (or
+    quoting) one of its messages, or None."""
+    ref = event.reply_to
+    if not ref:
+        return None
+    try:
+        with db.session() as con:
+            row = sessions.lookup(con, key, ref)
+    except Exception as exc:  # noqa: BLE001
+        print(f"reply lookup unavailable ({type(exc).__name__}: {exc})")
+        return None
+    if not row or row["topic"] != key or row["session_id"] == ts.get("session_id"):
+        return None
+    return row
+
+
+def _remember_turn(key: str, session_id: str | None, ts: dict, message_ids, *, turns_: int | None = None) -> None:
+    ids = [m for m in message_ids if m]
+    if not session_id or not ids:
+        return
+    try:
+        with db.session() as con:
+            if turns_ is not None:
+                sessions.save(con, session_id, key, engine=ts.get("engine") or config.default_engine(),
+                              model=ts.get("model"), turns=turns_, orientation=ts.get("orientation"))
+            sessions.record(con, key, ids, session_id)
+    except Exception as exc:  # noqa: BLE001
+        print(f"turn not filed for reply-resume ({type(exc).__name__}: {exc})")
+
+
+def _handle_private(key: str, arg: str, ts: dict) -> None:
+    pv = _private.get(key)
+    if arg.lower() in ("off", "end", "stop", "exit", "done"):
+        if pv is None:
+            send(key, "This topic is not in a private session.")
+            return
+        private_mod.destroy(pv["scratch"])
+        del _private[key]
+        send(key, "Private session ended and its transcript deleted. This topic is back on "
+                  "the conversation it was in before.")
+        print(f"[{key}] private session ended")
+        return
+    if pv is not None:
+        send(key, "This topic is already private. /private off ends it.")
+        return
+    reason = private_mod.unavailable()
+    if reason:
+        send(key, reason)
+        return
+    _private[key] = {"scratch": str(private_mod.new_scratch(NAME)), "session_id": None,
+                     "turns": 0, "last_ts": time.time(),
+                     **{k: ts[k] for k in ("engine", "model", "effort", "effort_caps")
+                        if ts.get(k) is not None}}
+    send(key, PRIVATE_ON)
+    print(f"[{key}] private session started")
+
+
+# -- the turn ----------------------------------------------------------------
+
+def handle(update: dict, state: dict) -> None:
+    """One owner message in one topic, under that topic's lock."""
+    event = event_of(update)
+    key = event.key
+    if not update.get("_trusted") and not from_owner(event):
+        print(f"ignoring message from {event.sender} [{key}]", file=sys.stderr)
+        return
+    pv = _private.get(key)
+    ts = topic_state(state, key)
+    if update.get("_turn_ids") and all(
+            (turns.get(i) or {}).get("status") == "done" for i in update["_turn_ids"]):
+        return  # /stop cancelled it while it waited for this topic
+    if not update.get("_limit_resume"):
+        limitresume.cancel(ts)
+    inbox = pathlib.Path(pv["scratch"]) / "inbox" if pv else None
+    prepared = update.get("_prepared_attachments")
+    if prepared and prepared["destination"] is not None and prepared["destination"] != str(inbox):
+        send(key, "That private session ended before the file could be delivered. "
+                  "Please resend it in a private session.")
+        return
+
+    if event.location:
+        if pv is not None:
+            send(key, "Private mode keeps nothing, so that location was not saved.")
+            return
+        try:
+            from herald.chat import location
+            where = location.record(event.location["latitude"], event.location["longitude"],
+                                    via=event.transport)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{key}] location not saved: {type(exc).__name__}: {exc}", file=sys.stderr)
+            send(key, "That location didn't save. Try sending it again.")
+            return
+        send(key, f"Got your location: {where}.")
+        return
+
+    text = (event.text or "").strip()
+    if _is_audio(event):
+        send(key, VOICE_REPLY)
+        return
+    attachments = prepare_attachments(update, inbox)
+    if attachments is None:
+        send(key, "That file wouldn't download. Try again or send it another way.")
+        return
+    attachment = attachments[0] if attachments else None
+    if not text and not attachment:
+        return
+
+    cmd = command_word(text)
+    if cmd == "/private":
+        _handle_private(key, command_arg(text), ts)
+        return
+
+    if cmd == "/resume":
+        if pv is not None:
+            send(key, "Use /private off before resuming a saved conversation.")
+            return
+        wanted = command_arg(text)
+        with db.session() as con:
+            row = con.execute("SELECT * FROM chat_sessions WHERE session_id=? AND topic=?", (wanted, key)).fetchone()
+        if not row:
+            send(key, "Use /resume followed by a saved session ID from this topic. /debug shows the current ID.")
+            return
+        turns.cancel(key)
+        ts.update(session_id=row["session_id"], engine=row["engine"], model=row["model"],
+                  turns=row["turns"], orientation=row["orientation"], last_ts=time.time(),
+                  pinned=True, _crash_resume=True)
+        ts.pop("handoff_from", None)
+        ts.pop("handoff_after_new", None)
+        _clear_context(ts)
+        _checkpoint(state)
+        send(key, "That saved conversation is selected. Send your next message to continue it.")
+        return
+
+    if pv is not None and cmd in ("/new", "/clear", "/reset"):
+        private_mod.destroy(pv["scratch"])
+        pv.update(scratch=str(private_mod.new_scratch(NAME)), session_id=None, turns=0, last_ts=time.time())
+        pv.pop("orientation", None)
+        send(key, "Fresh private session. The previous one is deleted. /private off leaves private mode.")
+        return
+
+    if cmd in ("/new", "/clear", "/reset"):
+        turns.cancel(key)
+        keep = cmd == "/new"
+        ended, n = ts.get("session_id"), ts.get("turns", 0)
+        had = topicstatus.has_conversation(ts) or bool(ts.get("work"))
+        ts["previous_session"] = ended or ts.get("previous_session")
+        ts["session_id"] = None
+        ts["turns"] = 0
+        ts["last_ts"] = time.time()
+        ts.pop("work", None)
+        ts.pop("handoff_from", None)
+        ts.pop("handoff_after_new", None)
+        if keep and ended:
+            ts["handoff_from"] = ended
+            ts["handoff_after_new"] = True
+        _clear_context(ts)
+        note = send(key, topicstatus.new_note(ts, had, kept=keep))
+        _remember_turn(key, ended, ts, [event.message_id, *note], turns_=n)
+        print(f"[{key}] cleared on request")
+        return
+
+    config.reload()
+    if cmd in PROMPT_COMMANDS and pv is not None:
+        send(key, "Updating changes files. Use /private off before /update.")
+        return
+    arg = command_arg(text)
+
+    if cmd == "/engine":
+        _handle_engine(key, ts, arg)
+        return
+
+    if cmd in EFFORT_COMMANDS:
+        _handle_effort(state, key, ts, EFFORT_COMMANDS[cmd] or arg)
+        return
+
+    # A reply to a message from an earlier conversation goes back to it.
+    notices: list[str] = []
+    resume_saved = bool(ts.get("_crash_resume")) or bool(update.get("_recover"))
+    target = None if pv else _reply_target(event, key, ts)
+    if target:
+        when = datetime.fromtimestamp(target["last_ts"] or 0, tz=config.tz())
+        ts["session_id"] = target["session_id"]
+        ts["turns"] = target["turns"] or 0
+        ts["engine"] = target["engine"] or config.default_engine()
+        ts["model"] = target["model"]
+        caps = ts.get("effort_caps") or {}
+        if caps and (caps.get("engine") != ts["engine"] or caps.get("model") != ts["model"]):
+            ts.pop("effort_caps", None)
+            ts["effort"] = "auto"
+        ts["orientation"] = target["orientation"]
+        ts.pop("handoff_from", None)
+        ts.pop("handoff_after_new", None)
+        _clear_context(ts)
+        notices = send(key, f"_Back in the conversation from {when.strftime('%-d %b, %-I:%M %p')}._")
+        print(f"[{key}] resumed {target['session_id'][:8]} by reply")
+
+    if pv is not None:
+        reason = None if ts.get("session_id") else "no session yet"
+    else:
+        reason = None if target or ts.pop("_crash_resume", False) else should_rotate(ts, is_general(key))
+    if pv is None and reason and ts.get("session_id"):
+        if reason.endswith("(General)"):
+            ts.pop("work", None)
+        _hand_off(ts, ts.get("session_id"))
+    resume = None if reason else ts.get("session_id")
+
+    moved = delta_for(ts)
+    net = network(key)
+    if attachment:
+        lead = (PRIVATE_PREAMBLE.format(network=net) + "\nThe user sent a file with this message. It is "
+                "held in memory for this session and is not archived.\n" if pv else DOCUMENT_PREAMBLE)
+        body = f"{moved}\n---\n\n" + attachment_request(attachments, text, event)
+        label = "chat:document"
+        print(f"→ {len(attachments)} file(s) [{key}]" + (" (private)" if pv else f" {attachment.name}"))
+    else:
+        lead = (PRIVATE_PREAMBLE if pv else PREAMBLE).format(network=net)
+        body = f"{moved}\n---\n\n{sent_at_line(event)}{text}"
+        label = "chat"
+        print(f"→ a message [{key}] (private)" if pv else
+              f"→ {text[:60]!r} [{key}] ({'new session' if reason else 'continuing'})")
+
+    if cmd in PROMPT_COMMANDS:
+        body += "\n\n" + PROMPT_COMMANDS[cmd]
+
+    if update.get("_recover"):
+        body = ("The bridge was interrupted during this request. Continue the saved native "
+                "conversation and finish the authorized work. Inspect what already happened; "
+                "do not repeat completed actions or replay tool calls. An approval from before "
+                "the interruption does not authorize a new red action.\n\n" + body)
+        for followup in update.get("_recovery_followups", []):
+            fe = event_of(followup)
+            paths = prepare_attachments(followup, None)
+            if paths is None:
+                raise RuntimeError("Could not restore an attached steering message")
+            body += "\n\nFollow-up received before the interruption:\n" + (
+                attachment_request(paths, fe.text or "", fe) if paths else sent_at_line(fe) + (fe.text or ""))
+
+    try:
+        engine = think.resolve_engine(ts.get("engine"))
+    except ValueError as exc:
+        send(key, str(exc))
+        return
+    ts["engine"] = engine
+    auto = pv is None and not target and not resume_saved and not update.get("_limit_resume") and routing.enabled(ts)
+    if auto:
+        with db.session() as con:
+            move = routing.before_turn(con, engine)
+        if move:
+            engine, until = move
+            lifted = config.clock(datetime.fromtimestamp(until, tz=config.tz()))
+            notices += send(key, f"{ts['engine'].capitalize()} is at its limit until {lifted}, "
+                                 f"so I'm continuing on {engine.capitalize()}.")
+            _move_to(ts, engine, key, "at limit before the turn")
+            reason, resume = "moved provider", None
+    if pv is None:
+        handoff.begin(ts, text or "(a file)")
+    frozen = update.get("_model_snapshot") or {}
+    model = frozen.get("model", ts.get("model") or config.get(f"engines.{engine}.model"))
+    effort = frozen.get("effort", ts.get("effort"))
+    journal_root = None
+
+    def snapshot(**extra):
+        snap = dict(ts, engine=engine, model=model,
+                    effort=effort if effort is not None else config.get(f"engines.{engine}.effort"))
+        snap.update(extra)
+        return snap
+
+    def save_progress(ev, working):
+        if getattr(ev, "kind", None) == "session":
+            ts["session_id"] = ev.text
+            if journal_root:
+                turns.session(journal_root, ev.text, snapshot(), [event.message_id, *working.message_ids])
+                _checkpoint(state)
+            return
+        return working.on_progress(ev)
+
+    def attempt(working, fresh: bool, resume_id: str | None):
+        nonlocal journal_root
+        prompt, system_card = session_input(lead, body, ts, fresh)
+        if pv is None:
+            turns.supersede_paused(key)
+            journal_root = turns.begin(update, key, snapshot())
+            working.journal_root = journal_root
+            with _journal_lock:
+                _running_turns[key] = journal_root
+        with _model_slots:
+            if journal_root and turns.get(journal_root)["status"] == "done":
+                return think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)
+            extra = {"codex_transport": "app-server"} if engine == "codex" else {}
+            return think.think(
+                prompt, label=label, model=model, cwd=config.ROOT, resume=resume_id,
+                engine=engine, effort=effort, permission_mode=None,
+                allowed_tools=interactive_tools(engine), append_system_prompt=system_card,
+                on_progress=lambda ev: save_progress(ev, working), cancel_key=key,
+                private=pv["scratch"] if pv else None, **extra)
+
+    with activity.Turn("chat", key):
+        posted: list[str] = [event.message_id, *notices]
+        with Working(key) as working:
+            result = attempt(working, bool(reason), resume)
+            took = working.elapsed
+            working.settle(result.text if result.ok else "", stopped=result.cancelled or not result.ok)
+
+        cost = f"${result.cost_usd:.3f}" if getattr(result, "cost_usd", None) is not None else "?"
+        outcome = "CANCELLED" if result.cancelled else ("ok" if result.ok else "FAILED")
+        print(f"← {outcome} in {took:.1f}s {cost} [{key}]")
+
+        if not result.ok and not result.cancelled and resume and transcript_missing(result.error):
+            print(f"[{key}] resume failed, retrying fresh")
+            posted += working.message_ids
+            ts["handoff_from"] = resume
+            ts.pop("handoff_after_new", None)
+            with Working(key) as working:
+                result = attempt(working, True, None)
+            if result.ok:
+                posted += send(key, "_(lost this topic's earlier transcript, so I re-read the ledger instead)_")
+                reason = "resume failed"
+
+        posted += working.message_ids
+        if journal_root:
+            with _journal_lock:
+                record = {name: getattr(result, name, None) for name in
+                          ("ok", "text", "session_id", "model", "error", "cancelled", "rate_limited",
+                           "context_tokens", "context_window")}
+                turns.answer(journal_root, record, snapshot(model=getattr(result, "model", None) or model))
+                _running_turns.pop(key, None)
+        if result.ok:
+            ts.pop("handoff_from", None)
+            ts.pop("handoff_after_new", None)
+            ts["context_tokens"] = getattr(result, "context_tokens", None)
+            ts["context_window"] = getattr(result, "context_window", None)
+            if not working.already_sent(result.text):
+                posted += send(key, result.text or "(no reply)", durable=pv is None,
+                               session_id=result.session_id or ts.get("session_id"), turn_root=journal_root)
+            elif journal_root:
+                with db.session() as con:
+                    turns.finish_in(con, journal_root)
+            ts["session_id"] = result.session_id or ts.get("session_id")
+            ts["turns"] = 1 if reason else ts.get("turns", 0) + 1
+            ts.pop(limitresume.ATTEMPTS, None)
+        elif result.cancelled:
+            if journal_root:
+                with db.session() as con:
+                    turns.finish_in(con, journal_root)
+            print(f"[{key}] cancelled by user")
+            ts["session_id"] = result.session_id or resume
+            ts["_crash_resume"] = bool(ts["session_id"])
+        else:
+            if not (result.rate_limited and pv is None):
+                send(key, f"That failed: {(result.error or 'unknown')[:300]}", durable=pv is None,
+                     session_id=result.session_id or ts.get("session_id"), turn_root=journal_root,
+                     turn_paused=True)
+            elif journal_root:
+                turns.pause(journal_root, result.error or "Usage limit")
+            if result.session_id:
+                ts["session_id"] = result.session_id
+            elif reason:
+                ts["session_id"] = None
+        ts["last_ts"] = time.time()
+        if not result.ok and not result.cancelled and result.rate_limited and pv is None:
+            if getattr(result, "context_tokens", None):
+                ts["context_tokens"] = result.context_tokens
+            elif limitchoice.hard_quota(result.error):
+                ts["context_tokens"] = None
+            progress = (getattr(working, "_sent_replies", []) or [result.text])[-1]
+            posted += _offer_limit_choice(ts, key, progress or "",
+                                          "" if update.get("_limit_resume") else text,
+                                          hard_limit=limitchoice.hard_quota(result.error))
+            _checkpoint(state)
+        if pv is None:
+            _remember_turn(key, result.session_id or resume, ts, posted, turns_=ts.get("turns", 0))
+
+
+# -- settings commands -------------------------------------------------------
+
+def _effort_note(ts: dict) -> str:
+    return topicstatus.same_conversation_note(ts, f"Thinking set to {topicstatus.thinking(ts)}.")
+
+
+def _select_model(ts: dict, engine: str, model: str | None, adjust=None) -> str:
+    limitresume.cancel(ts)
+    before = ts.get("engine") or config.default_engine()
+    switched = engine != before
+    had = topicstatus.has_conversation(ts)
+    dropped = None
+    if switched:
+        dropped = ts.get("effort") if ts.get("effort") not in (None, "auto") else None
+        ts["effort"] = None
+        ts.pop("effort_caps", None)
+    ts.update(engine=engine, model=model, pinned=True)
+    if switched:
+        _hand_off(ts, ts.get("session_id"))
+        ts["last_ts"] = time.time()
+    if adjust:
+        adjust(ts)
+    return (topicstatus.switch_note(ts, before, had, dropped) if switched else
+            topicstatus.same_conversation_note(ts, f"Model set to {topicstatus.model_name(engine, model)}."))
+
+
+def _handle_engine(key: str, ts: dict, arg: str) -> None:
+    """`/engine` lists the enabled engines; `/engine <name> [model]` switches.
+    Switching engines starts a new native session that carries a summary."""
+    enabled = list(config.enabled_engines())
+    current = ts.get("engine") or config.default_engine()
+    if not arg:
+        if len(enabled) < 2:
+            send(key, f"{topicstatus.now(ts)}\nOnly {topicstatus.engine_name(current)} is enabled on this install.")
+            return
+        send(key, f"{topicstatus.now(ts)}\nEnabled engines: {', '.join(enabled)}. "
+                  f"Switch with /engine <name>.")
+        return
+    name, _, model = arg.partition(" ")
+    name = name.lower()
+    try:
+        think.resolve_engine(name)
+    except ValueError as exc:
+        send(key, str(exc))
+        return
+    if name not in enabled:
+        send(key, f"{name} is not enabled. Enabled: {', '.join(enabled)}.")
+        return
+    send(key, _select_model(ts, name, model.strip() or None))
+    print(f"[{key}] engine set to {name}")
+
+
+def _handle_effort(state: dict, key: str, ts: dict, level: str | None) -> None:
+    caps = ts.get("effort_caps") or {}
+    if caps.get("engine") != (ts.get("engine") or config.default_engine()) or caps.get("model") != ts.get("model"):
+        caps = {}
+    if not level:
+        if caps:
+            _show_effort_picker(state, key, caps)
+            return
+        send(key, f"{topicstatus.now(ts)}\nTo change it, say /effort followed by one of "
+                  f"{', '.join(think.EFFORTS)}, or the level as its own command, like /high. "
+                  f"/models shows the levels each model supports.")
+        return
+    level = level.strip().lower()
+    if caps and "efforts" in caps and level != "auto" and level not in caps["efforts"]:
+        send(key, "That model doesn't support this level. Use /effort to see its choices.")
+        return
+    try:
+        level = "auto" if level == "auto" else think.normalize_effort(level)
+        if (ts.get("engine") or config.default_engine()) == "claude" and level != "auto":
+            think.claude_effort(level)
+    except ValueError:
+        send(key, f"Not a level I know. One of: {', '.join(think.EFFORTS)}.")
+        return
+    ts["effort"] = level
+    send(key, _effort_note(ts))
+    print(f"[{key}] effort set to {level}")
+
+
+def _model_catalog() -> tuple[list[dict], list[str]]:
+    """Refresh the enabled engines' catalogs in parallel, without inference."""
+    from concurrent.futures import ThreadPoolExecutor
+    rows, errors = [], []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {engine: pool.submit(think.available_models, engine) for engine in config.enabled_engines()}
+        for engine, job in jobs.items():
+            try:
+                rows.extend(job.result())
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                errors.append(f"{engine.capitalize()} model list unavailable. Try /models again.")
+    return rows, errors
+
+
+def _prune_menus(menus: dict) -> None:
+    for token, menu in list(menus.items()):
+        if time.time() - menu.get("created", 0) > 86400:
+            menus.pop(token, None)
+    while len(menus) > 50:
+        menus.pop(min(menus, key=lambda t: menus[t]["created"]))
+
+
+def _handle_models(update: dict, state: dict) -> None:
+    """/models: every enabled engine's models as numbered cards; the owner
+    answers with a number. `/models engine/model` selects directly."""
+    event = event_of(update)
+    key = event.key
+    config.reload()
+    rows, errors = _model_catalog()
+    ts = topic_state(state, key)
+    selector = command_arg(event.text)
+    if selector:
+        matches = [r for r in rows if selector in (r["model"], r["engine"] + "/" + r["model"])]
+        if len(matches) == 1:
+            with _lock_for(key):
+                _choose_model(state, key, matches[0])
+            return
+        send(key, "No single model matches that. Choose one below, or use /models engine/model.")
+    menus = state.setdefault("model_menus", {})
+    _prune_menus(menus)
+    cards.retire(key, "menu", data_prefix="model:")
+    if not rows:
+        send(key, "\n".join([topicstatus.now(ts), *errors]) or "No models available.")
+        return
+    group = secrets.token_hex(8)
+    page = 20
+    for offset in range(0, len(rows), page):
+        choices = rows[offset:offset + page]
+        token = secrets.token_hex(8)
+        head = [topicstatus.now(ts)] if offset == 0 else []
+        text = "\n".join([*head, "Choose a model" + (f" (continued)" if offset else "") + ":",
+                          *(errors if offset == 0 else [])])
+        options = [(f"{r['engine']}/{r['name']}", f"model:{token}:{i}") for i, r in enumerate(choices)]
+        card = send_card("menu", key, text, options)
+        if card:
+            menus[token] = {"key": key, "group": group, "card": card["id"], "created": time.time(),
+                            "choices": choices}
+    _checkpoint(state)
+
+
+def _handle_model_choice(state: dict, card: dict, data: str) -> None:
+    match = re.fullmatch(r"model:([0-9a-f]{16}):(\d+)", data)
+    menu = (state.get("model_menus") or {}).get(match[1]) if match else None
+    key = key_for(card["transport"], card["conversation"])
+    if (not menu or menu.get("selected") or menu.get("key") != key
+            or int(match[2]) >= len(menu["choices"])):
+        send(key, "Run /models again for a fresh list.")
+        return
+    with _lock_for(key):
+        siblings = [m for m in state["model_menus"].values()
+                    if m.get("key") == key and m.get("group") == menu.get("group")]
+        for sibling in siblings:
+            sibling["selected"] = True
+        cards.retire(key, "menu", data_prefix="model:")
+        _choose_model(state, key, menu["choices"][int(match[2])])
+
+
+def _choose_model(state: dict, key: str, choice: dict) -> None:
+    config.reload()
+    if "efforts" not in choice:
+        try:
+            choice = next((r for r in think.available_models(choice["engine"])
+                           if r["model"] == choice["model"]), choice)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
+    if choice["engine"] not in config.enabled_engines():
+        send(key, f"{choice['engine']} is disabled. Reopen /models to choose an enabled engine.")
+        return
+    ts = topic_state(state, key)
+
+    def adjust(ts: dict) -> None:
+        if "efforts" in choice:
+            ts["effort_caps"] = choice
+            configured = config.get(f"engines.{choice['engine']}.effort")
+            if ts.get("effort") is None and configured in choice["efforts"]:
+                pass
+            elif ts.get("effort") not in choice["efforts"]:
+                ts["effort"] = "auto"
+        else:
+            ts.pop("effort_caps", None)
+
+    note = _select_model(ts, choice["engine"], choice["model"], adjust)
+    send(key, note)
+    _show_effort_picker(state, key, choice)
+    _checkpoint(state)
+
+
+def _show_effort_picker(state: dict, key: str, choice: dict) -> None:
+    if "efforts" not in choice:
+        return
+    if not choice["efforts"]:
+        send(key, "This model has no adjustable thinking level.")
+        return
+    ts = topic_state(state, key)
+    levels = ["auto", *dict.fromkeys(choice["efforts"])]
+    menus = state.setdefault("effort_menus", {})
+    _prune_menus(menus)
+    cards.retire(key, "menu", data_prefix="effort:")
+    token = secrets.token_hex(8)
+    native = choice.get("default_effort")
+    options = [((f"Default ({native})" if native else "Default") if level == "auto" else level,
+                f"effort:{token}:{i}") for i, level in enumerate(levels)]
+    text = (f"Choose a thinking level for {topicstatus.model_name(choice['engine'], choice['model'])}. "
+            f"Current: {topicstatus.thinking(ts)}.")
+    card = send_card("menu", key, text, options)
+    if card:
+        menus[token] = {"key": key, "card": card["id"], "created": time.time(),
+                        "engine": choice["engine"], "model": choice["model"], "choices": levels}
+
+
+def _handle_effort_choice(state: dict, card: dict, data: str) -> None:
+    match = re.fullmatch(r"effort:([0-9a-f]{16}):(\d+)", data)
+    menu = (state.get("effort_menus") or {}).get(match[1]) if match else None
+    key = key_for(card["transport"], card["conversation"])
+    if (not menu or menu.get("selected") or menu.get("key") != key
+            or int(match[2]) >= len(menu["choices"])):
+        send(key, "Run /effort for a fresh picker.")
+        return
+    with _lock_for(key):
+        menu["selected"] = True
+        ts = topic_state(state, key)
+        if ts.get("engine") != menu["engine"] or ts.get("model") != menu["model"]:
+            send(key, "Your model changed. Use /effort for its current choices.")
+            return
+        limitresume.cancel(ts)
+        ts["effort"] = menu["choices"][int(match[2])]
+        send(key, _effort_note(ts))
+        _checkpoint(state)
+
+
+# -- usage limits ------------------------------------------------------------
+
+def _offer_limit_choice(ts: dict, key: str, progress: str = "", request: str = "", *,
+                        hard_limit=False) -> list[str]:
+    """A quota failure pauses for an owner-only choice: switch engines, wait
+    for the reset, or stop. Claude account switching (cswap) is not offered
+    in chat; those options are filtered out."""
+    with db.session() as con:
+        record, text, keyboard = limitchoice.make(con, ts, progress, request, hard_limit=hard_limit)
+    options = [(b["text"], b["callback_data"]) for row in keyboard for b in row
+               if not b["callback_data"].endswith((":account", ":keep"))]
+    record.pop("account", None)
+    card = send_card("menu", key, text, options, ttl=7 * 86400)
+    if card:
+        record.update(card=card["id"], message_id=card["message_id"], topic=key, text=text)
+        ts[limitchoice.KEY] = record
+        return [card["message_id"]]
+    return send(key, "The usage limit paused this task, but the choices couldn't be sent. "
+                     "Nothing has been scheduled. Send a new message to continue.")
+
+
+def _limit_update(key: str, text: str) -> dict:
+    transport, conversation = split_key(key)
+    event = Event(transport=transport, conversation=conversation, text=text, ts=time.time(),
+                  sender=owner_of(key) or "")
+    return {"id": None, "event": event.to_dict(), "_limit_resume": True, "_trusted": True}
+
+
+def _choice_update(record: dict, text: str) -> dict | None:
+    pending = turns.get(record["pending_turn"]) if record.get("pending_turn") else None
+    if pending:
+        if pending["status"] == "done":
+            return None
+        update = json.loads(pending["payload"])
+        update.update(_turn_ids=list(dict.fromkeys([pending["id"], *update.get("_turn_ids", [])])),
+                      _limit_resume=True, _trusted=True)
+        return update
+    return _limit_update(record["topic"], text)
+
+
+def _handle_limit_choice(state: dict, card: dict, data: str) -> None:
+    key = key_for(card["transport"], card["conversation"])
+    match = re.fullmatch(r"limit:([0-9a-f]{16}):(switch|wait|defaultwait|stop)", data)
+    if not match:
+        send(key, "That choice is not available here.")
+        return
+    with _lock_for(key):
+        ts = thread_state(state, key)
+        record = ts.get(limitchoice.KEY)
+        if (key in _private or not record or record.get("token") != match[1]
+                or not limitchoice.current(ts, record)):
+            close_card(card, "This choice is no longer active.")
+            return
+        action = match[2]
+        if action == "defaultwait" and not record.get("default_target"):
+            return
+        other = record.get("other")
+        if action == "switch":
+            with db.session() as con:
+                available = limitchoice.capacity(con, other) if other else None
+            if not available:
+                if not limitchoice.current(ts, record):
+                    return
+                ts.pop(limitchoice.KEY, None)
+                close_card(card, "The other engine no longer has confirmed capacity. This task is still paused.")
+                _offer_limit_choice(ts, key, request=record.get("request", ""))
+                return
+        at = None
+        if action in ("wait", "defaultwait"):
+            with db.session() as con:
+                at = limitchoice.wait_at(con, dict(ts, **(record.get("model_snapshot") or {})))
+        if not limitchoice.current(ts, record):
+            return
+        limitresume.cancel(ts)
+        if action == "stop":
+            ts["last_ts"] = time.time()
+            close_card(card, "Stopped. Nothing is scheduled.")
+        elif action in ("wait", "defaultwait"):
+            queued = limitresume.schedule(ts, at, record["engine"], key)
+            target = record.get("default_target") if action == "defaultwait" else None
+            if queued and target:
+                ts[limitresume.KEY]["target"] = dict(target)
+            elif queued and record.get("model_snapshot"):
+                ts[limitresume.KEY]["model_snapshot"] = record["model_snapshot"]
+            if queued and record.get("pending_turn"):
+                ts[limitresume.KEY]["pending_turn"] = record["pending_turn"]
+            shown = f" / {target['model']} in a new session" if target else ""
+            close_card(card, f"I'll continue on {record['engine'].capitalize()}{shown} "
+                             f"{limitchoice.clock(at)}. Send /stop to cancel." if queued else
+                             "This task has stopped at the limit too many times. Nothing is scheduled.")
+        else:
+            _move_to(ts, other, key, "user chose to switch after a usage limit")
+            ts["pinned"] = True
+            close_card(card, f"Continuing on {other.capitalize()}'s default model.")
+        _checkpoint(state)
+        if action == "switch" and ts.get("last_ts") == record["last_ts"]:
+            continuation = _choice_update(record, limitchoice.CONTINUE)
+            if continuation:
+                handle(continuation, state)
+
+
+def _resume_after_limits(state: dict) -> None:
+    """Give each topic whose limit has reset the message that continues it."""
+    while True:
+        time.sleep(1)
+        try:
+            if limitresume.import_requests(state.get("threads", {})):
+                _checkpoint(state)
+            for key, ts in list(state.get("threads", {}).items()):
+                record = ts.get(limitresume.KEY)
+                if isinstance(record, dict) and record.get("at", 0) <= time.time():
+                    _start_limit_worker(_run_limit_resume, state, key, record)
+                choice = ts.get(limitchoice.KEY)
+                if isinstance(choice, dict) and choice.get("card"):
+                    due = choice.get("at")
+                    if isinstance(due, (int, float)) and due <= time.time():
+                        _start_limit_worker(_default_limit_choice, state, key, choice)
+        except Exception as e:  # noqa: BLE001
+            print(f"limit continuation loop error: {e}", file=sys.stderr)
+
+
+_limit_workers: set = set()
+_limit_workers_lock = threading.Lock()
+
+
+def _start_limit_worker(function, state, key, record):
+    marker = function.__name__, key
+    with _limit_workers_lock:
+        if marker in _limit_workers:
+            return
+        _limit_workers.add(marker)
+
+    def run():
+        try:
+            function(state, key, record)
+        finally:
+            with _limit_workers_lock:
+                _limit_workers.discard(marker)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _default_limit_choice(state: dict, key: str, record: dict) -> None:
+    """No answer by the reset: continue on the same engine and session."""
+    try:
+        with _lock_for(key):
+            ts = thread_state(state, key)
+            if key in _private or key in _ingress_private or not limitchoice.current(ts, record):
+                return
+            if record.get("mode") == "warning":
+                return
+            ts.pop(limitchoice.KEY, None)
+            if not limitresume.schedule(ts, time.time(), record["engine"], key):
+                note = ("No choice was made, and this task has already stopped at the limit too many "
+                        "times in a row. Nothing is scheduled.")
+            else:
+                if record.get("pending_turn"):
+                    ts[limitresume.KEY]["pending_turn"] = record["pending_turn"]
+                note = (f"No choice was made by the reset, so I'm continuing on "
+                        f"{record['engine'].capitalize()} in the same session. Send /stop to cancel.")
+            _checkpoint(state)
+        card = cards.get(record["card"]) if record.get("card") else None
+        if card and cards.consume(card["id"], "default", "timeout"):
+            close_card(card, note)
+    except Exception as e:  # noqa: BLE001
+        print(f"limit default choice error: {e}", file=sys.stderr)
+
+
+def _run_limit_resume(state: dict, key: str, record: dict) -> None:
+    try:
+        with _lock_for(key):
+            ts = thread_state(state, key)
+            if ts.get(limitresume.KEY) is not record or key in _private or key in _ingress_private:
+                return
+            ts.pop(limitresume.KEY)
+            target = record.get("target")
+            if target:
+                if ts.get("engine") != record["engine"]:
+                    return
+                if target.get("fresh"):
+                    _hand_off(ts, ts.get("session_id"))
+                ts.update(model=target["model"], effort=target.get("effort"), pinned=True)
+                ts.pop("effort_caps", None)
+            last_ts = ts.get("last_ts")
+            _checkpoint(state)
+            topic = record.get("topic") or key
+            send(topic, "The scheduled continuation is starting. I'll check where the work stopped.")
+            if ts.get("last_ts") == last_ts:
+                update = _choice_update(dict(record, topic=topic), limitresume.PROMPT)
+                if update:
+                    if record.get("model_snapshot"):
+                        update["_model_snapshot"] = record["model_snapshot"]
+                    handle(update, state)
+    except Exception as e:  # noqa: BLE001
+        print(f"limit continuation error: {e}", file=sys.stderr)
+    finally:
+        _checkpoint(state)
+
+
+# -- cards: approvals, questions, pickers ------------------------------------
+
+def _question_answer(row: dict, state: dict) -> None:
+    """Deliver an asynchronous answer to its topic, as a message there."""
+    answer = ("Approved" if row.get("approved") else "Declined") if row["approval_id"] else row["answer"]
+    key = row["chat_id"]
+    if not row["wake"]:
+        send(key, f"Answer recorded: {answer}. The session that asked will pick it up.")
+        return
+    send(key, f"Answer recorded: {answer}")
+    text = f"Your question: {row['question']}\n\nMy answer: {answer}"
+    if row["approval_id"]:
+        text += (f"\nConsent receipt: {row['approval_id']}. "
+                 "This grants only the described action; mandatory tool approvals still apply.")
+    transport, conversation = split_key(key)
+    followup_event = Event(transport=transport, conversation=conversation, text=text, ts=time.time(),
+                           sender=owner_of(key) or "", message_id=str(row["message_id"] or ""))
+    followup = {"id": None, "event": followup_event.to_dict(), "_trusted": True}
+    if not _try_steer(followup, key, state):
+        with _lock_for(key):
+            handle(followup, state)
+
+
+def route_card(state: dict, card: dict, option: int, event: Event) -> None:
+    """An answer to a card, after the owner and the card were checked."""
+    key = key_for(card["transport"], card["conversation"])
+    label, data = card["options"][option]
+    # A quiz's "check my answer now" leaves the rating to do on the same card.
+    keep_open = data.startswith("study:") and data.endswith(":k")
+    if not keep_open and not cards.consume(card["id"], str(option), f"{event.transport}:{event.sender}"):
+        send(key, f"{card['code']} was already answered.")
+        return
+    by = f"{event.transport}:{event.sender}"
+    if data.startswith(("approve:", "deny:")):
+        action, _, raw = data.partition(":")
+        approval_id = int(raw)
+        row = approvals.get(approval_id)
+        decision = approvals.APPROVED if action == "approve" else approvals.DENIED
+        if approvals.decide(approval_id, decision, by=by):
+            outcome = "approved" if decision == approvals.APPROVED else "denied"
+        elif row:
+            outcome = f"already {row['state']}"
+        else:
+            outcome = "that request is gone"
+        close_card(card, outcome)
+        print(f"approval {approval_id}: {outcome}")
+    elif data.startswith(questions.CALLBACK + ":"):
+        parts = data.split(":")
+        row = None
+        try:
+            row = questions.answer(int(parts[1]), "", sender=event.sender, topic=key,
+                                   message_id=card["message_id"], choice=int(parts[2]))
+        except (ValueError, PermissionError):
+            row = None
+        if not row:
+            close_card(card, "That question is no longer available.")
+            return
+        close_card(card, label)
+        _question_answer(row, state)
+    elif data.startswith("model:"):
+        _handle_model_choice(state, card, data)
+    elif data.startswith("effort:"):
+        _handle_effort_choice(state, card, data)
+    elif data.startswith("limit:"):
+        _handle_limit_choice(state, card, data)
+    elif data.startswith("study:"):
+        with db.session() as con:
+            toast, review = study.on_callback(study.chat_api, con, data)
+        if toast:
+            send(key, f"_{toast}_")
+        _study_session(review, state)
+    elif data.startswith(obligations.CALLBACK + ":"):
+        with db.session() as con:
+            toast, line = obligations.on_callback(con, data)
+        close_card(card, line or toast or label)
+    else:
+        send(key, "That choice is not understood.")
+
+
+def _card_answer(update: dict, state: dict) -> bool:
+    """A message that answers a card: `yes A7`, a quote of a card, or a bare
+    number for the newest open picker. Returns whether it was one."""
+    event = event_of(update)
+    key = event.key
+    if event.attachments:
+        return False
+    text = (event.text or "").strip()
+    card, answer, bare = None, None, False
+    if event.reply_to:
+        card = cards.by_message(key, event.reply_to)
+        answer = text
+    if card is None:
+        parsed = cards.parse_code_reply(text)
+        if parsed:
+            card = cards.by_code(parsed[0])
+            answer = parsed[1]
+            if card and key_for(card["transport"], card["conversation"]) != key:
+                send(key, f"{card['code']} belongs to another conversation; answer it there.")
+                return True
+            if card is None:
+                return False
+    if card is None and re.fullmatch(r"\d{1,2}", text):
+        card = cards.latest_menu(key)
+        answer, bare = text, True
+    if card is None:
+        return False
+    if not cards.is_open(card):
+        send(key, f"{card['code']} is no longer open.")
+        return True
+    option = cards.choose(card, answer or "")
+    if option is None and bare:
+        return False  # a number that picks nothing is conversation
+    if option is None:
+        if card["free_text"] and key not in _private and event.reply_to and text and card["kind"] == "question":
+            row = questions.reply(key, card["message_id"], text, sender=event.sender)
+            if row:
+                cards.consume(card["id"], "free", f"{event.transport}:{event.sender}")
+                close_card(card, f"answered: {text[:80]}")
+                _question_answer(row, state)
+                return True
+        if event.reply_to and not cards.parse_code_reply(text) and not re.fullmatch(r"\d{1,2}", text):
+            return False  # a quote of a card that is not an answer is conversation
+        send(key, f"That doesn't match a choice on {card['code']}.")
+        return True
+    route_card(state, card, option, event)
+    return True
+
+
+def _handle_reaction(update: dict, state: dict) -> None:
+    event = event_of(update)
+    if event.removed or not event.reply_to:
+        return
+    card = cards.by_message(event.key, event.reply_to)
+    if card is None:
+        return
+    if not cards.is_open(card):
+        return
+    option = cards.choose(card, emoji=event.text)
+    if option is None:
+        return
+    route_card(state, card, option, event)
+
+
+# -- commands answered without a turn ----------------------------------------
+
+def _handle_stop(update: dict, state: dict | None = None) -> None:
+    """Interrupt this topic's turn now, without its lock: a turn in flight
+    holds that lock for as long as `think.think()` blocks."""
+    event = event_of(update)
+    key = event.key
+    if key not in _private:
+        turns.cancel(key)
+    waiting = state is not None and limitresume.cancel(thread_state(state, key))
+    if state is not None:
+        thread_state(state, key)["last_ts"] = time.time()
+    if think.cancel(key):
+        send(key, "_Stopped. That task is abandoned._")
+        print(f"[{key}] stopped on request")
+    elif waiting:
+        send(key, "_Cancelled. I won't continue that when the limit resets._")
+    else:
+        send(key, "_Nothing running here._")
+
+
+def _handle_usage(update: dict, state: dict) -> None:
+    event = event_of(update)
+    key = event.key
+    words = (event.text or "").split()
+    engine = words[1].lower() if len(words) > 1 else None
+    if len(words) > 2 or engine and engine not in config.ENGINE_NAMES:
+        send(key, "Use /usage or /usage <engine>.")
+        return
+    try:
+        with db.session() as con:
+            text, _ = usage.report(con, [engine] if engine else None, cached_only=key in _private)
+    except Exception as exc:  # noqa: BLE001
+        text = f"Usage check failed: {type(exc).__name__}"
+    send(key, markdown.code_block(text))
+
+
+def _handle_extension_command(update: dict) -> bool:
+    event = event_of(update)
+    key = event.key
+    text = event.text or ""
+    word = chatcommands.word(text)
+    if not word or word in COMMANDS or word in ENGINE_COMMANDS_PASSED:
+        return False
+    command = chatcommands.commands((*COMMANDS, *ENGINE_COMMANDS_PASSED)).get(word)
+    if command is None:
+        return False
+    if key in _private:
+        send(key, "Extension commands are unavailable in a private session.", as_markdown=False)
+        return True
+    with _lock_for(key):
+        try:
+            with db.session() as con:
+                con.execute("PRAGMA query_only=ON")
+                try:
+                    answer = command.handler(con, command_arg(text))
+                    if not isinstance(answer, str):
+                        raise TypeError("a chat command must return text")
+                finally:
+                    con.execute("PRAGMA query_only=OFF")
+        except Exception as exc:  # noqa: BLE001
+            print(f"chat: {command.extension} {word} failed ({type(exc).__name__})", file=sys.stderr)
+            answer = f"The {word} command failed. Check the bridge log."
+    send(key, answer or "Nothing to show.", as_markdown=False)
+    return True
+
+
+def _handle_unknown_command(update: dict) -> None:
+    event = event_of(update)
+    word = unknown_command(event.text or "")
+    near = difflib.get_close_matches(word, [*COMMANDS, *ENGINE_COMMANDS_PASSED,
+                                            *chatcommands.commands((*COMMANDS, *ENGINE_COMMANDS_PASSED))],
+                                     n=1, cutoff=0.6)
+    hint = f" Did you mean {near[0]}?" if near else ""
+    send(event.key, f"{word} isn't a command, so nothing was sent to the session.{hint}", as_markdown=False)
+
+
+def _handle_debug(update: dict, state: dict) -> None:
+    event = event_of(update)
+    key = event.key
+    ts = (state.get("threads") or {}).get(key) or {}
+    live = next((a for a in activity.active() if a.get("service") == "chat" and a.get("key") == key), None)
+    running = ({"seconds": time.time() - live["started"], "step": think.current_progress(key)} if live else None)
+    if command_word(event.text) == "/context":
+        try:
+            with db.session() as con:
+                text = topicstatus.context_summary(ts, con, now_ts=time.time(), running=running)
+        except Exception as exc:  # noqa: BLE001
+            text = f"/context failed: {type(exc).__name__}: {exc}"
+        send(key, text, as_markdown=False)
+        return
+    try:
+        with db.session() as con:
+            engine = ts.get("engine") or config.default_engine()
+            text = sessioninfo.report(con, ts.get("session_id"), running=running, engine=engine,
+                                      model=ts.get("model") or config.get(f"engines.{engine}.model"),
+                                      effort=ts.get("effort"), cwd=config.ROOT)
+    except Exception as exc:  # noqa: BLE001
+        text = f"report failed: {type(exc).__name__}: {exc}"
+    send(key, markdown.code_block(text))
+
+
+def _handle_obligations(update: dict) -> None:
+    key = event_of(update).key
+    try:
+        with db.session() as con:
+            text = obligations.render(con)
+    except Exception as exc:  # noqa: BLE001
+        text = f"obligations failed: {type(exc).__name__}: {exc}"
+    send(key, text)
+
+
+def _handle_topic(update: dict, state: dict) -> None:
+    """`/topic <name>` opens a new conversation (a Signal group with just the
+    owner and the bot, a Matrix room the owner is invited to); `/topics`
+    lists the ones Herald can talk in."""
+    event = event_of(update)
+    key = event.key
+    transport = chat.get(event.transport)
+    if command_word(event.text) == "/topics":
+        try:
+            threads = transport.list_threads()
+        except Exception as exc:  # noqa: BLE001
+            send(key, f"Couldn't list conversations: {type(exc).__name__}")
+            return
+        lines = [f"Topics on {network(key)}:"]
+        for t in threads:
+            mark = "" if t.get("eligible") else " (ignored: someone else is in it)"
+            lines.append(f"- {t.get('name') or t['conversation']}{mark}")
+        send(key, "\n".join(lines), as_markdown=False)
+        return
+    name = command_arg(event.text)
+    if not name:
+        send(key, "Use /topic followed by a name, like /topic Taxes.")
+        return
+    try:
+        conversation = transport.create_thread(name)
+    except Exception as exc:  # noqa: BLE001
+        send(key, f"Couldn't open that topic: {exc}")
+        return
+    new_key = key_for(event.transport, conversation)
+    chatstate.put(f"topic.{new_key}", {"name": name, "created": time.time()})
+    thread_state(state, new_key)
+    _checkpoint(state)
+    send(new_key, f"This is {name}, its own conversation with its own memory of what you discuss here. "
+                  f"Send /help for the commands.")
+    send(key, f"Opened {name}. Find it in your {network(key)} chats.")
+    print(f"[{key}] opened topic {new_key} ({name})")
+
+
+def _study_session(review: dict | None, state: dict) -> None:
+    """Hand a finished quiz (or one answer to check) to the topic's session."""
+    if not review:
+        return
+    key = review["chat_id"]
+    transport, conversation = split_key(key)
+    fake = {"id": None, "_trusted": True,
+            "event": Event(transport=transport, conversation=conversation, text=review["prompt"],
+                           ts=time.time(), sender=owner_of(key) or "").to_dict()}
+
+    def run():
+        try:
+            with _lock_for(key):
+                handle(fake, state)
+        except Exception as e:  # noqa: BLE001
+            print(f"study review error: {e}", file=sys.stderr)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _study_text(update: dict, state: dict) -> bool:
+    event = event_of(update)
+    if event.edited or not event.text:
+        return False
+    with db.session() as con:
+        if not study.active_for(con, event.key, None):
+            return False
+        handled, review = study.on_text(study.chat_api, con, event.key, None, event.text)
+    _study_session(review, state)
+    return handled
+
+
+def _try_steer(update: dict, key: str, state: dict | None = None) -> bool:
+    """Fold a message into the topic's live turn instead of queueing behind
+    it. False means dispatch as normal."""
+    event = event_of(update)
+    if _is_audio(event):
+        return False
+    media = bool(event.attachments)
+    text = (event.text or "").strip()
+    if (not text and not media) or command_word(text):
+        return False
+    if state is not None and key not in _private and _reply_target(event, key, thread_state(state, key)):
+        return False
+    target = None
+    if media:
+        target = think.steering_target(key)
+        if target is None:
+            return False
+        pv = _private.get(key)
+        inbox = pathlib.Path(pv["scratch"]) / "inbox" if pv else None
+        paths = prepare_attachments(update, inbox)
+        if paths is None:
+            send(key, "That file wouldn't download. Try again or send it another way.")
+            return True
+        if pv is not None and _private.get(key) is not pv:
+            send(key, "That private session ended before the file could be delivered. "
+                      "Please resend it in a private session.")
+            return True
+        lead = (PRIVATE_PREAMBLE.format(network=network(key)) + "\nThe attached files are held in memory "
+                "for this private session and are not archived.\n" if pv else DOCUMENT_PREAMBLE)
+        message = (lead + "\nThis is a steering update to the active request. "
+                   "Read the attached files and incorporate the update before finishing.\n\n---\n\n"
+                   + attachment_request(paths, text, event))
+    else:
+        message = f"{sent_at_line(event)}{text}"
+    with _journal_lock:
+        root = _running_turns.get(key)
+        identifiers = update.get("_turn_ids", [])
+        if root and identifiers and not turns.attach(root, identifiers):
+            return False
+        if not think.steer(key, message, **({"target": target} if media else {})):
+            if root and identifiers:
+                turns.detach(identifiers)
+            return False
+    snippet = think.current_progress(key)
+    after = f" after: {snippet}" if snippet else " after the current step"
+    send(key, f"_Got it — folding this in{after}._")
+    print(f"[{key}] steered mid-turn")
+    return True
+
+
+# -- dispatch ----------------------------------------------------------------
+
+def _maybe_restart() -> None:
+    """A deferred `herald restart` waits for every chat turn to end; this
+    process notices, from outside any turn."""
+    req = activity.pending_restart()
+    if not req or activity.active():
+        return
+    activity.clear_restart_request()
+    print(f"restarting {', '.join(req['units'])}: {req.get('reason', '')}")
+    from setup import services  # noqa: PLC0415
+    for unit in req["units"]:
+        services.restart(unit)
+
+
+_greeted: set[str] = set()
+
+
+def _welcome(event: Event, state: dict) -> None:
+    """The bot was added to a group or the owner joined a room."""
+    key = event.key
+    if key in _greeted or key in (state.get("threads") or {}):
+        return
+    _greeted.add(key)
+    thread_state(state, key)
+    _checkpoint(state)
+    send(key, "This conversation is now a Herald topic with its own memory of what you discuss "
+              "here. Send /help for the commands.")
+
+
+def _dispatch(update: dict, state: dict) -> None:
+    """One event, in its own thread, so one slow topic never delays another."""
+    event = event_of(update)
+    key = event.key
+    try:
+        if not from_owner(event):
+            print(f"ignoring {event.kind} from {event.sender} [{key}]", file=sys.stderr)
+            return
+        transport = chat.get(event.transport)
+        if not transport.eligible(event.conversation):
+            print(f"ignoring {event.kind} in {key}: somebody other than the owner is in it",
+                  file=sys.stderr)
+            return
+        if event.kind == "membership":
+            _welcome(event, state)
+            return
+        if event.kind == "encrypted":
+            if key not in _greeted:
+                _greeted.add(key)
+                send(key, "This room is end-to-end encrypted, and Herald can't read encrypted "
+                          "messages. Use an unencrypted room (create one with /topic <name>).")
+            return
+        if event.kind == "reaction":
+            _handle_reaction(update, state)
+            return
+        if event.kind != "message" or event.edited:
+            return
+        word = command_word(event.text)
+        if word == "/stop":
+            _handle_stop(update, state)
+            return
+        if _card_answer(update, state):
+            return
+        # The owner's own message decides what happens next, so a continuation
+        # waiting for a usage limit to reset is dropped -- at ingress, before
+        # waiting on the topic lock. (Answering the limit card itself is not
+        # such a message; it was handled above.)
+        if key not in _private and key not in _ingress_private and not update.get("_limit_resume"):
+            existing = state.get("threads", {}).get(key)
+            if existing:
+                limitresume.cancel(existing)
+        if word in DEBUG_COMMANDS:
+            _handle_debug(update, state)
+        elif word == "/usage":
+            _handle_usage(update, state)
+        elif word in OBLIGATION_COMMANDS:
+            _handle_obligations(update)
+        elif word in HELP_COMMANDS:
+            send(key, topicstatus.guide(), as_markdown=False)
+        elif word == "/models":
+            _handle_models(update, state)
+        elif word in TOPIC_COMMANDS:
+            _handle_topic(update, state)
+        elif _handle_extension_command(update):
+            pass
+        elif unknown_command(event.text or ""):
+            _handle_unknown_command(update)
+        elif _study_text(update, state):
+            pass
+        elif _try_steer(update, key, state):
+            pass
+        else:
+            with _lock_for(key):
+                try:
+                    handle(update, state)
+                except Exception as e:  # noqa: BLE001
+                    print(f"handler error: {type(e).__name__}: {e}", file=sys.stderr)
+                    _failed_turn(key, e)
+    finally:
+        turns.acknowledge(update)
+        _checkpoint(state)
+        _maybe_restart()
+
+
+def _failed_turn(key: str, exc: Exception) -> None:
+    with _journal_lock:
+        root = _running_turns.pop(key, None)
+    if root:
+        turns.pause(root, type(exc).__name__)
+        send(key, "That turn was interrupted. Its session is saved; your next message will continue it.",
+             durable=True)
+
+
+def _journal_receive(update: dict) -> bool:
+    """Persist a model request before the transport's cursor moves past it.
+    False means it was already handled (a replayed event)."""
+    event = event_of(update)
+    chatlog.received(event)
+    if event.kind != "message" or event.edited or not from_owner(event):
+        return True
+    key = event.key
+    text = event.text or ""
+    command = command_word(text)
+    if command == "/private":
+        if command_arg(text).lower() in ("off", "end", "stop", "exit", "done"):
+            _ingress_private.discard(key)
+        else:
+            _ingress_private.add(key)
+        return True
+    if key in _ingress_private or key in _private:
+        return True
+    if command and command not in PROMPT_COMMANDS:
+        return True
+    if not (text.strip() or event.attachments):
+        return True
+    if not update.get("id"):
+        return True
+    identifier = turns.receive(update, key)
+    if identifier in _recovered_ids:
+        return False
+    if identifier:
+        update["_turn_ids"] = [identifier]
+        return True
+    return False
+
+
+def _saved_answer(row: dict, state: dict) -> bool:
+    """A turn that finished before the crash: deliver its answer, no model."""
+    if not row.get("answer"):
+        return False
+    result = json.loads(row["answer"])
+    key = row["topic"]
+    ts = thread_state(state, key)
+    ts.update(json.loads(row["snapshot"]))
+    ts.update(session_id=result.get("session_id") or row["session_id"], last_ts=time.time())
+    if result.get("context_tokens"):
+        ts["context_tokens"] = result["context_tokens"]
+    _checkpoint(state)
+    if result.get("cancelled"):
+        with db.session() as con:
+            turns.finish_in(con, row["id"])
+    elif not result.get("ok") and result.get("rate_limited"):
+        turns.pause(row["id"], result.get("error") or "Usage limit")
+        _offer_limit_choice(ts, key, progress=result.get("text") or "",
+                            hard_limit=limitchoice.hard_quota(result.get("error")))
+        _checkpoint(state)
+    else:
+        text = ((result.get("text") or "(no reply)") if result.get("ok")
+                else "That failed: " + (result.get("error") or "unknown")[:300])
+        send(key, text, durable=True, session_id=ts.get("session_id"), turn_root=row["id"],
+             turn_paused=not result.get("ok"))
+    return True
+
+
+def _recover_turns(state: dict) -> list[threading.Thread]:
+    """Reserve each interrupted topic before accepting newer messages."""
+    topics: dict[str, list[dict]] = {}
+    for row in turns.unfinished(tuple(chat.configured())):
+        _recovered_ids.add(row["id"])
+        key = row["topic"]
+        saved = json.loads(row["snapshot"])
+        ts = thread_state(state, key)
+        if row["session_id"] and row["updated_at"] >= ts.get("last_ts", 0):
+            ts.update(saved, session_id=row["session_id"], _crash_resume=True)
+        if row["status"] != "paused":
+            prior = topics.get(key, [])
+            if (row["status"] == "queued" and prior and prior[-1]["status"] == "running"
+                    and prior[-1]["attempts"] < turns.MAX_RECOVERIES):
+                update = json.loads(row["payload"])
+                event = event_of(update)
+                if (not command_word(event.text) and not _reply_target(event, key, ts)
+                        and turns.attach(prior[-1]["id"], [row["id"]])):
+                    continue  # fold received constraints in before resuming
+            topics.setdefault(key, []).append(row)
+    _checkpoint(state)
+
+    def run(key, rows, lock):
+        row = None
+        try:
+            for row in rows:
+                current = turns.get(row["id"])
+                if not current or current["status"] in ("done", "paused", "attached"):
+                    continue
+                messages = json.loads(current["messages"] or "[]")
+                for mid in messages[-1:]:
+                    transport, conversation = split_key(key)
+                    outbox.enqueue(transport, conversation, "edit",
+                                   {"message_id": mid,
+                                    "text": "_Interrupted when Herald stopped. Recovering this conversation._"},
+                                   key=f"recovery:{mid}:{key}")
+                if _saved_answer(current, state):
+                    continue
+                if current["attempts"] >= turns.MAX_RECOVERIES:
+                    turns.pause(row["id"], "Automatic recovery limit reached")
+                    send(key, "This turn was interrupted repeatedly, so automatic recovery is paused. "
+                              "Your next message will continue its saved session.", durable=True)
+                    continue
+                if current["session_id"]:
+                    thread_state(state, key).update(json.loads(current["snapshot"]),
+                                                    session_id=current["session_id"], _crash_resume=True)
+                send(key, "Herald restarted while I was working. I'm continuing where this conversation stopped.",
+                     durable=True, session_id=current["session_id"])
+                update = turns.recovery_update(current)
+                update["_trusted"] = True
+                handle(update, state)
+        except Exception as exc:  # noqa: BLE001
+            print(f"recovery failed ({type(exc).__name__}: {exc}) [{key}]", file=sys.stderr)
+            _failed_turn(key, exc)
+            if row:
+                turns.pause(row["id"], type(exc).__name__)
+                send(key, "Automatic recovery could not finish. Your next message will continue the saved session.",
+                     durable=True, session_id=row["session_id"])
+        finally:
+            _checkpoint(state)
+            lock.release()
+
+    workers = []
+    for key, rows in topics.items():
+        lock = _lock_for(key)
+        lock.acquire()
+        worker = threading.Thread(target=run, args=(key, rows, lock), daemon=True)
+        worker.start()
+        workers.append(worker)
+    return workers
+
+
+def _notify_service(message: str) -> None:
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode(), address)
+    except OSError as exc:
+        print(f"service heartbeat failed ({type(exc).__name__})", file=sys.stderr)
+
+
+def _retry_deliveries() -> None:
+    """Retry saved text after an outage, without starting a model turn."""
+    pruned = 0.0
+    while True:
+        try:
+            outbox.retry(transports=tuple(chat.configured()))
+        except Exception as exc:  # noqa: BLE001
+            print(f"chat outbox retry skipped ({type(exc).__name__})", file=sys.stderr)
+        if time.monotonic() - pruned > 3600:
+            pruned = time.monotonic()
+            chatlog.prune()
+        time.sleep(5)
+
+
+def _maintain(state: dict) -> None:
+    """Every few minutes: let each transport accept the owner's invitations,
+    and greet a conversation that became a topic that way."""
+    while True:
+        for name in chat.configured():
+            try:
+                joined = chat.get(name).maintain()
+            except Exception as exc:  # noqa: BLE001
+                print(f"{name}: maintenance skipped ({type(exc).__name__})", file=sys.stderr)
+                continue
+            for conversation in joined:
+                _welcome(Event(transport=name, conversation=conversation, kind="membership"), state)
+        time.sleep(300)
+
+
+def _receiver(name: str, state: dict, inbox: queue.Queue, stop: threading.Event) -> None:
+    """One transport's incoming events, onto the shared queue."""
+    while not stop.is_set():
+        try:
+            transport = chat.get(name)
+            for event in transport.receive((state.get("cursors") or {}).get(name), stop):
+                inbox.put(event)
+        except Exception as exc:  # noqa: BLE001 -- a receiver must outlive one bad event
+            print(f"{name}: receiver error ({type(exc).__name__}: {exc}); restarting", file=sys.stderr)
+        stop.wait(5)
+
+
+def accept(event: Event, state: dict) -> threading.Thread | None:
+    """Journal one incoming event, save the transport's cursor, and start
+    handling it. Returns the worker thread (None if nothing to do)."""
+    if event.kind == "cursor":
+        state.setdefault("cursors", {})[event.transport] = event.cursor
+        _checkpoint(state)
+        return None
+    update = make_update(event)
+    while True:
+        try:
+            accepted = _journal_receive(update)
+            break
+        except Exception as exc:  # noqa: BLE001 -- do not move the cursor past it
+            print(f"incoming request not saved ({type(exc).__name__}); retrying", file=sys.stderr)
+            time.sleep(5)
+    if event.cursor is not None:
+        state.setdefault("cursors", {})[event.transport] = event.cursor
+    if not accepted:
+        _checkpoint(state)
+        return None
+    worker = threading.Thread(target=_dispatch, args=(update, state), daemon=True)
+    worker.start()
+    return worker
+
+
+def main() -> int:
+    config.reload()
+    names = chat.configured()
+    if not names:
+        print("no chat transport is configured (signal.account + signal.owner, or "
+              "matrix.homeserver/user_id/owner + matrix.access_token)", file=sys.stderr)
+        return 1
+    config.LOGS.mkdir(parents=True, exist_ok=True)
+    singleton = (config.LOGS / "chat.lock").open("a")
+    try:
+        fcntl.flock(singleton, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("chat bridge already running", file=sys.stderr)
+        return 1
+    chatcommands.commands((*COMMANDS, *ENGINE_COMMANDS_PASSED))
+    swept = private_mod.sweep(NAME)
+    if swept:
+        print(f"deleted {swept} private session(s) left by the last run")
+    state = load_state()
+    print(f"herald-chat up on {', '.join(names)} "
+          f"({len(state.get('threads', {}))} conversation(s))", flush=True)
+    threading.Thread(target=_resume_after_limits, args=(state,), daemon=True).start()
+    threading.Thread(target=_retry_deliveries, daemon=True).start()
+    threading.Thread(target=_maintain, args=(state,), daemon=True).start()
+    _recover_turns(state)
+    _notify_service("READY=1\nWATCHDOG=1")
+    inbox: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    for name in names:
+        threading.Thread(target=_receiver, args=(name, state, inbox, stop), daemon=True).start()
+    last_beat = 0.0
+    while True:
+        if time.monotonic() - last_beat > 20:
+            _notify_service("WATCHDOG=1")
+            _checkpoint(state)
+            _maybe_restart()
+            last_beat = time.monotonic()
+        try:
+            event = inbox.get(timeout=10)
+        except queue.Empty:
+            continue
+        accept(event, state)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

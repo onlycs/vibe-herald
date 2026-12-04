@@ -1,8 +1,21 @@
-# Answer buttons and action approvals
+# Answer cards and action approvals
 
-This is a design proposal for general conversation buttons. They are not
-implemented yet. The existing red-action approval path and root bot remain
-separate. Extension query commands cannot register callback handlers.
+Signal has no buttons, so the chat layer (`lib/herald/chat/cards.py`) shows
+every request for an answer as a *card*: a message with a short code (`A7` for
+an approval, `Q3` for a question, `M12` for a picker) and its options numbered.
+The owner answers with the code (`yes A7`, `Q3 2`), by quoting the card, or by
+reacting (👍 / 👎, 1️⃣ 2️⃣). The card row holds the options' routing data, the
+conversation and message it was sent as, and an expiry, and is consumed
+atomically by its first answer.
+
+What changed from Telegram's buttons, and why it is still bound: a typed
+answer counts only when it names the card's code or quotes the card, and a
+reaction only when it is on the card. A bare "yes" is never an answer. The
+sender is authenticated by the network (Signal's sender ACI or number,
+Matrix's sender MXID), and only the configured owner's answers are read.
+
+The rest of this page is the design reasoning the cards follow. Extension
+query commands cannot register card handlers.
 
 ## Reuse the interface, keep the meaning explicit
 
@@ -44,10 +57,9 @@ instruction. Private conversations need ephemeral records within their
 existing private-session boundary, or should refuse this feature until that
 exists. They must not silently use the ordinary persistent database.
 
-Telegram supplies the sender and originating message separately from callback
-data. Its API warns that callback data may refer to a message that no longer
-contains such a button, so the stored request must remain authoritative.
-See [Telegram's CallbackQuery reference](https://core.telegram.org/bots/api#callbackquery).
+The network supplies the sender and the quoted or reacted-to message
+separately from the answer text, and an answer may refer to a card that was
+already answered or has expired, so the stored card must remain authoritative.
 
 ## Preserve action approvals
 
@@ -56,7 +68,8 @@ and immutable payload to be performed. Show its complete relevant contents
 before asking. After a tap, verify that the approved payload is still the one
 being executed, consume approval once and record the result. A generic
 question's answer cannot stand in for any of those checks. Typed answers such
-as “yes” in the chat cannot replace the existing red-action tap either.
+as “yes” in the chat, without the card's code or a quote of it, cannot replace
+the red-action answer either.
 
 Current mail and pull-request approvals preview long descriptions. The issue
 creation command displays the entire title and body as plain text and refuses
@@ -66,7 +79,7 @@ an approval button.
 
 ## What the current checks protect
 
-The normal non-root flow checks your Telegram user id, records a decision,
+The normal flow checks your Signal or Matrix identity, records a decision,
 and lets the requesting process claim that decision exactly once. Those
 checks catch duplicate taps, ordinary mistakes and requests that received no
 approval. The guard also blocks recognizable attempts to bypass the logged
@@ -81,12 +94,7 @@ they cannot secure state against a process that can rewrite all of them.
 Enabled extensions are also trusted installed code. A query-only connection
 catches accidental SQL writes, but does not sandbox Python.
 
-Root is different: its daemon and bot credentials are owned by root, and the
-daemon keeps the exact command in its own memory while waiting for your tap.
-Editing the ordinary approvals database does not authorize a root command.
-Keep that bot and execution path separate.
-
-A stronger non-root boundary would need an isolated approval service under a
+A stronger boundary would need an isolated approval service under a
 different account that owns the approval state, protects the credentials and
 performs approved writes itself. Sessions would submit structured requests
 and receive results, without an alternative path to those writes. Protecting

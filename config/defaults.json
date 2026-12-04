@@ -7,31 +7,49 @@
   },
   "timezone": "UTC",
   "time_format": "24h",
-  "telegram": {
-    "_comment": "narration: messages sends what the model says between tool calls as its own Telegram message, in order (the final answer still arrives last, once). transcript keeps it all inside the single edited progress block. command_menu is what Telegram autocompletes: short offers /new, /stop and /private, full offers every command. All of them work when typed either way.",
+  "chat": {
+    "_comment": "The chat surfaces (bin/herald-chat, lib/herald/chat/). transports: the networks to use when configured. primary: where unsolicited messages (digests, alerts) go first; the others are the fallback when it is not configured or a send fails. updates: an optional topic key (e.g. signal:g.<group id>) for unsolicited messages instead of the primary's direct chat.",
+    "transports": ["signal", "matrix"],
+    "primary": "signal",
+    "updates": null,
+    "_narration_comment": "narration: messages sends what the model says between tool calls as its own message, in order (the final answer still arrives last, once). transcript keeps it all inside the edited progress message. thinking: what to do with a thinking block that arrives with text in it: messages, transcript or off.",
     "narration": "messages",
-    "_thinking_comment": "thinking: what to do with a Claude thinking block that arrives with text in it (most are empty). messages sends it as its own message, as narration is; transcript keeps it in the edited progress block; off drops it.",
     "thinking": "messages",
-    "_log_days_comment": "log_days: how long the record of what was sent to and received from Telegram is kept (`herald telegram log`). 0 keeps it forever. Private topics are logged without their text.",
+    "_log_days_comment": "log_days: how long the record of what was sent to and received from the chat networks is kept (`herald chat log`). 0 keeps it forever. Private topics are logged without their text.",
     "log_days": 30,
-    "max_parallel_turns": 2,
-    "command_menu": "short",
-    "_engine_topic_dots_comment": "Append an engine marker to known forum topic names: orange Claude, blue Codex, purple Kiro. Names are learned from topic creation/rename events and root replies. General and private sessions are excluded.",
-    "engine_topic_dots": false
+    "max_parallel_turns": 2
+  },
+  "signal": {
+    "_comment": "Signal through signal-cli's daemon (JSON-RPC over HTTP on loopback), run by the supervisor as the `signal` job. account: the identifier signal-cli is registered under (a phone number or the account's ACI; env HERALD_SIGNAL_ACCOUNT overrides). owner: the owner's ACI (UUID) or phone number; only they can drive Herald. owner_aliases: other ids the owner appears under. account_uuid: the bot's own ACI, if account is a number. data_dir: signal-cli's data (null: $HERALD_HOME/signal-cli). manage_daemon: false if something else runs signal-cli.",
+    "account": null,
+    "owner": null,
+    "owner_aliases": [],
+    "account_uuid": null,
+    "rpc_url": "http://127.0.0.1:8080",
+    "data_dir": null,
+    "cli": "signal-cli",
+    "manage_daemon": true
+  },
+  "matrix": {
+    "_comment": "Matrix over the client-server API, the fallback network. homeserver: base URL (https://matrix.example.org). user_id: the bot's MXID. owner: the owner's MXID; only they can drive Herald. The access token is the secret matrix.access_token (env HERALD_MATRIX_ACCESS_TOKEN overrides). home_room: where unsolicited messages go (null: a direct room created on first use). Rooms must be unencrypted.",
+    "homeserver": null,
+    "user_id": null,
+    "owner": null,
+    "home_room": null
   },
   "engines": {
     "worker_memory_high": "2G",
     "worker_memory_max": "3G",
-    "_comment": "Choose claude, codex, kiro, or a combination during setup. enabled lists the providers you use (null retains claude and codex for existing installs). default_engine is your choice for cycles, terminal sessions and new Telegram topics; null requires a choice. Model and effort null use the selected CLI defaults. No provider is preferred. Auto can switch before a turn; a mid-turn quota limit asks for a choice. engines.primary remains a compatibility alias for engines.claude.",
+    "_comment": "Choose claude, codex, kiro, or a combination during setup. enabled lists the providers you use (null retains claude and codex for existing installs). default_engine is your choice for cycles, terminal sessions and new chat topics; null requires a choice. Model and effort null use the selected CLI defaults. No provider is preferred. Auto can switch before a turn; a mid-turn quota limit asks for a choice. engines.primary remains a compatibility alias for engines.claude.",
     "default_engine": "opencode",
-    "_auto_comment": "Auto moves an unpinned Telegram topic before a turn if its provider is already at quota. A usage limit during a turn always pauses for a choice: switch to the other enabled engine default when fresh quota confirms capacity, continue after reset, or stop.",
-    "_resume_comment": "Legacy setting retained for compatibility. New Telegram usage-limit failures always ask whether to switch, wait for reset, or stop. Existing queued continuations and explicit maintenance requests still run. New messages and /stop cancel pending choices and continuations; approvals never carry over.",
+    "_auto_comment": "Auto moves an unpinned chat topic before a turn if its provider is already at quota. A usage limit during a turn always pauses for a choice: switch to the other enabled engine default when fresh quota confirms capacity, continue after reset, or stop.",
+    "_resume_comment": "Legacy setting retained for compatibility. New chat usage-limit failures always ask whether to switch, wait for reset, or stop. Existing queued continuations and explicit maintenance requests still run. New messages and /stop cancel pending choices and continuations; approvals never carry over.",
     "resume_after_limit": false,
     "auto": {
       "enabled": false,
       "limit_percent": 99
     },
-    "_renewal_comment": "A Telegram topic starts a new native session between turns once its last turn used this share of the context window the model reports, and carries its work across. Without a reported window the turn ceiling applies.",
+    "_renewal_comment": "A chat topic starts a new native session between turns once its last turn used this share of the context window the model reports, and carries its work across. Without a reported window the turn ceiling applies.",
     "renewal_context_share": 0.75,
     "kiro": {"cmd": "kiro-cli", "model": null, "effort": null, "skill_paths": []},
     "codex": {
@@ -59,7 +77,7 @@
     "claude": {
       "cmd": "claude",
       "accounts": {
-        "_comment": "Optional claude-swap integration. New conversations balance five-hour usage, then weekly usage. Existing conversations require the shared Telegram limit card before moving. Near-quota warnings require a choice; confirmed hard quota failures can default after one minute to another account only when a freshly rechecked cold-resume estimate plus reserve fits. Otherwise wait for a verified reset and reconsider. A model/effort/conversation is preserved across account changes. switch_threshold and switch_margin govern suggestions; cooldown_seconds applies to warnings, with hard-quota recovery exempt. Native usage calibration is conservative and may decline moves when evidence is insufficient. Uses cswap run, never global switch/auto. Private sessions and untargeted lean probes retain their default login.",
+        "_comment": "Optional claude-swap integration. New conversations balance five-hour usage, then weekly usage. Existing conversations require the shared chat limit card before moving. Near-quota warnings require a choice; confirmed hard quota failures can default after one minute to another account only when a freshly rechecked cold-resume estimate plus reserve fits. Otherwise wait for a verified reset and reconsider. A model/effort/conversation is preserved across account changes. switch_threshold and switch_margin govern suggestions; cooldown_seconds applies to warnings, with hard-quota recovery exempt. Native usage calibration is conservative and may decline moves when evidence is insufficient. Uses cswap run, never global switch/auto. Private sessions and untargeted lean probes retain their default login.",
         "enabled": false,
         "_switching_comment": "Set switching_enabled false to preserve existing conversations on their owning account, including at hard quota limits. Keep accounts.enabled true so bindings remain honored. New conversations can still choose an account with capacity.",
         "switching_enabled": true,
@@ -76,7 +94,7 @@
     }
   },
   "usage": {
-    "_comment": "Opt-in subscription quota checks, without model calls. The usage collector runs every 30 minutes on the existing collector timer. Claude uses an isolated tmux pane and strictly parses /usage; Codex uses account/rateLimits/read. Failures are explicit and never replace the last good reading. /usage in Telegram and herald usage can also check on demand. Threshold reminders are deduplicated per provider/window/reset; upcoming calendar deadlines and open obligations lower the threshold when their preparation period overlaps the quota window. No automatic model switching, spending or task blocking.",
+    "_comment": "Opt-in subscription quota checks, without model calls. The usage collector runs every 30 minutes on the existing collector timer. Claude uses an isolated tmux pane and strictly parses /usage; Codex uses account/rateLimits/read. Failures are explicit and never replace the last good reading. /usage in chat and herald usage can also check on demand. Threshold reminders are deduplicated per provider/window/reset; upcoming calendar deadlines and open obligations lower the threshold when their preparation period overlaps the quota window. No automatic model switching, spending or task blocking.",
     "enabled": false,
     "thresholds": [80, 95],
     "work_threshold": 60,
@@ -112,6 +130,7 @@
     }
   },
   "capabilities": {
+    "chat": true,
     "_comment": "vibe-herald is one person's install, so the bundled extensions' capabilities start on. A capability still reports itself off until its secrets and settings exist (`herald status`); set one to false in config.json to switch it off.",
     "canvas_api": true,
     "campus_events": true,
@@ -212,7 +231,7 @@
   "safety": {
     "_comment": "Herald's own safety rules, applied by tools/guard.py before every hooked tool call on every engine. Each rule is block, warn or off; `herald safety allow <rule>` lifts one for ten minutes on a tap. See lib/herald/safety.py.",
     "engine_mode": "auto",
-    "_engine_mode_comment": "auto: Claude also runs its own auto-mode classifier on top of these rules. herald: Herald's rules are the only check, and Claude runs with bypassPermissions (Codex always runs this way). Per surface in `surfaces`, e.g. {\"telegram\": \"herald\"}.",
+    "_engine_mode_comment": "auto: Claude also runs its own auto-mode classifier on top of these rules. herald: Herald's rules are the only check, and Claude runs with bypassPermissions (Codex always runs this way). Per surface in `surfaces`, e.g. {\"chat\": \"herald\"}.",
     "apply": {
     "_comment": "`herald apply` (lib/herald/apply.py): bank is the answer bank's path under the ledger. bitwarden_extension_id, if set, mirrors every new application-site login into the Bitwarden extension installed in the profile browser; Herald keeps its own copy in secrets.json under accounts.* either way.",
     "bank": "documents/career/answers.json",
@@ -236,7 +255,6 @@
     "allow_hosts": [
       "github.com",
       "githubusercontent.com",
-      "api.telegram.org",
       "pypi.org",
       "files.pythonhosted.org",
       "registry.npmjs.org"
@@ -290,7 +308,7 @@
   "surfaces": {
     "remote_control": {
       "enabled": false,
-      "_comment": "Optional Claude Remote Control surface. Telegram, terminal conversations and cycles work with either provider without this service."
+      "_comment": "Optional Claude Remote Control surface. Chat, terminal conversations and cycles work with either provider without this service."
     },
     "secret_intake": {
       "_comment": "The one-time page a secret is pasted into (`herald secret request`). bin/herald-secrets listens on 127.0.0.1:port; `url` is where the user's phone reaches it, e.g. through `tailscale serve`. Off until url is set.",

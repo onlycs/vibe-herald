@@ -117,7 +117,7 @@ def add(con, *, text: str, kind: str, due: str | None = None,
 
 
 def close(con, oid: int, status: str, why: str, *, tell: bool = True) -> dict | None:
-    """Close one row. `tell` says so on Telegram, which is what makes a close
+    """Close one row. `tell` says so in chat, which is what makes a close
     Herald did on evidence something the user can catch if it was wrong."""
     if status not in ("done", "dropped"):
         raise ValueError("status is done or dropped")
@@ -131,7 +131,7 @@ def close(con, oid: int, status: str, why: str, *, tell: bool = True) -> dict | 
     con.commit()
     if tell:
         verb = "Closed" if status == "done" else "Dropped"
-        notify.telegram(f"**{verb}:** {row['text']}\n{why}")
+        notify.send(f"**{verb}:** {row['text']}\n{why}")
     return row
 
 

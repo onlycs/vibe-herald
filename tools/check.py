@@ -66,7 +66,7 @@ def python_files() -> list[pathlib.Path]:
     out = []
     for sub in ("lib", "collectors", "cycles", "tools", "tests"):
         out += sorted((ROOT / sub).rglob("*.py"))
-    out += [ROOT / "bin" / "herald", ROOT / "bin" / "herald-telegram"]
+    out += [ROOT / "bin" / "herald", ROOT / "bin" / "herald-chat"]
     # Bundled extensions too: on an install that enables them by default
     # their collectors run on the same timer as everything else.
     for base in (ROOT / "extensions", config.EXTENSIONS):
@@ -242,25 +242,6 @@ def main() -> int:
     c.check("Herald's safety rules actually block", rc == (2 if git_mode == "block" else 0),
             f"tools/guard.py exited {rc} on `git reset --hard` with git_destructive "
             f"set to {git_mode}. Run `herald safety test git reset --hard` to see why.")
-
-    # The root daemon runs as root from an installed copy, under `python3 -I`.
-    # Anything it imported from outside the standard library would be code the
-    # user's account -- and so every session -- could edit. See bin/herald-rootd.
-    import ast as _ast  # noqa: PLC0415
-    rootd = ROOT / "bin" / "herald-rootd"
-    if rootd.exists():
-        tree = _ast.parse(rootd.read_text())
-        mods = {(n.module or "").split(".")[0] for n in _ast.walk(tree)
-                if isinstance(n, _ast.ImportFrom) and n.level == 0}
-        mods |= {a.name.split(".")[0] for n in _ast.walk(tree)
-                 if isinstance(n, _ast.Import) for a in n.names}
-        relative = any(isinstance(n, _ast.ImportFrom) and n.level for n in _ast.walk(tree))
-        foreign = sorted(m for m in mods if m and m not in _sys.stdlib_module_names
-                         and m != "__future__")
-        c.check("bin/herald-rootd imports only the standard library",
-                not foreign and not relative,
-                f"it imports {', '.join(foreign) or 'something relative'}; a root "
-                f"process must not load code the user's account can edit")
 
     # Neither engine falls back to the other inside a run. Auto, which moves
     # a topic between runs, lives in routing.py and the bridge. The fallback that
@@ -568,7 +549,7 @@ def main() -> int:
 
     print("\n\033[1mexecutables\033[0m")
     import os
-    for b in ("bin/herald", "bin/herald-brain", "bin/herald-telegram",
+    for b in ("bin/herald", "bin/herald-brain", "bin/herald-chat",
               "bin/herald-supervisor", "tools/install-units.sh"):
         p = ROOT / b
         c.check(b, p.exists() and os.access(p, os.X_OK), "not executable")

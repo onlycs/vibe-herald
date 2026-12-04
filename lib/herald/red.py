@@ -7,7 +7,7 @@ an audit on 12 Sep 2026 found it had never fired once. Nothing was wired to it.
 
 This is the wiring. A red action happens in exactly one way:
 
-    approval_id = red.request("mail.send", payload, actor="telegram")
+    approval_id = red.request("mail.send", payload, actor="chat")
     # the user's phone shows exactly what will happen, with Yes and No
     state = approvals.wait(approval_id)
     if state == "approved":
@@ -28,11 +28,12 @@ won that race. One tap, one action, however many processes try to act on it. If
 the action then fails, the approval stays consumed: failing closed means asking
 again, and the other direction means an old tap can be replayed.
 
-**Approving and acting are different processes.** The Telegram bridge records
-the tap and does nothing else; this module, in the process that asked, does the
-work. A compromised session can request an action. It cannot approve one,
-because approving means a tap from the owner's Telegram account, which the
-bridge checks by user id.
+**Approving and acting are different processes.** The chat bridge records
+the owner's answer and does nothing else; this module, in the process that
+asked, does the work. A compromised session can request an action. It cannot
+approve one, because approving means an answer bound to this approval's card
+(its code, a quote of it, or a reaction to it) from the owner's own Signal or
+Matrix account, which the bridge checks by sender id.
 
 `tools/check.py` holds every other file in the program to this: no `.send(`, no
 permission changes, no permanent deletes anywhere but here.
@@ -58,7 +59,7 @@ import re
 import sys
 from email.message import EmailMessage
 
-from . import approvals, config, db, google, mailfmt, notify, private, tgtext
+from . import approvals, config, db, google, mailfmt, notify, private
 
 TAP_TIMEOUT = 600
 
@@ -208,8 +209,8 @@ def _render_issue(p: dict) -> str:
             f"Title: {title}\n\n{body}")
     # Unlike mail/PR previews, the whole issue must be visible before approval.
     # Refuse rather than silently lose the end through notify.ask's size cap.
-    if len(text.encode("utf-16-le")) // 2 > tgtext.LIMIT:
-        raise ValueError("the complete issue approval exceeds one Telegram message; shorten the body")
+    if len(text) > notify.limit() - 300:
+        raise ValueError("the complete issue approval exceeds one chat message; shorten the body")
     return text
 
 
@@ -228,8 +229,8 @@ def _render_consent(p: dict) -> str:
     if not isinstance(question, str) or not question.strip():
         raise ValueError("consent needs the complete proposed action")
     text = f"Approve this action?\n\n{question}"
-    if len(text.encode("utf-16-le")) // 2 > tgtext.LIMIT - 100:
-        raise ValueError("the complete consent request must fit one Telegram message")
+    if len(text) > notify.limit() - 300:
+        raise ValueError("the complete consent request must fit one chat message")
     return text
 
 
@@ -320,7 +321,7 @@ def render(kind: str, payload: dict) -> str:
 
 
 def request(kind: str, payload: dict, *, actor: str,
-            thread_id: int | None = None) -> int:
+            topic: str | None = None) -> int:
     """File the approval and put it on the user's phone. Returns its id."""
     private.refuse("A red action")
     text = render(kind, payload)
@@ -334,14 +335,14 @@ def request(kind: str, payload: dict, *, actor: str,
                                     summary=text.splitlines()[0], payload=payload)
     display = {"plain": True} if kind == "github.issue" else {}
     if not notify.ask(approval_id, text, yes="Yes, do it", no="No",
-                      thread_id=thread_id, **display):
+                      topic=topic, **display):
         # An approval nobody can see is an approval that will only ever expire.
         # Say so now rather than letting the caller wait out the timeout.
         with db.session() as con:
             con.execute("UPDATE approvals SET state = ? WHERE id = ? AND state = ?",
                         (approvals.EXPIRED, approval_id, approvals.PENDING))
             con.commit()
-        raise RuntimeError("could not deliver the approval request to Telegram")
+        raise RuntimeError("could not deliver the approval request to chat")
     return approval_id
 
 
@@ -383,9 +384,9 @@ def execute(approval_id: int, *, actor: str = "red") -> dict:
 
 
 def run(kind: str, payload: dict, *, actor: str, timeout: int = TAP_TIMEOUT,
-        thread_id: int | None = None) -> dict:
+        topic: str | None = None) -> dict:
     """Request, wait for the tap, and act if approved."""
-    approval_id = request(kind, payload, actor=actor, thread_id=thread_id)
+    approval_id = request(kind, payload, actor=actor, topic=topic)
     state = approvals.wait(approval_id, timeout=timeout)
     if state != approvals.APPROVED:
         return {"approval_id": approval_id, "kind": kind, "state": state,

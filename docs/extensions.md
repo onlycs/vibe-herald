@@ -47,16 +47,17 @@ $HERALD_HOME/extensions/<name>/
   skills/<name>/SKILL.md   symlinked where sessions load them
   hooks/hooks.json         shared hooks, synced into both CLIs' hook settings
   red.py                   red actions of its own, behind the same tap
-  telegram_commands.py     deterministic slash commands for ledger queries
+  chat_commands.py         deterministic slash commands for ledger queries
+                           (telegram_commands.py is still read)
   tests/                   run by `herald test`
 ```
 
 Every directory is optional. Most extensions are a manifest and one collector.
 
-## Telegram query commands
+## Chat query commands
 
 An enabled extension can add slash commands without starting a model. Put
-`telegram_commands.py` beside its manifest:
+`chat_commands.py` (or, as before, `telegram_commands.py`) beside its manifest:
 
 ```python
 def tasks(con, argument):
@@ -70,21 +71,21 @@ COMMANDS = {"/tasks": tasks}
 ```
 
 The handler receives a query-only SQLite connection and the text following the
-command, and returns plain text. `/tasks@your_bot today` passes `today`. Your
+command, and returns plain text. `/tasks today` passes `today`. Your
 reply appears in the topic that asked. The bridge checks the sender against
 your configured owner before invoking a handler. Exceptions produce an error
 reply and never fall back to a model turn.
 
-Names follow Telegram's lowercase command convention and cannot replace a
+Names are lowercase slash words and cannot replace a
 built-in command or `/compact`. If two enabled extensions claim the same name,
 neither gets it. A broken import affects only its extension. Commands are
 loaded once when the bridge starts; restart it after changing or enabling an
 extension. They are unavailable inside a private conversation because their
 code runs outside its sandbox.
 
-This interface is for queries. Handlers must not start models, ask for taps,
-or write files or services. It supplies no callback registration, so an
-extension cannot intercept `approve:` or root callbacks through it. The
+This interface is for queries. Handlers must not start models, ask for approvals,
+or write files or services. It supplies no card handlers, so an
+extension cannot intercept `approve:` answers through it. The
 query-only connection catches accidental database writes; installed extension
 code remains trusted Python and can open other connections. It is not a
 sandbox for untrusted code.
@@ -367,7 +368,7 @@ A `default` is written into the user's config.json at install (and after an
 update, for a setting a new version adds), with `{HOME}` and `{ROOT}`
 expanded; a value the user already set is never replaced. `herald ext setup
 <name>` asks the rest at a terminal. With `--json` it prints them, which is how
-a session installs an extension from Telegram: it asks the questions in chat
+a session installs an extension from chat: it asks the questions in chat
 and saves each answer with `herald config set`. A value marked `"secret":
 true` is collected with `herald secret request`, never in chat. An older
 manifest that only lists keys under a capability's `settings` is asked about

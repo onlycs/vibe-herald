@@ -46,6 +46,8 @@ class Capability:
     files: tuple[str, ...] = ()
     #: the extension that provides it, or None for the built-ins
     extension: str | None = None
+    #: a built-in check beyond keys and files ("chat": a transport is set up)
+    probe: str | None = None
     setup_hint: str = ""
 
 
@@ -59,11 +61,11 @@ BUILTIN: tuple[Capability, ...] = (
         setup_hint="herald setup --step google",
     ),
     Capability(
-        key="telegram",
-        title="Telegram",
+        key="chat",
+        title="Chat (Signal, Matrix)",
         summary="How Herald reaches you and how you talk back, from anywhere.",
-        secrets=("telegram.bot_token",),
-        setup_hint="herald setup --step telegram",
+        setup_hint="herald setup --step chat",
+        probe="chat",
     ),
     Capability(
         key="github",
@@ -180,6 +182,10 @@ def missing(key: str) -> str | None:
         resolved = _resolve_file(pattern)
         if not resolved.exists():
             return f"{resolved} is missing"
+    if cap.probe == "chat":
+        from . import chat  # noqa: PLC0415
+        if not chat.available():
+            return "no chat transport is configured (signal.account and signal.owner, or matrix.*)"
     return None
 
 

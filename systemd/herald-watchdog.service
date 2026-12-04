@@ -1,6 +1,6 @@
 [Unit]
 Description=Herald — check the daemons are still doing their job, not just running
-After=herald-brain.service herald-telegram.service herald-health-webhook.service
+After=herald-brain.service herald-chat.service herald-health-webhook.service
 
 [Service]
 Type=oneshot

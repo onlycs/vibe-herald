@@ -48,5 +48,9 @@ def apply(con) -> str:
                 topic["model"] = "opus"
         state["provider_choices_version"] = 1
         con.execute("UPDATE collector_state SET cursor=? WHERE collector='telegram'", (json.dumps(state),))
-    con.execute("UPDATE telegram_sessions SET engine='claude', model=COALESCE(model,'opus') WHERE engine IS NULL")
+    for table in ("telegram_sessions", "chat_sessions"):
+        # Before migration 0014 the table was telegram_sessions; a later fresh
+        # schema only has chat_sessions.
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            con.execute(f"UPDATE {table} SET engine='claude', model=COALESCE(model,'opus') WHERE engine IS NULL")
     return "existing provider/model choices preserved; new installs choose explicitly"

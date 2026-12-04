@@ -26,7 +26,7 @@ Only `lib/herald/think.py` launches model engines, through first-party `claude`,
 `codex` or `kiro-cli` subprocesses. Never call a model HTTP API or use subscription OAuth
 in an SDK or other caller. Never use `--bare` or supply model API keys. Use the
 chosen engine, model and effort. A failure never switches providers, except that
-an install with `engines.auto.enabled` moves an unpinned Telegram topic on a
+an install with `engines.auto.enabled` moves an unpinned chat topic on a
 verified quota limit, through `routing.py` and from the topic's saved work.
 
 ## Memory and evidence
@@ -176,5 +176,5 @@ Track long-running work by its PID or task ID, and use completion notifications
 or bounded status checks. Do not wait using `pgrep -f` loops: they can match the
 waiting shell's own command line and never finish. Run a polling loop's
 command once by hand first, and never discard its errors with `2>/dev/null`: a
-failing check looks identical to "not done yet". In Telegram, say what you are
+failing check looks identical to "not done yet". In chat, say what you are
 waiting on before a wait longer than a minute.

@@ -1,4 +1,4 @@
-"""A stopped Telegram task waits for its owner's choice, without inference.
+"""A stopped chat task waits for its owner's choice, without inference.
 
 The optional topic record is additive: old topic cursors and already queued
 limit_resume records keep their meaning. Nothing is scheduled by making a card.

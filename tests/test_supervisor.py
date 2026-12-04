@@ -113,10 +113,10 @@ class ContainerPlatform(unittest.TestCase):
         self.assertEqual(services.install()["written"], [])
 
     def test_status_reads_what_the_supervisor_wrote(self):
-        self._ticking({"com.herald.telegram": {"state": "active", "pid": 9},
+        self._ticking({"com.herald.chat": {"state": "active", "pid": 9},
                        "com.herald.dawn": {"state": "loaded", "pid": None}})
         self.assertEqual(dict(services.status()),
-                         {"com.herald.telegram": "active", "com.herald.dawn": "loaded"})
+                         {"com.herald.chat": "active", "com.herald.dawn": "loaded"})
 
     def test_a_stale_state_file_is_no_supervisor(self):
         (self.tmp / "supervisor.json").write_text(json.dumps(
@@ -124,16 +124,27 @@ class ContainerPlatform(unittest.TestCase):
         self.assertEqual(services.status(), [])
 
     def test_restart_signals_the_job_and_leaves_the_supervisor_to_start_it(self):
-        self._ticking({"com.herald.telegram": {"state": "active", "pid": 4242}})
+        self._ticking({"com.herald.chat": {"state": "active", "pid": 4242}})
         with mock.patch.object(services.os, "kill") as kill:
-            self.assertEqual(services.restart("herald-telegram.service"), (True, ""))
+            self.assertEqual(services.restart("herald-chat.service"), (True, ""))
         kill.assert_called_once_with(4242, 15)
 
-    def test_the_bridge_is_only_a_job_once_there_is_a_bot(self):
-        with mock.patch.object(services.config, "secret", return_value=None):
-            self.assertNotIn("com.herald.telegram", services.container_jobs())
-        with mock.patch.object(services.config, "secret", return_value="token"):
-            self.assertIn("com.herald.telegram", services.container_jobs())
+    def test_the_bridge_is_only_a_job_once_a_transport_is_configured(self):
+        from herald import chat
+        with mock.patch.object(chat, "configured", return_value=[]):
+            jobs = services.container_jobs()
+            self.assertNotIn("com.herald.chat", jobs)
+            self.assertNotIn("com.herald.signal", jobs)
+        with mock.patch.object(chat, "configured", return_value=["matrix"]):
+            jobs = services.container_jobs()
+            self.assertIn("com.herald.chat", jobs)
+            self.assertNotIn("com.herald.signal", jobs)
+        with mock.patch.object(chat, "configured", return_value=["signal", "matrix"]):
+            labels = list(services.container_jobs())
+            # signal-cli's daemon is listed, and so started, before the bridge.
+            self.assertLess(labels.index("com.herald.signal"), labels.index("com.herald.chat"))
+            self.assertEqual(services.container_jobs()["com.herald.signal"]["ProgramArguments"][1:],
+                             ["chat", "signal-daemon"])
 
 
 if __name__ == "__main__":

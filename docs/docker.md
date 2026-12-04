@@ -19,7 +19,7 @@ volume. A command that goes wrong cannot touch your documents, your SSH keys
 or your browser profile, because none of those exist inside the container.
 
 It does not make your accounts any safer. The container holds the Google
-token and the Telegram token and has the network, because Herald cannot read
+token and the chat credentials and has the network, because Herald cannot read
 your mail without them. Anything a session could do to your Google account
 on an ordinary install, it can do from the container.
 
@@ -109,7 +109,7 @@ On a Linux server, Docker starts at boot and nothing more is needed.
 `herald health`, run every minute. It fails when:
 
 - the supervisor has stopped ticking
-- the Telegram bridge or the brain keeps crashing (four restarts in ten minutes)
+- the chat bridge or the brain keeps crashing (four restarts in ten minutes)
 - the database will not open or is missing tables
 - no source has been read successfully in three hours
 - less than 500 MB of disk is free
@@ -148,7 +148,7 @@ git pull && docker compose -f docker/compose.yml up -d --build
 ## How it differs underneath
 
 A container has no systemd, so `bin/herald-supervisor` is the container's
-main process and does the units' work: it keeps the Telegram bridge and the
+main process and does the units' work: it keeps the chat bridge (and signal-cli's daemon) and the
 optional Remote Control surface running, collects every thirty minutes, and runs the cycles at their
 times of day in your configured timezone. It starts nothing until the
 wizard's "Start it running" step. `herald services status` shows what it is

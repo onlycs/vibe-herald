@@ -8,7 +8,7 @@ fresh agent session with no memory of how any of it came to be.
 An always-on personal agent that runs on one person's own machine. It ingests
 whatever they connect (mail, calendars, tasks, contacts, feeds, and whatever
 their extensions add), keeps a durable record of what it concludes, briefs them
-each morning, and works with them on Telegram, the primary surface on phone and
+each morning, and works with them in chat (Signal, with Matrix as the fallback), the primary surface on phone and
 computer alike, using their chosen provider. A terminal (`herald attach`) and an
 optional Claude Remote Control surface are secondary.
 
@@ -69,13 +69,13 @@ See "The OpenCode engine" below for how a turn works.
 ## The layers
 
 ```
-L4  surfaces     Telegram (herald-telegram), the primary one · optional Claude app/web
+L4  surfaces     chat (herald-chat: Signal, Matrix), the primary one · optional Claude app/web
                  (herald-brain, Remote Control) · a terminal
                  (herald attach)
 
 L3  brain        herald-brain      persistent session server, one session per
                                    conversation, spawned on demand
-                 herald-telegram   one session per forum topic, persistent
+                 herald-chat       one session per chat topic, persistent
                  cycles/dawn       06:30, the morning briefing
                  cycles/scout      twice a day, opportunities
 
@@ -102,7 +102,7 @@ loop can do.
 
 **3. One agent is not one session.** The memory is the ledger, not a context
 window. A session is scratch paper: the brain spawns one per conversation, the
-Telegram bridge keeps one per topic, and every cycle is a fresh process that knew
+chat bridge keeps one per topic, and every cycle is a fresh process that knew
 nothing a minute ago. None of them is a different Herald, because none of them
 carried the knowledge in the first place.
 
@@ -231,7 +231,8 @@ user taps yes or no on their phone, and only then does the actor carry it out.
 
 The surface that collects the tap never performs the action: the process that
 asked is the one that acts, and an approval nobody consumes expires. The
-normal callback path accepts only the configured owner's Telegram user id.
+bridge accepts an answer only from the configured owner's Signal or Matrix
+account, and only bound to the approval's own card (see "Chat surfaces").
 This separation prevents accidental execution in the bridge; it does not
 isolate approvals from a process running as the same Unix user. That process
 can edit the approvals database and access the main bot's credentials. The
@@ -269,17 +270,43 @@ determined to get past it can build one at runtime. It stops the
 accident and the session talked into something by text it read. The taps are
 the part that cannot be argued with.
 
-## Root, through a second bot
+## Chat surfaces
 
-Sessions run under NoNewPrivileges and can never use sudo. `herald root run`
-is the door instead: `bin/herald-rootd`, a root service installed by `herald
-root setup`, shows the exact command on a Telegram bot of its own and runs it
-once on the owner's tap. The bot is a second one because the main bot's token is
-in `secrets.json`, readable by every session, so a tap arriving through it proves
-nothing to a root process; the root bot's token is in a root-only file. The
-daemon runs from a root-owned copy under `python3 -I`, imports only the standard
-library (`herald check` enforces it), and touches the user's spool only with its
-effective uid switched to the user's. Linux with systemd only.
+`bin/herald-chat` is the conversational surface. It runs every configured
+transport in `lib/herald/chat/` at once: Signal through a signal-cli daemon in
+the same container (JSON-RPC over HTTP on loopback, incoming envelopes as a
+Server-Sent Events stream), and Matrix over the plain client-server API
+(`/sync` long-polling). A `Transport` normalises each network to the same
+shape: send (Markdown converted to Signal text styles or Matrix HTML), edit,
+delete, files, reactions, typing, list and create threads, and incoming
+`Event`s with a sender, conversation, text, attachments and the quoted
+message. Keys are `<transport>:<conversation>` (`signal:dm`,
+`signal:g.<group id>`, `matrix:!room:server`) and message ids are strings
+(Signal's send timestamp, Matrix's event id), which is what `chat_messages`
+files under a session.
+
+Only the configured owner drives it, and only where nobody else can read the
+answers: the Signal direct chat ("General"), Signal groups whose only other
+member is the bot, Matrix rooms shared with the bot alone. `/topic <name>`
+creates one. Everything else is logged and ignored.
+
+There are no buttons. Approvals, questions and pickers are *cards*
+(`chat/cards.py`): a message with a short code (`A7`, `Q3`, `M12`) that the
+owner answers by replying `yes A7` / `no A7` / an option number, by quoting the
+card, or by reacting 👍 / 👎 / 1️⃣. The card stores the options' routing data,
+binds the answer to its conversation and message, expires, and is consumed
+atomically, so one answer is one action. A bare "yes" without a code or a
+quote is conversation, never consent. The bridge records the decision; the
+process that asked performs the action.
+
+Unsolicited messages (digests, alerts) go to `chat.primary` (Signal by default)
+and fall back to the other configured transport when it is absent or a send
+fails. Signal is end-to-end encrypted; Herald does not implement Matrix
+encryption, so its Matrix rooms must be unencrypted.
+
+The Telegram bridge this replaced, and the root bot (`herald-rootd`, which
+showed root commands on a second Telegram bot), were removed: Herald runs as an
+unprivileged user in a container, where there is no root to hand out.
 
 ## Extensions
 
@@ -308,10 +335,10 @@ inputs and results, and calls whose outcome was never observed) so a second
 engine could finish the job instead of starting over.
 
 That came out to simplify the logic. Carrying a handoff meant a transcript
-serialiser, a per-topic pointer in the Telegram bridge, and a set of failure
+serialiser, a per-topic pointer in the chat bridge, and a set of failure
 modes that only ever ran when Herald was already in trouble. What came back on
 22 September 2026 is a different thing: the engine is chosen before the run and
-is never switched during it. `/codex` and `/claude` set it per Telegram
+is never switched during it. `/engine <name>` sets it per chat
 topic, `herald think --engine` per call, and `engines.default_engine` for the
 cycles and new conversations. `herald setup --step providers` selects Claude
 only, Codex only, or both; both requires an explicit default choice.
@@ -319,7 +346,7 @@ only, Codex only, or both; both requires an explicit default choice.
 leave the choice to each CLI. `engines.primary` is accepted as a legacy Claude
 alias. Upgrades preserve previously effective choices through migration 0003.
 `herald attach` launches the chosen first-party terminal CLI; `--engine` can
-override it. Remote Control jobs are opt-in and never needed for Telegram or
+override it. Remote Control jobs are opt-in and never needed for chat or
 cycles. For long work the user wants to watch, `herald think --background NAME`
 starts a Claude Code background session that `claude agents` lists and,
 through Remote Control, the Claude app shows live and accepts typing into;
@@ -337,12 +364,13 @@ has.
 
 `/new` moves a topic's pointer to a fresh session and leaves the old transcript
 where it was. Every message of a turn (what the user sent, the progress block,
-each reply) is recorded against its session in `telegram_messages`, so a reply
+each reply) is recorded against its session in `chat_messages`, so a reply
 to any of them points the topic back at that session and continues it, on the
 engine and with the orientation card it started with. A message sent before
 7 October 2026 has no row and cannot be resumed this way.
 
-Telegram also journals ordinary requests before acknowledging incoming updates.
+The chat bridge also journals ordinary requests (`chat_turns`) before saving the
+transport's cursor (Signal's SSE event id, Matrix's sync token).
 The native session is checkpointed at initialization rather than at completion.
 On restart, interrupted work resumes its transcript with its received follow-ups;
 completed answers use the delivery outbox without another model call. Model and
@@ -352,7 +380,7 @@ See [interrupted turns](operations.md) for recovery limits and manual resume.
 
 ### Private sessions
 
-`/private` in a Telegram topic, or `herald think --private`, starts a session
+`/private` in a chat topic, or `herald think --private`, starts a session
 that can read everything and can save or change nothing. `lib/herald/private.py`
 is the whole of it and its docstring is the reference. In short:
 
@@ -367,7 +395,7 @@ is the whole of it and its docstring is the reference. In short:
   thing left on the real disk, because a token refresh that could not be saved
   would log the real install out.
 - Herald books nothing. No `runs` row, no anomaly log, no
-  `telegram_messages` or `telegram_sessions` row, no attachment archived, and
+  `chat_messages` or `chat_sessions` row, no attachment archived, and
   the message text is kept out of the unit's log. The bridge holds the session
   pointer in a dict that is never part of the state it saves, so the topic's
   ordinary conversation is untouched and resumes when the private one ends.
@@ -381,7 +409,7 @@ is the whole of it and its docstring is the reference. In short:
 Two limits are worth knowing. The last item reads command text, so like the
 rest of the guard it stops an accident and a misled session and cannot stop a
 determined one: a private session can still reach the network, because reading
-mail and the web needs it. And Telegram keeps the messages themselves, which
+mail and the web needs it. And the chat network keeps the messages themselves, which
 Herald has no say over.
 
 Private mode needs `bwrap` and a RAM-backed directory. Where either is
@@ -395,7 +423,7 @@ error and a notification, and the run never finishes on the other engine. A
 failed run still carries its session id, so the next turn, on the same engine,
 can resume into the work that did happen rather than redoing it.
 
-Telegram topics can opt out of that since 30 October 2026. With
+Chat topics can opt out of that since 30 October 2026. With
 `engines.auto.enabled`, set at setup, `lib/herald/routing.py` moves an unpinned
 topic to another enabled provider before a turn when a cached reading shows its
 own at a limit. Only a verified quota limit qualifies: an
@@ -403,7 +431,7 @@ authentication error needs reconnecting and a bug needs fixing, and another
 provider fixes neither. A topic stays where it is until then, and `think()` still
 runs one engine per call. Nothing is bought. Every move is a `route` fact.
 
-A quota failure during a Telegram turn instead pauses for an owner-only choice:
+A quota failure during a chat turn instead pauses for an owner-only choice:
 switch to the opposite engine's configured default model and effort, continue
 on the same engine after reset, or stop. For a nondefault model, it also offers
 the same provider's configured default after reset in a fresh session carrying
@@ -515,12 +543,12 @@ replying to one of its messages. General also drops the record after five idle
 hours.
 
 The two are made to look identical above `think.py`: one `Result`, one
-`Progress` stream, one `runs` row, one `Progress` display in Telegram. The
+`Progress` stream, one `runs` row, one `Progress` display in chat. The
 differences that could not be hidden are all documented on `think._run_codex`:
 
 - Codex reads `AGENTS.md`, so every Codex run is launched
   with `project_doc_fallback_filenames=["CLAUDE.md"]` and picks up the same
-  generated constitution. Fresh Telegram sessions put orientation in the first
+  generated constitution. Fresh chat sessions put orientation in the first
   user input on both engines. Legacy sessions retain their original system card.
 - `herald ext sync` writes the same skill links into
   `.agents/skills/` as into `.claude/skills/`, and the same hooks into
@@ -535,7 +563,7 @@ differences that could not be hidden are all documented on `think._run_codex`:
   `think._strict_schema` derives the other, making optional properties
   nullable so the model can still leave them out.
 - The CLIs advertise each model's supported thinking levels.
-  Telegram offers those levels after model selection and passes them directly
+  Chat offers those levels after model selection and passes them directly
   to Claude's `--effort` or Codex's `model_reasoning_effort`, including native
   `max` and, where supported, `ultra`. The CLI default choice clears Herald's
   effort override.
@@ -544,7 +572,7 @@ differences that could not be hidden are all documented on `think._run_codex`:
   policy in `engines.codex` stand in), dollar cost or context size. Its usage
   is summed over the turn, so `context_tokens` stays null on Codex rows.
 
-Telegram's `/models` asks both first-party CLIs for their model catalogs
+Chat's `/models` asks both first-party CLIs for their model catalogs
 without sending a user prompt or starting a model turn. Claude's stream
 initialization returns its supported models. Codex's
 [`model/list`](https://learn.chatgpt.com/docs/app-server#list-models-modellist) returns
@@ -565,7 +593,7 @@ Choosing a level edits that same message again and
 removes the buttons. Consumed menus reject subsequent taps, including after
 a bridge restart. `/effort` opens a new picker for the current model.
 
-Telegram's Codex turns use the first-party `codex app-server` subprocess and
+Chat's Codex turns use the first-party `codex app-server` subprocess and
 [`turn/steer`](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn).
 Each invocation starts its own local process over stdin/stdout and resumes
 the topic's persisted thread ID. It uses Codex's existing subscription login,
@@ -579,7 +607,7 @@ continuing. A disconnect or timeout returns an error with the saved thread ID,
 and unconfirmed follow-ups are reported rather than replayed. `/stop` requests
 native interruption and terminates the process group if it does not finish.
 Unattended approval requests are declined. Commentary, final replies, tool
-progress, usage and phase timing feed the existing Telegram display and ledger.
+progress, usage and phase timing feed the existing chat display and ledger.
 
 ## The ledger
 
@@ -655,8 +683,8 @@ events are omitted. Overdue obligations are counted separately from upcoming
 deadlines. Retrieval guidance lives in the constitution and skills; database
 inventories and SQL examples are retrieved on demand. See `docs/session-context.md`.
 
-It reaches sessions two ways, because the surfaces differ. herald-telegram
-places it after static instructions and the Telegram preamble in the first
+It reaches sessions two ways, because the surfaces differ. herald-chat
+places it after static instructions and the chat preamble in the first
 user input, on either engine. Direct terminal or app sessions that bypass this
 launcher read `ledger/state/orientation.md` only if no card was injected.
 `herald orient` rewrites that file; the bridge also refreshes it at session start.
@@ -717,7 +745,7 @@ tokens. Aggregates land on `runs` (`startup_ms`, `model_ms`, `tool_ms`,
 ```bash
 herald latency                  # where turns go, by label, last 7 days
 herald latency --run 216        # one turn's timeline, phase by phase
-herald session [id]             # one conversation's context and latency (/debug in Telegram)
+herald session [id]             # one conversation's context and latency (/debug in chat)
 herald latency --transcripts    # reconstructed from Claude Code's own session
                                 # files, for turns older than the instrumentation
 ```
@@ -769,18 +797,17 @@ can be found and fixed rather than routed around.
 
 **Red goes through the tap even when the user asked in so many words.** Being
 asked is what makes a red action appropriate. The tap is what makes it safe
-against a session misled by something it read, because the Telegram bridge
-records taps only from the owner's account and never acts on them, and red.py
+against a session misled by something it read, because the chat bridge
+records answers only from the owner's account and never acts on them, and red.py
 builds the approval text from the exact payload rather than trusting the caller
 to describe its own request. One tap is one action: `execute` claims the
 approval atomically, and a failed action still consumes it so an old tap cannot
 be replayed.
 
-The guard is a tripwire, not a sandbox. Non-root approvals protect the normal
+The guard is a tripwire, not a sandbox. Approvals protect the normal
 execution path from mistakes and misleading input. A determined process with
 the user's filesystem access can bypass them by changing their state or the
-code that performs them. Root approvals use a separate bot and root-owned
-daemon for this reason. See [answer buttons and approvals](approval-questions.md)
+code that performs them. See [answer cards and approvals](approval-questions.md)
 for the distinction between conversation input and permission to act.
 
 ## The rules a session reads
@@ -877,7 +904,7 @@ line is the entire security model.
 
 `kiro` is an explicitly enabled third engine. Existing installs whose
 `engines.enabled` is null retain Claude and Codex. Set `engines.kiro.model` and
-`engines.kiro.effort` independently; `/kiro` selects it in a Telegram topic.
+`engines.kiro.effort` independently; `/engine kiro` selects it in a chat topic.
 `herald attach --engine kiro` opens the first-party terminal interface.
 
 Only `think.py` launches `kiro-cli chat --v3`, using its native subscription

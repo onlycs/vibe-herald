@@ -10,7 +10,7 @@ batch of course syllabi, a scanned form -- and the job is to get its text into
 files by hand every time the question comes up.
 
 Built 7 September 2026 after doing this by hand twice in one week (course
-syllabi via a Telegram document handler, then a whole college application
+syllabi via a chat document handler, then a whole college application
 history via a throwaway script in /tmp) -- the second time, the ad hoc script
 had already forgotten the lesson the first one learned about picking the wrong
 date out of a letter's body text. Writing it down once is the point.

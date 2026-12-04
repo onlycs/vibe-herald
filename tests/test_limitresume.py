@@ -55,7 +55,7 @@ class LimitResumeTests(unittest.TestCase):
             self.assertTrue(limitresume.import_requests(threads))
             self.assertFalse(limitresume.import_requests(threads))
         (key, record), = limitresume.take_due(threads, 2000.0)
-        self.assertEqual((key, record["chat_id"], record["thread_id"]), ("7:3", 7, 3))
+        self.assertEqual((key, record["topic"]), ("7:3", "7:3"))
 
     def test_request_does_not_override_newer_work_or_existing_queue(self):
         for changed in ({"session_id": "different"}, {"last_ts": 11},
@@ -84,11 +84,11 @@ class LimitResumeTests(unittest.TestCase):
 
     def test_fires_once_and_only_when_due(self):
         ts = {}
-        self.assertTrue(limitresume.schedule(ts, 2000.0, "claude", 7, 3))
-        threads = {"7:3": ts, "other": {}}
+        self.assertTrue(limitresume.schedule(ts, 2000.0, "claude", "signal:dm"))
+        threads = {"signal:dm": ts, "other": {}}
         self.assertEqual(limitresume.take_due(threads, 1999.0), [])
         (key, record), = limitresume.take_due(threads, 2000.0)
-        self.assertEqual((key, record["chat_id"], record["thread_id"]), ("7:3", 7, 3))
+        self.assertEqual((key, record["topic"]), ("signal:dm", "signal:dm"))
         self.assertEqual(limitresume.take_due(threads, 3000.0), [])
 
     def test_gives_up_after_repeated_limits_and_cancel_resets(self):

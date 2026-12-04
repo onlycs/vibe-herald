@@ -38,7 +38,7 @@ Every command goes to one daemon that holds the browsers, so a command takes
 about a quarter of a second and several agents can work at once (rebuilt
 21 Nov 2026). What makes that safe is that tabs have owners:
 
-- Your commands belong to a session, named after the Telegram topic or
+- Your commands belong to a session, named after the chat topic or
   conversation you are running in. You do not set it. `herald browse tabs`
   lists only your session's tabs, and a tab index or a piece of a URL only
   ever matches your own.

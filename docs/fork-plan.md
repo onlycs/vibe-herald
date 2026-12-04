@@ -49,14 +49,15 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [x] SSE read latency fix (read1 instead of iter_lines), verified live
 
 ### 2. Chat surfaces: Signal (primary), Matrix (fallback), Telegram removed (branch: wip/chat)
-- [ ] transport-agnostic chat layer (`lib/herald/chat/`)
-- [ ] Signal transport over signal-cli JSON-RPC (HTTP daemon in the container)
-- [ ] Matrix transport over the client-server API
-- [ ] bridge ported (`bin/herald-chat`), commands, threads, attachments,
+- [x] transport-agnostic chat layer (`lib/herald/chat/`), migration 0014
+- [x] Signal transport over signal-cli JSON-RPC (HTTP daemon in the container)
+- [x] Matrix transport over the client-server API (no E2EE; see Decisions)
+- [x] bridge ported (`bin/herald-chat`), commands, threads, attachments,
       splitting, progress, owner-only auth, approvals/questions, outbox and
       turn recovery
-- [ ] Telegram code, setup step and tests removed; `herald-rootd` dropped
-- [ ] tests (mock signal-cli and homeserver)
+- [x] Telegram code, setup step and tests removed; `herald-rootd` dropped
+- [x] tests (mock signal-cli and homeserver): tests/test_chat_*.py
+      (all on wip/chat; merge pending)
 
 ### 3. Purelymail over IMAP/SMTP/CalDAV/CardDAV, Google removed (branch: wip/pim)
 - [ ] IMAP reader with UIDVALIDITY/UID cursors
@@ -116,6 +117,12 @@ Keep it current: tick items as they land on `main`, add commit hashes.
   `pimwrite.py`, `pimcli.py`, collectors `mail.py`, `calendars.py`, `tasks.py`;
   Google modules deleted. Tests NOT adapted yet. Subagent session
   `ses_dc2208b5fffeqPwMHvv7w30FcR` resumed.
+
+### Chat: progress (branch wip/chat)
+- Complete and pushed; suite green (1086 passed, 28 skipped), check.py holds
+  (its "nothing personal" check fails only where HOME=/data, on main too).
+- Left for later: Matrix E2EE; Claude account switching (cswap) cards in chat;
+  merging Matrix multi-file uploads into one turn.
 
 ## Decisions
 
@@ -198,9 +205,78 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 14. **`tools/check.py` now scans enabled bundled extensions** (tier rules and
     collector contract) as it already scanned personal ones.
 
+### Chat
+
+15. **One bridge, every transport.** `bin/herald-chat` runs each configured
+    `Transport` (`lib/herald/chat/signal.py`, `matrix.py`) in its own receive
+    thread feeding one queue; everything above the transport (sessions, the
+    journal, the outbox, commands, cards) is shared. Keys are
+    `<transport>:<conversation>`; message ids are strings. Telegram's tables
+    became `chat_turns`, `chat_outbox`, `chat_log`, `chat_sessions`,
+    `chat_messages` (migration 0014 keeps old rows under transport
+    `telegram`); new: `chat_cards`, `chat_state`.
+16. **Signal through signal-cli's HTTP daemon**, run by the supervisor as job
+    `com.herald.signal` (`herald chat signal-daemon` execs
+    `signal-cli --data-dir $HERALD_HOME/signal-cli -a <account> daemon --http
+    127.0.0.1:8080 --receive-mode on-start --no-receive-stdout`), listed before
+    `com.herald.chat`. Calls go to `POST /api/v1/rpc`; events come from the SSE
+    stream `GET /api/v1/events`, resumed with `Last-Event-ID` (saved only after
+    journaling). Gap: with `on-start`, events the daemon received while the
+    bridge was down are lost if the daemon restarts before the bridge reads
+    them (it keeps 1000 in memory). Formatting is `textStyle` ranges; edits use
+    `editTimestamp` and are capped at 9 per message (Signal clients stop
+    applying edits around ten), at most one per 20 s. Long messages split at
+    2000 characters.
+17. **Owner and topics.** `signal.owner` must be an ACI or a phone number
+    (Signal never reports a sender's username). Topics: the direct chat
+    ("General"), and groups whose members are only the owner and the bot.
+    `/topic <name>` creates one with `updateGroup`; a group the owner creates
+    and adds the bot to is accepted every five minutes if nobody else is in it.
+    Groups and rooms with anyone else are ignored and logged.
+18. **Cards instead of buttons.** Approvals (`A7`), questions (`Q3`), pickers
+    (`M12`) and other choices (`C5`) are messages with a code. Answers: `yes
+    A7` / `no A7` / `Q3 2`, a quote of the card with yes/no/number (or free
+    text, for a question), a reaction (👍 👎 1️⃣...), or for a picker a bare
+    number. A card is bound to its conversation and message, expires, and is
+    consumed atomically; the bridge records, the asker acts. This relaxes
+    upstream's "typing yes is not consent" to "typing yes *bound to the card's
+    code or quote* is consent", which the task required; a bare "yes" is still
+    conversation. `/models` and `/effort` are numbered cards.
+19. **Matrix over plain HTTP** (`requests`, no matrix-nio): `/sync` with a
+    saved `next_batch` (first run starts from now), `m.replace` edits,
+    `m.reaction`, `m.typing`, uploads to `/_matrix/media/v3/upload`, downloads
+    from the authenticated `/_matrix/client/v1/media/download` with a legacy
+    fallback. Outbox sends reuse a transaction id so retries are deduplicated.
+    **No E2EE**: rooms must be unencrypted; an encrypted event gets a one-time
+    notice. Adding it means matrix-nio[e2e] (libolm), a crypto store on the
+    volume and device verification; deferred.
+20. **Primary and fallback.** `chat.primary` (default `signal`) gets digests and
+    alerts; on a failed send `chat.deliver` tries the other configured
+    transport's home (Matrix: `matrix.home_room`, else a direct room created on
+    first use and remembered in `chat_state`). `chat.updates` can name a topic
+    for them instead.
+21. **Engines.** `/claude`, `/codex`, `/kiro`, `/opus`, `/sonnet`, `/fable` are
+    gone; `/engine` lists enabled engines and `/engine <name>` switches (a
+    summary carries over). `codex_transport="app-server"` is passed only for
+    codex. The Claude account-switch (cswap) options of the usage-limit card
+    are not offered in chat.
+22. **Dropped with Telegram:** forum-topic name dots, album and split-paste
+    merging (Signal sends files and long text in one message), the root bot
+    (`herald-rootd`, `herald root`, `rootcmd.py`, its check.py rule).
+    Extension command files may be `chat_commands.py` (or the old
+    `telegram_commands.py`). `think.py` still exports the bridge's topic key as
+    `HERALD_TELEGRAM_TOPIC`; notify also reads `HERALD_CHAT_TOPIC`, so the
+    engine can rename it later.
+
 ## Needs from Angad
 
 - (filled in as work proceeds)
+- Signal: register `theangadbot.01` with signal-cli into `$HERALD_HOME/signal-cli`
+  at deploy; set `signal.account` (the number or ACI it is registered under; or
+  env `HERALD_SIGNAL_ACCOUNT`) and `signal.owner` (Angad's ACI or number).
+- Matrix (optional fallback): `matrix.homeserver`, `matrix.user_id`,
+  `matrix.owner`, secret `matrix.access_token` (or env
+  `HERALD_MATRIX_ACCESS_TOKEN`); rooms unencrypted.
 - Canvas personal access token -> secret `canvas.token`
   (ELMS: Account > Settings > Approved Integrations > New Access Token).
 - WMATA API key (developer.wmata.com, Default Tier) -> secret

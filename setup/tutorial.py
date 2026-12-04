@@ -1,6 +1,6 @@
-"""Last step: an animated tour of Telegram, topics and the commands.
+"""Last step: an animated tour of chat, topics and the commands.
 
-The command guide pinned in Telegram says what each command does. This shows
+The command guide pinned in chat says what each command does. This shows
 how they are meant to be used together: one topic per project, /new for a
 fresh start that still sees the last few messages, /clear for a clean slate,
 a reply to go back, /models for speed against depth,
@@ -133,11 +133,11 @@ def scenes() -> list[dict]:
         target = GPT if other == "codex" else {"engine": other, "model": None, "effort": None}
         out.append(
             {"title": "Switching provider",
-             "caption": f"/{other} and /claude move a topic to another provider. "
+             "caption": f"/engine {other} moves a topic to another provider. "
                         "It can't read the old provider's conversation, so a new one "
                         "starts with a summary of what the topic was working on.",
              "topics": topics, "topic": "Website", "history": old_site,
-             "steps": [me(f"/{other}"),
+             "steps": [me(f"/engine {other}"),
                        bot(topicstatus.switch_note(target, "claude", True))]})
     out += [
         {"title": "Stop it mid-task",
@@ -180,23 +180,24 @@ def scenes() -> list[dict]:
 
 
 def prompt(state: State) -> Prompt:
-    telegram = bool(config.secret("telegram.chat_id"))
+    from herald import chat as _chat
+    telegram = _chat.available()
     blurb = ("A tour of how topics and commands are meant to be used. It plays "
              "on its own; use the arrows or the scene list to move around.")
     if not telegram:
-        blurb += (" Telegram is not connected yet. `herald setup --step telegram` "
+        blurb += (" chat is not connected yet. `herald setup --step chat` "
                   "connects it in about five minutes.")
-    return Prompt(title="Using Telegram", blurb=blurb, action="Finish",
+    return Prompt(title="Using chat", blurb=blurb, action="Finish",
                   fields=[Field(key="tour", label="", type="tutorial",
                                 help=topicstatus.guide(), data=scenes())])
 
 
 def apply(state: State, answers: dict) -> Outcome:
     state.step("tutorial")["seen"] = True
-    return Outcome(ok=True, message="That's everything. /help in Telegram brings "
+    return Outcome(ok=True, message="That's everything. /help in chat brings "
                                     "the command guide back.")
 
 
-STEP = Step(key="tutorial", title="Using Telegram", optional=True,
+STEP = Step(key="tutorial", title="Using chat", optional=True,
             summary="Topics and commands, shown",
             status_fn=status, prompt_fn=prompt, apply_fn=apply)

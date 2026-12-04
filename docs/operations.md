@@ -20,7 +20,8 @@ herald debug           # read-only session dashboard; see docs/debug.md
 |---|---|
 | `herald-brain.service` | Optional `claude remote-control` in tmux, enabled only when selected in setup, with sessions on demand from the Claude app and claude.ai/code. |
 | `herald-watchdog.timer` | every 5 min; probes fd pressure and heartbeats as well as liveness |
-| `herald-telegram.service` | the Telegram bridge, one session per forum topic |
+| `herald-signal.service` | signal-cli's daemon (JSON-RPC over HTTP on loopback), when Signal is configured |
+| `herald-chat.service` | the chat bridge (Signal and Matrix), one session per topic |
 | `herald-collect.timer` | every 30 min; each collector runs on its own cadence |
 | `herald-cycle-dawn.timer` | 06:30, the morning briefing |
 | `herald-cycle-scout.timer` | 08:15 and 16:45, opportunities |
@@ -39,7 +40,7 @@ logged in. Setup says so rather than asking for a password.
 
 ```bash
 systemctl --user list-timers 'herald*'
-journalctl --user -u herald-telegram -f
+journalctl --user -u herald-chat -f
 journalctl --user -u 'herald-cycle@dawn' -n 100
 journalctl --user -u herald-watchdog -n 50        # what the probes saw
 ```
@@ -49,15 +50,60 @@ its process exists. That distinction cost two hours of silence on 8 Sep 2026.
 It logs every pass to `logs/watchdog.log`, restarts on a failed probe, and stops
 restarting after three failures in an hour rather than flapping.
 
+## Chat (Signal and Matrix)
+
+`bin/herald-chat` runs every configured transport at once. `herald setup --step
+chat` writes the settings; they can also be set by hand.
+
+| Setting | Meaning |
+|---|---|
+| `chat.transports` | networks to use when configured (default `["signal", "matrix"]`) |
+| `chat.primary` | where digests and alerts go first (default `signal`); the other is the fallback |
+| `chat.updates` | optional topic key for unsolicited messages, e.g. `signal:g.<group id>` |
+| `signal.account` | what signal-cli is registered under (number or ACI); env `HERALD_SIGNAL_ACCOUNT` overrides |
+| `signal.owner` | the owner's ACI (UUID) or phone number; `signal.owner_aliases` for the other form |
+| `signal.rpc_url` | the daemon, default `http://127.0.0.1:8080` |
+| `signal.data_dir` | signal-cli's data, default `$HERALD_HOME/signal-cli` (on the persistent volume) |
+| `signal.cli` | the binary, default `signal-cli` |
+| `signal.manage_daemon` | false when something other than Herald runs signal-cli |
+| `matrix.homeserver`, `matrix.user_id`, `matrix.owner` | the homeserver URL, the bot's MXID, the owner's MXID |
+| `matrix.access_token` (secret) | the bot's token in `secrets.json`; env `HERALD_MATRIX_ACCESS_TOKEN` overrides |
+| `matrix.home_room` | where unsolicited messages go; unset, a direct room is created on first use |
+
+**Signal.** The supervisor (or `herald-signal.service`) runs
+`herald chat signal-daemon`, which execs
+`signal-cli --data-dir <data_dir> -a <account> daemon --http 127.0.0.1:8080
+--receive-mode on-start`. Herald never registers the account: register or link
+it with signal-cli into the same data directory at deploy time. Signal reports
+a sender by number and ACI, never by username, so `signal.owner` must be one of
+those. Topics are groups whose only members are the owner and the bot:
+`/topic <name>` creates one, and a group the owner creates and adds the bot to
+is accepted when it holds nobody else (checked every five minutes). Received
+attachments are read from `<data_dir>/attachments/` and archived under
+`ledger/documents/inbox/`.
+
+**Matrix.** Create the bot user on the homeserver, log in once to get an
+access token, and store it with `herald setup --step chat` (it is checked with
+`/account/whoami`). The bot joins rooms the owner invites it to; rooms with
+anyone else in them are ignored. Rooms must be unencrypted: Herald does not
+implement Matrix end-to-end encryption, and says so once in a room where it
+receives an encrypted message.
+
+**Answering cards.** Approvals, questions and pickers carry a code. `yes A7`,
+`no A7`, `Q3 2`, a quote of the card with yes/no/a number, or a 👍 / 👎 / 1️⃣
+reaction answers it; for a picker (`/models`, `/effort`, a usage-limit choice)
+a bare number answers the newest one. A card answers once, only in its own
+conversation, only from the owner, and expires.
+
 ## Cost
 
 A cycle's engine has no fallback. When `claude` or `codex` hits a usage limit
 or hangs, the run fails with that error and the user is told; the other engine
-does not take over. Before a Telegram turn, Auto can move an unpinned topic
+does not take over. Before a chat turn, Auto can move an unpinned topic
 whose provider is already at quota. A limit during a turn pauses for a choice.
 See "Two engines, chosen, never
 fallen back to" in `docs/architecture.md` for what that traded away. A
-Telegram topic can be moved by hand with `/codex` or `/claude`, and `herald
+chat topic can be moved by hand with `/engine <name>`, and `herald
 status` shows which engines are installed.
 
 Regression tests are offline and do not send messages or invoke a model:
@@ -66,19 +112,6 @@ Regression tests are offline and do not send messages or invoke a model:
 venv/bin/python -m unittest discover -s tests -v
 ```
 
-Set `telegram.engine_topic_dots=true` to append 🟠 for Claude, 🔵 for Codex,
-or 🟣 for Kiro to forum topic names. The bot needs Manage Topics permission.
-Engine commands, model selections, automatic routing and resumed conversations
-update the suffix. Private sessions leave the ordinary topic's name alone.
-General is excluded. The option defaults to off.
-
-Telegram cannot list existing topic names through the Bot API. Herald learns
-names from creation and rename events, and from topic roots included in normal
-messages. Existing topics acquire dots as their names become known; renaming
-an older topic once also makes its current name available. Unknown names are
-left alone. Optional name metadata is added to existing topic records without
-changing their session pointers. Failed edits retry in the background.
-
 ```bash
 herald db "select label, count(*) runs, round(sum(cost_usd),2) usd from runs
            where ts >= datetime('now','-7 days') group by label order by usd desc"
@@ -86,7 +119,7 @@ herald db "select label, count(*) runs, round(sum(cost_usd),2) usd from runs
 
 Figures are Claude Code's client-side estimate, not the bill; Codex reports
 tokens but no dollar figure, so its runs count as $0 here. Steady state is
-roughly: dawn ~$0.35, two scout passes ~$0.15 each when quiet, plus Telegram
+roughly: dawn ~$0.35, two scout passes ~$0.15 each when quiet, plus chat
 turns, which comes to under a dollar a day.
 
 If it climbs, the cause is almost always something being re-derived rather than
@@ -95,12 +128,14 @@ remembered. Check whether its snapshot is carrying standing state instead of dif
 Both model CLIs load project instructions, skills and hooks before the prompt.
 Batch related work into one session to avoid repeating that context.
 
-With `telegram.narration=messages`, each mid-turn reply is sent once. Following
-tool and reasoning updates are appended beneath its prose by editing that same
-message, avoiding a separate progress notification. The next mid-turn reply
-starts another message; the final answer is delivered separately. Long replies
-can span multiple messages, with progress attached to the last chunk. Progress
-is trimmed to fit Telegram's limit while preserving the reply above it.
+With `chat.narration=messages`, what the model says between tool calls is sent
+once, as its own message; tool and reasoning updates go into one progress
+message per stretch, edited as the turn runs, and the final answer is delivered
+separately. Signal clients apply only about ten edits to a message, so the
+progress message is edited at most nine times (every 20 seconds at most) and
+then left; the typing indicator keeps showing the turn is alive. Matrix edits
+(`m.replace`) are not capped. Long replies are split at paragraph and code-block
+boundaries at each network's limit (2000 characters on Signal, 12000 on Matrix).
 
 ## When something breaks
 
@@ -109,95 +144,80 @@ when it recovers. `herald collect <name>` runs one regardless of cadence and
 prints the traceback. A collector reported as *off* is not failing: it needs a
 capability nobody connected, and `herald status` says which.
 
-**Telegram silent.** `systemctl --user status herald-telegram`. There are two
-common local causes, and the unit reads `active (running)` for both, so trust the log over the status.
+**Chat silent.** `herald chat status` says which transports are configured,
+whether signal-cli's daemon answers, and each one's home conversation. Then
+`journalctl --user -u herald-chat -f` (in the container,
+`logs/com.herald.chat.log` and `logs/com.herald.signal.log`). The unit reads
+`active (running)` while a transport is failing, so trust the log.
 
-HTTP 429 means flood control; Herald honors Telegram's `retry_after` cooldown
-across the bridge's threads and skips typing during that wait. HTTP 5xx and
-network failures use bounded backoff. These failures do not trigger the
-plain-text formatting fallback. See Telegram's
-[response parameters](https://core.telegram.org/bots/api#responseparameters).
+- Signal: the bridge follows `GET /api/v1/events` and reconnects every five
+  seconds while signal-cli is down. signal-cli keeps its last 1000 events and
+  the bridge resumes with `Last-Event-ID`, so a bridge restart loses nothing
+  the daemon still holds; a daemon restart while the bridge is down loses what
+  the daemon had received and not streamed (`--receive-mode on-start`).
+- Matrix: `/sync` failures retry every five seconds (a minute on HTTP 401: the
+  access token was revoked). The sync token is saved only after a batch is
+  journaled.
+- A message from anyone but `signal.owner` / `matrix.owner`, or in a group or
+  room somebody else is in, is logged as ignored and answered with nothing.
 
-Completed replies are saved in `telegram_outbox` before delivery. A worker
-retries pending replies and failed terminal progress edits after recovery,
-including across bridge restarts, without rerunning the model or its tools.
-Chunks stay in order within a topic, and delivered message IDs retain their
-original session for reply-to-message continuation. Private conversations are
-never queued. Permanent rejections remain marked `failed` for inspection:
+Completed replies are saved in `chat_outbox` before delivery. A worker retries
+pending replies and failed terminal progress edits, including across bridge
+restarts, without rerunning the model or its tools. Pieces stay in order within
+a conversation, and delivered message ids keep their session for
+reply-to-message continuation. Private conversations are never queued.
+Permanent rejections remain marked `failed` for inspection:
 
 ```bash
-herald db "select id, created_at, method, attempts, state, last_error from telegram_outbox order by id"
+herald db "select id, created_at, transport, conversation, method, attempts, state, last_error from chat_outbox order by id"
 ```
+
+Matrix sends from the outbox reuse a transaction id, so the homeserver drops a
+retried duplicate. signal-cli has no idempotency key, so a connection timeout
+after acceptance can still produce a duplicate there.
 
 ### What was actually sent
 
-The outbox forgets a message once it is delivered. `telegram_log` does not:
-every message, edit, file and button answer Herald sends is recorded with
-Telegram's reply (the message id, or the error), and so is every update
-received. Use it to answer "did that reach me, and what did it say".
+The outbox forgets a message once it is delivered. `chat_log` does not: every
+message, edit and file Herald sends is recorded with the network's answer (the
+message id, or the error), and so is every event received.
 
 ```bash
-herald telegram log --since 2h                      # everything, oldest first
-herald telegram log --topic -100123:1006 --since 1d # one topic
-herald telegram log --message 11931 --full          # one message: its send and each edit
-herald telegram log --direction received --grep "why do you"
+herald chat log --since 2h                     # everything, oldest first
+herald chat log --topic signal:dm --since 1d   # one conversation
+herald chat log --message 1733270000123 --full # one message: its send and each edit
+herald chat log --direction received --grep "why do you"
 ```
 
-Rows are kept for `telegram.log_days` (30; 0 keeps them forever). A private
-topic's rows have the time, ids and outcome but no text. The root helper's
-own approval prompts (`herald-rootd`) are sent by a separate process and are
-not in this log.
+Rows are kept for `chat.log_days` (30; 0 keeps them forever). A private topic's
+rows have the time, ids and outcome but no text.
 
-
-Successful rows are removed. A crashed delivery is retried once its five-minute
-lease expires. Telegram has no idempotency key for sending a message, so a
-connection timeout after acceptance can still produce a duplicate on retry.
-
-**Interrupted turns.** Ordinary incoming requests are committed to
-`telegram_turns` before polling acknowledges them. Native session IDs and
-message associations are saved at initialization, before tools run. On startup,
-interrupted turns continue with their provider, model, effort and transcript.
-Albums, split pastes and accepted steering messages stay with the request.
-Completed answers are queued and requests consumed in one transaction, so
-delivery recovery does not rerun the model. Recovery asks the model to inspect
-prior effects; it does not replay tool calls or reuse old approvals. External
-side effects cannot be made exactly-once by this journal.
+**Interrupted turns.** Ordinary incoming requests are committed to `chat_turns`
+before the transport's cursor is saved. Native session ids and message
+associations are saved as soon as the engine names its session, before tools
+run. On startup, interrupted turns continue with their provider, model, effort
+and transcript; accepted steering messages stay with the request. Completed
+answers are queued and requests consumed in one transaction, so delivery
+recovery does not rerun the model. Recovery asks the model to inspect prior
+effects; it does not replay tool calls or reuse old approvals. External side
+effects cannot be made exactly-once by this journal. Commands and card answers
+are not journaled: one arriving in the instant before a crash is lost.
 
 After three interrupted attempts, recovery pauses with a notice. The next user
-message continues the saved session, bypassing automatic context renewal once.
-`/stop`, `/new`, `/clear` and `/reset` cancel queued recovery. `/resume SESSION_ID`
-selects a recorded session from that topic without starting a model turn.
-Private sessions are never journaled or recovered. An entering `/private`
-fences later messages in the same poll before dispatch.
+message continues the saved session. `/stop`, `/new`, `/clear` and `/reset`
+cancel queued recovery. `/resume SESSION_ID` selects a recorded session from
+that topic without starting a model turn. Private sessions are never journaled
+or recovered.
 
-The systemd bridge has a five-minute main-loop watchdog, a five-second restart
-delay, a singleton lock, and a bounded control cgroup. Model/tool workers use
-separate transient scopes in `herald-work.slice`, with per-worker limits and
-an aggregate budget. Scopes stop with the bridge and are cleaned after each
-turn, including daemonized children. `telegram.max_parallel_turns` defaults
-to two. `engines.worker_memory_high` and `worker_memory_max` default to 2G and
-3G. These scope changes require installed systemd units; macOS and containers
-retain their process launching and use the same recovery journal.
-
-For Linux hosts that must preserve remote access, review
-`python3 tools/protect-remote-access.py --uid UID`. Its `--apply` operation
-requires the separate root approval door. It reserves memory and excludes SSH
-and Tailscale from oomd selection, with kernel OOM scores of -1000 and -900.
-The user manager is protected at -500. Existing drop-ins are backed up under
-`/var/lib/herald-resilience/backups`. It applies resource settings and updates
-live daemon scores without restarting either remote-access service. The
-bridge remains bounded; model work remains eligible for OOM termination.
-
-A 409 means something else is polling the same bot: Telegram allows exactly one
-`getUpdates` consumer. The Claude Code telegram plugin is one candidate: it
-polls whatever bot it is configured with and starts with every Claude Code
-session (`claude plugin list` to check). If Herald goes quiet the moment you open
-a session, that is why.
+The systemd bridge has a five-minute main-loop watchdog, a singleton lock, and
+a bounded control cgroup; model/tool workers run in `herald-work.slice`.
+`chat.max_parallel_turns` defaults to two. In the container the supervisor
+restarts the bridge and signal-cli's daemon when they exit.
 
 `Errno 24 Too many open files` means an fd leak. The cause on 8 Sep was
 `with db.connect()`, which commits but never closes; see the comment on
 `db.session()`. Check with `ls /proc/$(systemctl --user show -p MainPID --value
-herald-telegram)/fd | wc -l` and look at what dominates the table: the leaked
+herald-chat)/fd | wc -l` and look at what dominates the table: the leaked
 handle names the bug. `herald-watchdog` now restarts on this at 85% of the
 limit, so it should never again get far enough to go deaf.
 
@@ -225,11 +245,6 @@ which rewrites `.claude/settings.json` and `.codex/hooks.json`. Then find out
 what removed it.
 A safety rule you lifted with a tap, or set to `warn` or `off`, is not
 expected to block and does not raise this.
-
-**Root requests not arriving.** `herald root status`, then `journalctl -u
-herald-root -n 50` (system unit, not `--user`). After pulling an update that
-touched `bin/herald-rootd`, run `herald root update`; the installed copy does
-not change until you do.
 
 **Login expired.** `herald doctor` checks only your enabled providers and gives
 their sign-in commands: `claude auth login` or `codex login`. It asks the CLIs
@@ -266,7 +281,7 @@ stored payload through `red.py` only after approval. Changing the body file
 after requesting approval does not change the stored request. A failure
 consumes the approval rather than allowing a retry with an old tap.
 
-The whole approval must fit one Telegram message. Longer issues are refused
+The whole approval must fit one chat message (2000 characters on Signal). Longer issues are refused
 before a request is sent; shorten the body rather than approving a truncated
 preview. This command currently targets GitHub.com and uses your local `gh`
 login. Adding the command does not publish anything by itself.
@@ -350,7 +365,9 @@ suggestions stop, and previously offered moves cannot commit. New conversations
 can still choose an account with capacity because they have no existing cache.
 Set `switching_enabled` true to restore the account-move policy below.
 
-Telegram uses the normal quota-choice card for two situations:
+The chat bridge does not offer Claude account switching (cswap): its usage-limit
+card offers switching engine, waiting for the reset, or stopping. Upstream
+Herald's Telegram bridge used the quota-choice card for two situations:
 
 - Near quota, a safe account change may be suggested before starting the next
   turn. The source must reach `switch_threshold`, the target must improve
@@ -416,7 +433,7 @@ wait-until-reset default. Already queued continuations keep their meaning.
 Only a successfully delivered new hard-limit card arms the one-minute default.
 
 New Claude conversations and scheduled cycles still use available-account
-selection. Resumed non-Telegram calls retain their bound account and do not
+selection. Resumed non-chat calls retain their bound account and do not
 start a confirmation flow. Private sessions, untargeted lean quota-anchor probes, terminal
 attach and Remote Control retain their existing default-login behavior.
 Scheduled reminders still measure that default login. Anchor planning remains
@@ -443,11 +460,11 @@ queue without adding another attempt; a cancelled or changed task wins.
 The optional target on a queued continuation is additive. Existing requests and
 continuations need no conversion and retain their previous behavior.
 
-`herald usage` and Telegram's `/usage` show subscription percentages and reset
+`herald usage` and chat's `/usage` show subscription percentages and reset
 times for your enabled providers, without a model turn. Add `claude` or `codex`
 to select one provider. `herald usage --refresh` requests fresh readings;
 `herald usage --cached` reads only the saved data. Ordinary requests reuse a
-successful reading for five minutes. A private Telegram topic only reads the
+successful reading for five minutes. A private chat topic only reads the
 cache.
 
 Enable scheduled checks with `herald config set usage.enabled true`. The usage
@@ -502,7 +519,7 @@ at all.
 `herald secret request <path> --why '...'` sends the user a one-time link. The
 page behind it (`bin/herald-secrets`, unit `herald-secrets.service`) writes what
 they paste into `secrets.json` at `<path>`, logs a green `secret.store` action,
-and tells them on Telegram that the path is set. The value never reaches a
+and tells them in chat that the path is set. The value never reaches a
 session: no route returns it and the spool under `$HERALD_HOME/run/secrets/`
 holds only the path, the reason and a hash of the token. A link works once and
 expires after 15 minutes (`--minutes`). `herald secret status` lists recent
@@ -546,7 +563,7 @@ headless profile browser itself, and under systemd that one stops with the
 daemon. Without systemd the first command starts the daemon, and it exits
 after half an hour idle.
 
-Each agent's commands belong to a session, named after the Telegram topic or
+Each agent's commands belong to a session, named after the chat topic or
 engine conversation they run in (`--session` overrides it). A session lists and
 names its own tabs, a lock is per tab, and several agents work in one browser
 at once. A tab its session has not used for `browser.tab_idle_hours` (six) is
@@ -694,12 +711,12 @@ There are two repositories. The program pushes to the public `herald` repo; the 
 `facts.db` is fully rebuildable from its sources; the documents are not, and
 rely on the box's own backups.
 
-## Updating active Telegram work
+## Updating active chat work
 
 Text, photos and documents sent in an active topic are steered into its current
 run when the selected transport accepts live input. File captions stay with
-their archived paths. Albums wait briefly for all parts, then enter together as
-one update. Acknowledgement means the update was queued for the engine; it does
+their archived paths. Signal carries several files in one message, which enter together; Matrix
+sends each file as its own event. Acknowledgement means the update was queued for the engine; it does
 not claim that the model has already read the image or interrupted its current
 tool call.
 

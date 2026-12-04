@@ -376,7 +376,7 @@ def publish(group, minutes=240):
         raise RuntimeError('Set the private browser view URL before publishing review groups.')
     token=browse.new_view(info['members'][0]['tab'],'Review and submit your prepared applications',minutes,workspace=info['workspace'],group=group)
     url=browse.view_link(token)
-    sent=notify.telegram(f"Your next {len(info['members'])} applications are ready for review. Switch between them here:\n{url}\n\nThis group is reserved for you while other groups are prepared. Submit on each employer’s page, then use “I submitted this” to record it.",thread_id=notify._live_topic_thread())
+    sent=notify.telegram(f"Your next {len(info['members'])} applications are ready for review. Switch between them here:\n{url}\n\nThis group is reserved for you while other groups are prepared. Submit on each employer’s page, then use “I submitted this” to record it.",topic=notify.live_topic())
     return sent
 
 

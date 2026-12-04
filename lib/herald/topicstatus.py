@@ -1,4 +1,4 @@
-"""What a Telegram topic is running on, and what a settings change keeps, in words.
+"""What a chat topic is running on, and what a settings change keeps, in words.
 
 Every settings reply used to phrase this itself. /claude named the engine but
 not the model or thinking level it landed on, /effort named the level but not
@@ -213,35 +213,38 @@ def context_summary(ts: dict, con=None, *, now_ts: float, running: dict | None =
 
 
 def guide() -> str:
-    """The command guide: pinned in Telegram when setup pairs the bot, and sent
-    again by /help. Settings replies no longer explain the other commands, so
-    this is where a person learns them. Lists only engines that are enabled."""
+    """The command guide, sent by /help. Settings replies no longer explain the
+    other commands, so this is where a person learns them. Mentions engine
+    switching only when more than one engine is enabled."""
     agent = config.get("agent.name", "Herald")
-    engines = [e for e in ("claude", "codex", "kiro") if e in config.enabled_engines()]
+    engines = list(config.enabled_engines())
     lines = [
         f"How to use {agent} here",
         "",
-        "Message it like a person. Each topic is its own conversation, or the whole "
-        "chat if it has no topics. "
-        f"{agent} remembers you through its notes, so even a new conversation "
+        "Message it like a person. Each conversation is its own topic: this chat, and "
+        "any group with only you and the bot in it (or any Matrix room you share with "
+        f"it). {agent} remembers you through its notes, so even a new conversation "
         "knows your schedule, mail and preferences.",
         "",
         "/new  Start a new conversation in this topic. It sees the last few "
         "messages of this one, so you can refer back; the model and thinking "
-        "level stay. Reply to an older message to continue it in full.",
+        "level stay. Quote an older message to continue it in full.",
         "/clear  Start over and forget this conversation entirely.",
+        "/topic <name>  Open a new topic, a separate conversation of its own.",
         "/context  The model and thinking level in use, and how full this "
         "conversation is.",
-        "/models  Choose a model and thinking level. On the same provider the "
-        "conversation continues.",
+        "/models  Choose a model and thinking level; answer with a number.",
     ]
     if len(engines) > 1:
-        shown = ", ".join(f"/{e}" for e in engines)
-        lines.append(f"{shown}  Switch provider. A new conversation starts with "
-                     "a summary of what the topic was working on.")
+        lines.append(f"/engine <name>  Switch engine ({', '.join(engines)}). A new "
+                     "conversation starts with a summary of what the topic was working on.")
     lines += [
         "/stop  Stop what it is doing.",
         "/private  A conversation that saves nothing, until /private off.",
         "/help  This guide again.",
+        "",
+        "When it asks for approval or a choice, the message has a code like A7: "
+        "reply \"yes A7\" or \"no A7\" (or the option's number), quote the message "
+        "with your answer, or react 👍 / 👎 / 1️⃣ 2️⃣.",
     ]
     return "\n".join(lines)

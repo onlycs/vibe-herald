@@ -279,9 +279,10 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_notif_ts ON notifications (ts DESC);
 
--- Completed replies and terminal progress edits awaiting Telegram recovery.
+-- Chat requests journaled before the transport is acknowledged, so an
+-- interrupted turn resumes after a restart (lib/herald/chat/turns.py).
 -- Private conversations never enter this table.
-CREATE TABLE IF NOT EXISTS telegram_turns (
+CREATE TABLE IF NOT EXISTS chat_turns (
     id TEXT PRIMARY KEY,
     topic TEXT NOT NULL,
     payload TEXT NOT NULL,
@@ -296,14 +297,18 @@ CREATE TABLE IF NOT EXISTS telegram_turns (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_telegram_turns_pending ON telegram_turns(status,created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_turns_pending ON chat_turns(status,created_at);
 
-CREATE TABLE IF NOT EXISTS telegram_outbox (
+-- Completed replies and terminal progress edits awaiting delivery
+-- (lib/herald/chat/outbox.py). `method` is send or edit, `params` holds the
+-- Markdown text and, for an edit, the message id.
+CREATE TABLE IF NOT EXISTS chat_outbox (
     id INTEGER PRIMARY KEY,
     created_at TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    conversation TEXT NOT NULL,
     method TEXT NOT NULL,
     params TEXT NOT NULL,
-    fallback TEXT,
     session_id TEXT,
     dedupe_key TEXT UNIQUE,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -311,27 +316,60 @@ CREATE TABLE IF NOT EXISTS telegram_outbox (
     state TEXT NOT NULL DEFAULT 'pending',
     last_error TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_telegram_outbox_due
-    ON telegram_outbox (state, next_attempt, id);
+CREATE INDEX IF NOT EXISTS idx_chat_outbox_due
+    ON chat_outbox (state, next_attempt, id);
 
--- What was sent to Telegram and what arrived, with Telegram's answer
--- (lib/herald/tglog.py). A private topic's rows carry no text.
-CREATE TABLE IF NOT EXISTS telegram_log (
+-- What was sent to each chat network and what arrived, with the network's
+-- answer (lib/herald/chat/log.py). A private topic's rows carry no text.
+CREATE TABLE IF NOT EXISTS chat_log (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
     direction TEXT NOT NULL,
+    transport TEXT NOT NULL,
     method TEXT NOT NULL,
-    chat_id INTEGER,
-    thread_id INTEGER,
-    message_id INTEGER,
+    conversation TEXT,
+    message_id TEXT,
     ok INTEGER,
     error TEXT,
     text TEXT,
     extra TEXT,
     private INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_telegram_log_ts ON telegram_log (ts);
-CREATE INDEX IF NOT EXISTS idx_telegram_log_message ON telegram_log (chat_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_chat_log_ts ON chat_log (ts);
+CREATE INDEX IF NOT EXISTS idx_chat_log_message ON chat_log (transport, conversation, message_id);
+
+-- Small transport state that must survive restarts: a Matrix sync token, the
+-- last Signal event id, the owner's home room, topic names.
+CREATE TABLE IF NOT EXISTS chat_state (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at REAL
+);
+
+-- Messages that ask for an answer without buttons (lib/herald/chat/cards.py):
+-- approvals, questions, pickers. Each has a short code (A7, Q3, M12) the owner
+-- quotes, replies with, or reacts to. `options` is [[label, data], ...],
+-- `data` is the routing string the bridge dispatches on. Consumed once.
+CREATE TABLE IF NOT EXISTS chat_cards (
+    id INTEGER PRIMARY KEY,
+    code TEXT,
+    kind TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    message_id TEXT,
+    text TEXT,
+    options TEXT NOT NULL DEFAULT '[]',
+    yes TEXT,
+    no TEXT,
+    free_text INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    consumed_at REAL,
+    consumed_by TEXT,
+    choice TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_chat_cards_message ON chat_cards (transport, conversation, message_id);
+CREATE INDEX IF NOT EXISTS idx_chat_cards_code ON chat_cards (code);
 
 -- Every write Herald makes outside its own ledger: a calendar event, a task,
 -- a label, a draft. CLAUDE.md's amber tier says such an action is "never
@@ -344,7 +382,7 @@ CREATE INDEX IF NOT EXISTS idx_telegram_log_message ON telegram_log (chat_id, me
 CREATE TABLE IF NOT EXISTS actions (
     id          INTEGER PRIMARY KEY,
     ts          TEXT NOT NULL,
-    actor       TEXT NOT NULL,          -- collector:campus_calendar, cycle:scout, telegram, ...
+    actor       TEXT NOT NULL,          -- collector:campus_calendar, cycle:scout, chat, ...
     tier        TEXT NOT NULL,          -- green | amber | red
     kind        TEXT NOT NULL,          -- calendar.create, task.create, gmail.label, ...
     target      TEXT,                   -- the thing acted on: calendar name, list, message id
@@ -370,8 +408,8 @@ CREATE INDEX IF NOT EXISTS idx_actions_unreported ON actions (reported_at, ts);
 CREATE TABLE IF NOT EXISTS study_sets (
     id        INTEGER PRIMARY KEY,
     created   TEXT NOT NULL,
-    chat_id   INTEGER NOT NULL,
-    thread_id INTEGER,
+    chat_id   TEXT NOT NULL,          -- the chat topic key, "<transport>:<conversation>"
+    thread_id INTEGER,                -- unused since chat topics carry no thread
     title     TEXT,
     area      TEXT,
     spec      TEXT NOT NULL,          -- the whole set as a session wrote it
@@ -392,11 +430,11 @@ CREATE TABLE IF NOT EXISTS study_answers (
     PRIMARY KEY (set_id, idx)
 );
 
--- Which session each Telegram message came from, so replying to an old
--- message can resume the conversation it was part of. See tgsessions.py.
-CREATE TABLE IF NOT EXISTS telegram_sessions (
+-- Which session each chat message came from, so replying to an old message
+-- can resume the conversation it was part of. See chat/sessions.py.
+CREATE TABLE IF NOT EXISTS chat_sessions (
     session_id  TEXT PRIMARY KEY,
-    topic       TEXT NOT NULL,          -- "<chat_id>:<thread_id>" or "<chat_id>:main"
+    topic       TEXT NOT NULL,          -- "<transport>:<conversation>"
     engine      TEXT,                   -- a transcript resumes only on its own engine
     model       TEXT,
     turns       INTEGER NOT NULL DEFAULT 0,
@@ -404,11 +442,12 @@ CREATE TABLE IF NOT EXISTS telegram_sessions (
     orientation TEXT                    -- the card its system prompt was built with
 );
 
-CREATE TABLE IF NOT EXISTS telegram_messages (
-    chat_id     INTEGER NOT NULL,
-    message_id  INTEGER NOT NULL,
-    session_id  TEXT NOT NULL,
-    PRIMARY KEY (chat_id, message_id)
+CREATE TABLE IF NOT EXISTS chat_messages (
+    transport    TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    message_id   TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    PRIMARY KEY (transport, conversation, message_id)
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -431,9 +470,9 @@ CREATE TABLE IF NOT EXISTS questions (
     actor TEXT NOT NULL,
     question TEXT NOT NULL,
     options TEXT NOT NULL,
-    chat_id INTEGER NOT NULL,
-    thread_id INTEGER,
-    message_id INTEGER,
+    chat_id TEXT NOT NULL,          -- the chat topic key the question was shown in
+    thread_id INTEGER,              -- unused since chat topics carry no thread
+    message_id TEXT,                -- the card's message id in that conversation
     approval_id INTEGER,
     wake INTEGER NOT NULL DEFAULT 1,
     expires_at REAL NOT NULL,
@@ -487,9 +526,9 @@ def connect() -> sqlite3.Connection:
 # connection, and the connection sits in a reference cycle (its statement
 # cache), so refcounting never reclaims it either; only a sporadic gen-2 GC
 # pass does. In a short-lived collector that is invisible. In a daemon it is
-# fatal: herald-telegram checkpoints once per 50s poll, leaked one connection
+# fatal: the old Telegram bridge checkpointed once per 50s poll, leaked one connection
 # (two fds, counting the WAL) each time, and hit the 1024-fd limit after ~7
-# hours -- going deaf on Telegram while systemd still showed it green.
+# hours -- going deaf while systemd still showed it green.
 # 8 Sep 2026.
 @contextlib.contextmanager
 def session():

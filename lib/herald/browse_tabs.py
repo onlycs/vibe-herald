@@ -9,7 +9,7 @@ reading pages for four minutes made every other command fail as busy.
 Now each tab has an owner:
 
 - a **session**: the name an agent's commands share. It defaults to the
-  Telegram topic or engine conversation the command runs in, so two agents
+  chat topic or engine conversation the command runs in, so two agents
   get separate tab lists without doing anything.
 - or a **process** (`pid`): a library caller such as a collector or the
   application filler, whose tabs are reaped as soon as it is gone.
@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS tabs (
 def session_name(explicit: str | None = None) -> str:
     """The session a command belongs to.
 
-    Explicit, then HERALD_BROWSE_SESSION, then the Telegram topic the turn
+    Explicit, then HERALD_BROWSE_SESSION, then the chat topic the turn
     answers (so a topic keeps its tabs from one message to the next), then the
     engine's own conversation id, then one shared name for a bare terminal.
     """

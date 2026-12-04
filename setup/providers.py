@@ -29,15 +29,15 @@ def prompt(state: State) -> Prompt:
                 Field(key="default_engine", label="Default provider (when using multiple providers)", type="choice",
                       choices=["Choose if using both", "opencode", "claude", "codex", "kiro"],
                       default=config.get("engines.default_engine") or "Choose if using both",
-                      help="Used for scheduled jobs, the terminal and new Telegram topics."),
+                      help="Used for scheduled jobs, the terminal and new chat topics."),
                 Field(key="auto", label="Keep going when one provider hits a limit (recommended when using multiple providers)",
                       type="bool", default=enabled is None or bool(config.get("engines.auto.enabled")),
-                      help="A Telegram topic continues on your other subscription from where "
+                      help="A chat topic continues on your other subscription from where "
                            "it stopped. Nothing is bought, and you can pin a topic to one provider."),
                 Field(key="remote_control", label="Enable Claude Remote Control", type="bool",
                       default=config.remote_control_enabled(),
                       help="Optional Claude app/web surface, available when Claude is selected. "
-                           "Leave off if you only want Telegram or the terminal.")])
+                           "Leave off if you only want chat or the terminal.")])
 
 
 def apply(state: State, answers: dict) -> Outcome:

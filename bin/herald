@@ -240,13 +240,15 @@ def cmd_doctor(args) -> int:
     check("google token", google_mod.available(),
           f"expected in {google_mod.credentials_dir()}. Run `herald setup --step google`")
 
-    from herald import rootcmd  # noqa: PLC0415
-    if rootcmd.installed():
-        _hdr("root approvals")
-        check("herald-root running", rootcmd.active(),
-              "journalctl -u herald-root -n 50")
-        check("installed daemon matches this checkout", rootcmd.current(),
-              "run `herald root update` (it asks for sudo)")
+    from herald import chat  # noqa: PLC0415
+    _hdr("chat")
+    names = chat.configured()
+    check("a chat transport is configured", bool(names),
+          "`herald setup --step chat` (signal.account and signal.owner, or matrix.*)")
+    if "signal" in names:
+        from herald.chat import signal as sig  # noqa: PLC0415
+        ok, detail = sig.check()
+        check("signal-cli daemon answering", ok, f"{sig.rpc_url()}: {detail}")
 
     import importlib.util  # noqa: PLC0415
     if importlib.util.find_spec("playwright"):
@@ -312,18 +314,18 @@ def cmd_restart(args) -> int:
 
     `--defer` writes a restart request instead of restarting immediately, and
     returns right away -- safe to call from inside a live turn, unlike a bare
-    restart. Restarting herald-telegram.service from the subprocess handling
+    restart. Restarting herald-chat.service from the subprocess handling
     the very message you're replying to kills the process that was going to
     deliver that reply, and there is no way to tell from inside that
-    subprocess whether some *other* Telegram topic is also mid-turn right
-    now. `bin/herald-telegram`'s own main loop is what actually acts on a
+    subprocess whether some *other* chat topic is also mid-turn right
+    now. `bin/herald-chat`'s own main loop is what actually acts on a
     deferred request, once its activity registry is empty -- see
     lib/herald/activity.py.
 
     herald-brain has no equivalent idle signal -- it's one continuous `claude
     remote-control` session in a tmux pane, not a subprocess per turn, so
     there is no hook to know when it is safe. `--defer` therefore only ever
-    covers herald-telegram.service; anything else stays untouched and gets
+    covers herald-chat.service; anything else stays untouched and gets
     reported as skipped rather than restarted blind, which would reintroduce
     the exact bug this exists to prevent, just for the other surface.
     """
@@ -331,15 +333,15 @@ def cmd_restart(args) -> int:
         print(_c("\nnot restarting: fix the failures above first", BAD),
               file=sys.stderr)
         return 1
-    units = args.units or ["herald-telegram.service", "herald-brain.service"]
+    units = args.units or ["herald-chat.service", "herald-brain.service"]
 
     if getattr(args, "defer", False):
-        deferrable = [u for u in units if u == "herald-telegram.service"]
-        skipped = [u for u in units if u != "herald-telegram.service"]
+        deferrable = [u for u in units if u == "herald-chat.service"]
+        skipped = [u for u in units if u != "herald-chat.service"]
         if deferrable:
             activity.request_restart(deferrable, args.reason or "requested")
             print(f"  requested: {', '.join(deferrable)} "
-                  f"(will restart once no Telegram topic is mid-turn)")
+                  f"(will restart once no chat topic is mid-turn)")
         for u in skipped:
             print(f"  skipped {u}: no idle signal for this surface -- "
                   f"restart it by hand (`herald restart {u}`) when nothing "
@@ -347,8 +349,9 @@ def cmd_restart(args) -> int:
         return 0
 
     # The docstring above has always described this failure. Describing it was
-    # not enough: on 9 Sep 2026 a session fixed bin/herald-telegram, committed,
-    # and ran a bare `herald restart` to load its own fix. herald-telegram is
+    # not enough: on 9 Sep 2026 a session fixed the bridge (then
+    # bin/herald-telegram), committed, and ran a bare `herald restart` to load
+    # its own fix. The bridge is
     # the first unit in the default list, so systemd stopped the very process
     # running that command -- killing its own reply mid-sentence and, as
     # collateral, an unrelated fable turn that had been working for 17 minutes
@@ -356,14 +359,14 @@ def cmd_restart(args) -> int:
     # enforced here rather than merely documented: if any topic is mid-turn,
     # a non-deferred restart of the bridge is refused, because `--defer` does
     # exactly this correctly and costs nothing but a wait.
-    live = [t for t in activity.active() if t.get("service") == "telegram"]
-    if live and "herald-telegram.service" in units and not getattr(args, "force", False):
-        print(_c(f"\nnot restarting: {len(live)} Telegram topic(s) mid-turn",
+    live = [t for t in activity.active() if t.get("service") == "chat"]
+    if live and "herald-chat.service" in units and not getattr(args, "force", False):
+        print(_c(f"\nnot restarting: {len(live)} chat topic(s) mid-turn",
                  BAD), file=sys.stderr)
         for t in live:
             age = int(time.time() - (t.get("started") or time.time()))
             print(f"    {t.get('key')} ({age}s in)", file=sys.stderr)
-        print("\n  Restarting herald-telegram now kills those turns, and if you\n"
+        print("\n  Restarting herald-chat now kills those turns, and if you\n"
               "  are one of them it kills the reply you are writing. Use:\n"
               "      herald restart --defer\n"
               "  which restarts as soon as no topic is mid-turn. `--force`\n"
@@ -506,23 +509,16 @@ def cmd_fact(args) -> int:
     return 0
 
 
-def _quiz_topic(explicit: str | None) -> tuple[int, int | None] | None:
-    """Where a quiz goes: `--topic chat:thread`, else the Telegram topic whose
-    turn is running right now -- the one that asked for it."""
-    key = explicit
-    if not key:
-        live = [t["key"] for t in activity.active() if t.get("service") == "telegram"]
-        if len(live) != 1:
-            return None
-        key = live[0]
-    chat, _, thread = key.partition(":")
-    return int(chat), (int(thread) if thread and thread != "main" else None)
+def _quiz_topic(explicit: str | None) -> str | None:
+    """Where a quiz goes: `--topic <transport>:<conversation>`, else the chat
+    topic whose turn is running right now -- the one that asked for it."""
+    return explicit or notify.live_topic()
 
 
 def cmd_quiz(args) -> int:
-    """A quiz set, delivered on Telegram and checked without a model. See
+    """A quiz set, delivered in chat and checked without a model. See
     lib/herald/study.py and skills/herald-study."""
-    from herald import notify, study  # noqa: PLC0415
+    from herald import study  # noqa: PLC0415
     if args.action == "status":
         rows = db.query("SELECT id, created, title, state, pos, summary FROM study_sets "
                         "ORDER BY id DESC LIMIT 10")
@@ -532,13 +528,12 @@ def cmd_quiz(args) -> int:
         return 0
     topic = _quiz_topic(args.topic)
     if topic is None:
-        print("which topic? pass --topic <chat_id>:<thread_id|main> (no single "
-              "Telegram turn is running to infer it from)", file=sys.stderr)
+        print("which topic? pass --topic <transport>:<conversation>, e.g. signal:dm (no single "
+              "chat turn is running to infer it from)", file=sys.stderr)
         return 1
-    chat, thread = topic
     with db.session() as con:
         if args.action == "stop":
-            row = study.active_for(con, chat, thread)
+            row = study.active_for(con, topic, None)
             if not row:
                 print("no live quiz in that topic")
                 return 0
@@ -551,19 +546,18 @@ def cmd_quiz(args) -> int:
             return 1
         try:
             spec = json.loads(pathlib.Path(args.file).read_text())
-            sid = study.create(con, spec, chat, thread)
+            sid = study.create(con, spec, topic, None)
         except (OSError, json.JSONDecodeError, study.SetError) as e:
             print(f"not started: {e}", file=sys.stderr)
             return 1
-        study.start(notify._telegram_api, con, sid)
-    print(f"quiz #{sid} started in {chat}:{thread or 'main'}, "
-          f"{len(spec['items'])} items")
+        study.start(study.chat_api, con, sid)
+    print(f"quiz #{sid} started in {topic}, {len(spec['items'])} items")
     return 0
 
 
 def cmd_session(args) -> int:
     """Context and latency for one conversation; see lib/herald/sessioninfo.py.
-    The same report the Telegram bridge sends for /debug."""
+    The same report the chat bridge sends for /debug."""
     with db.session() as con:
         sid = args.session_id or sessioninfo.latest_session(con)
         if sid and len(sid) < 36:
@@ -615,14 +609,13 @@ def cmd_notify(args) -> int:
                   "pass --again to send it anyway", file=sys.stderr)
             return 0
     if args.file:
-        # A file is a Telegram-only thing: the push channel carries text. The
-        # title and body become the caption, so the file arrives labelled.
+        # The title and body become the caption, so the file arrives labelled.
         path = pathlib.Path(args.file).expanduser()
         if not path.is_file():
             print(f"no such file: {path}", file=sys.stderr)
             return 1
         caption = args.title if not args.body else f"{args.title}\n{args.body}"
-        ok = notify.telegram_document(path, caption=caption, verbatim=args.verbatim)
+        ok = notify.document(path, caption=caption, verbatim=args.verbatim)
         if not ok:
             print("document send failed", file=sys.stderr)
         return 0 if ok else 1
@@ -814,7 +807,7 @@ def cmd_mode(args) -> int:
 def _update_extensions() -> int:
     """Fast-forward every installed extension that is its own repository.
 
-    Part of `herald update` (and so of Telegram's /update) because an
+    Part of `herald update` (and so of chat's /update) because an
     extension is code the person installed in the same way as Herald, and one
     left behind breaks quietly when the program it plugs into moves on. A
     clone edited here is reported and left alone, exactly as `herald ext
@@ -1002,8 +995,7 @@ def cmd_services(args) -> int:
     if not result["written"]:
         print(_c("  already current", DIM))
     if args.action == "enable":
-        telegram = bool(config.secret("telegram.bot_token"))
-        units = services.wanted_units(telegram)
+        units = services.wanted_units()
         if result["platform"] == "systemd":
             for unit, ok, err in services.enable_systemd(units):
                 print(f"  {'enabled' if ok else 'FAILED '} {unit}"
@@ -1092,7 +1084,7 @@ def cmd_test(args) -> int:
     someone's life moved into an extension.
     """
     env = _child_env()
-    # The suite is not one of the bridge's workers, even when a Telegram turn
+    # The suite is not one of the bridge's workers, even when a chat turn
     # starts it. Inherited, this made every engine launch in a test wrap itself
     # in a systemd scope, and the suite failed only when run from a turn.
     env.pop("HERALD_WORKER_PARENT", None)
@@ -1558,7 +1550,7 @@ def _latency_from_transcripts(args) -> int:
 def cmd_orient(args) -> int:
     """Write `state/orientation.md`.
 
-    The Telegram bridge refreshes this whenever it starts a session, so it is
+    The chat bridge refreshes this whenever it starts a session, so it is
     usually current without anyone asking. This exists for the surfaces that
     are spawned by Claude Code itself -- claude.ai/code, a terminal -- where
     there is no flag to inject anything and the file is the only way in.
@@ -1588,7 +1580,7 @@ def cmd_ask(args) -> int:
                     if args.file else args.question)
             row = questions.request(text, options=args.option, approval=args.approval,
                                     actor=args.actor, timeout=args.timeout,
-                                    wake=not args.wait, thread_id=args.telegram_thread)
+                                    wake=not args.wait, topic=args.topic)
         if args.wait:
             row = questions.wait(row["id"])
     except (OSError, ValueError, RuntimeError, PermissionError) as exc:
@@ -1642,7 +1634,7 @@ def cmd_act(args) -> int:
             if getattr(args, key):
                 payload[key] = getattr(args, key)
         result = red.run("mail.send", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, topic=args.topic)
     elif args.kind == "issue-open":
         try:
             body = pathlib.Path(args.body_file).expanduser().read_text()
@@ -1655,7 +1647,7 @@ def cmd_act(args) -> int:
             print(rendered)
             return 0
         result = red.run("github.issue", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, topic=args.topic)
     elif args.kind == "pr-open":
         # The payload is read from the checkout itself, so the tap shows the
         # branch as it is, with its commit hash, and the performer refuses to
@@ -1674,10 +1666,10 @@ def cmd_act(args) -> int:
             print(red.render("github.pr", payload))
             return 0
         result = red.run("github.pr", payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, topic=args.topic)
     elif args.kind == "drill":
         result = red.run("drill", {}, actor=args.actor, timeout=args.timeout,
-                         thread_id=args.telegram_thread)
+                         topic=args.topic)
     elif args.kind == "run":
         # A kind an extension ships. The payload comes from a file because it
         # is the exact thing the user is shown and the exact thing done.
@@ -1695,7 +1687,7 @@ def cmd_act(args) -> int:
             print(red.render(args.red_kind, payload))
             return 0
         result = red.run(args.red_kind, payload, actor=args.actor,
-                         timeout=args.timeout, thread_id=args.telegram_thread)
+                         timeout=args.timeout, topic=args.topic)
     else:
         print(f"unknown kind {args.kind}", file=sys.stderr)
         return 1
@@ -1703,28 +1695,69 @@ def cmd_act(args) -> int:
     return 0 if result.get("state") == "done" else 3
 
 
-def cmd_telegram(args) -> int:
-    """What was actually sent to Telegram and received from it.
+def cmd_chat(args) -> int:
+    """The chat surfaces: what was sent and received, the topics, and the
+    signal-cli daemon the supervisor runs.
 
-    `herald telegram log` reads lib/herald/tglog.py's table: every message,
-    edit, file and button answer Herald sent, with Telegram's reply to it, and
-    every update that came in. Added 23 Nov 2026, when "did my question get an
-    answer" could only be reconstructed from a session transcript.
+    `herald chat log` reads lib/herald/chat/log.py's table: every message,
+    edit and file Herald sent with the network's answer, and every event that
+    came in. `herald chat status` says which transports are configured and
+    whether each answers. `herald chat signal-daemon` execs signal-cli in
+    daemon mode with the configured data directory and account; it is the
+    supervisor's job, not something to run by hand.
     """
-    from herald import tglog  # noqa: PLC0415
-    thread = args.thread
-    chat = args.chat
+    from herald import chat  # noqa: PLC0415
+    if args.op == "signal-daemon":
+        from herald.chat import signal as sig  # noqa: PLC0415
+        command = sig.daemon_command()
+        if not command:
+            print("signal.account is not set", file=sys.stderr)
+            return 1
+        sig.data_dir().mkdir(parents=True, exist_ok=True)
+        try:
+            os.execvp(command[0], command)
+        except OSError as exc:
+            print(f"could not start {command[0]}: {exc}", file=sys.stderr)
+            return 127
+    if args.op == "status":
+        names = chat.configured()
+        print(f"enabled: {', '.join(chat.enabled()) or '(none)'}; primary: {chat.primary()}")
+        if not names:
+            print("no transport is configured; `herald setup --step chat`")
+            return 1
+        for name in names:
+            line = f"  {name}: configured"
+            if name == "signal":
+                from herald.chat import signal as sig  # noqa: PLC0415
+                ok, detail = sig.check()
+                line += f", signal-cli {'answering' if ok else 'NOT answering'} ({detail})"
+            home = chat.home_topic(name, create=False)
+            if home:
+                line += f", home {home}"
+            print(line)
+        return 0
+    if args.op == "topics":
+        for name in chat.configured():
+            try:
+                threads = chat.get(name).list_threads()
+            except Exception as exc:  # noqa: BLE001
+                print(f"{name}: could not list ({type(exc).__name__})")
+                continue
+            for t in threads:
+                mark = "" if t.get("eligible") else "  (ignored: someone else is in it)"
+                print(f"{name}:{t['conversation']}  {t.get('name') or ''}{mark}")
+        return 0
+    from herald.chat import log as chatlog  # noqa: PLC0415
+    transport = conversation = None
     if args.topic:
-        left, _, right = args.topic.partition(":")
-        chat, thread = int(left), right or "main"
-    if thread is not None and thread != "main":
-        thread = int(thread)
+        transport, _, conversation = args.topic.partition(":")
     try:
-        found = tglog.rows(since_ts=tglog.since(args.since) if args.since else None,
-                           until_ts=tglog.since(args.until) if args.until else None,
-                           chat_id=chat, thread_id=thread, message_id=args.message,
-                           direction={"sent": "out", "received": "in"}.get(args.direction),
-                           grep=args.grep, limit=args.limit)
+        found = chatlog.rows(since_ts=chatlog.since(args.since) if args.since else None,
+                             until_ts=chatlog.since(args.until) if args.until else None,
+                             transport=transport or args.transport, conversation=conversation or None,
+                             message_id=args.message,
+                             direction={"sent": "out", "received": "in"}.get(args.direction),
+                             grep=args.grep, limit=args.limit)
     except ValueError as exc:
         print(f"could not read a time: {exc}", file=sys.stderr)
         return 2
@@ -1732,16 +1765,16 @@ def cmd_telegram(args) -> int:
         print(json.dumps(found, indent=1, ensure_ascii=False))
         return 0
     if not found:
-        print("nothing logged matches (the log starts when the bridge was last restarted after 23 Nov 2026)")
+        print("nothing logged matches")
         return 0
     for r in found:
         arrow = "->" if r["direction"] == "out" else "<-"
         outcome = "" if r["ok"] is None else (" ok" if r["ok"] else f" FAILED {r['error'] or ''}".rstrip())
-        where = f"{r['chat_id']}:{r['thread_id'] or 'main'}" if r["chat_id"] is not None else "-"
+        where = f"{r['transport']}:{r['conversation']}" if r["conversation"] else r["transport"]
         mid = f" #{r['message_id']}" if r["message_id"] else ""
         extra = json.loads(r["extra"]) if r["extra"] else {}
         notes = "".join(f" [{k}: {', '.join(map(str, v)) if isinstance(v, list) else v}]"
-                        for k, v in extra.items() if k in ("file", "buttons", "media"))
+                        for k, v in extra.items() if k in ("file", "files", "reply_to"))
         print(f"{r['ts'][:23].replace('T', ' ')} {arrow} {r['method']}{mid} {where}{outcome}{notes}")
         if r["private"]:
             print("    (private session: text not recorded)")
@@ -1766,7 +1799,7 @@ def cmd_safety(args) -> int:
     root, home = str(config.ROOT), str(config.HOME)
     if args.op == "status":
         s = safety.load(root, home)
-        print(f"engine mode: {safety.engine_mode('telegram', root, home)} on telegram, "
+        print(f"engine mode: {safety.engine_mode('chat', root, home)} in chat, "
               f"{safety.engine_mode('cycle', root, home)} for cycles")
         for rule in safety.RULES:
             lifted = "  (lifted by a tap, for now)" if rule in s.allowed else ""
@@ -1796,80 +1829,6 @@ def cmd_safety(args) -> int:
     result = red.run("safety.allow", payload, actor=args.actor, timeout=args.timeout)
     print(json.dumps(result))
     return 0 if result.get("state") == "done" else 3
-
-
-def cmd_root(args) -> int:
-    """Run a command as root, only on the user's tap. See bin/herald-rootd.
-
-    Sessions run under NoNewPrivileges and can never use sudo. `run` is how one
-    asks instead: the exact command goes to the user's phone through a second
-    Telegram bot that only a root process can read, and runs once if they tap.
-    `setup`, `update` and `remove` re-run themselves under sudo, because they
-    install a root-owned copy of the daemon; running it from this checkout would
-    make anything that can edit the checkout root.
-    """
-    import getpass  # noqa: PLC0415
-    from herald import rootcmd  # noqa: PLC0415
-
-    if args.op == "status":
-        st = rootcmd.status()
-        if not st["supported"]:
-            print("not available here: root approvals need Linux with systemd")
-        elif not st["installed"]:
-            print("not set up. `herald root setup` (needs sudo and a second Telegram bot)")
-        else:
-            stale = "" if st["current"] else \
-                ", and the installed copy is older than this checkout: `herald root update`"
-            print(f"herald-root: {'running' if st['active'] else 'NOT running'}{stale}")
-        return 0 if st["active"] else 1
-
-    if args.op in ("setup", "update", "remove"):
-        if not rootcmd.supported():
-            print("root approvals need Linux with systemd", file=sys.stderr)
-            return 1
-        if os.geteuid() != 0:
-            argv = ["sudo", "env", f"HERALD_HOME={config.HOME}", sys.executable,
-                    str(config.ROOT / "bin" / "herald"), "root", args.op,
-                    "--for-user", getpass.getuser()]
-            print("This installs or changes a root service, so it needs sudo:\n  "
-                  + " ".join(argv) + "\n")
-            os.execvp("sudo", argv)
-        if args.op == "setup":
-            if not args.for_user:
-                print("run `herald root setup` as your own user, not under sudo",
-                      file=sys.stderr)
-                return 1
-            return rootcmd.setup(args.for_user)
-        return rootcmd.update() if args.op == "update" else rootcmd.remove()
-
-    words = list(args.command)
-    if words[:1] == ["--"]:
-        words = words[1:]
-    command = " ".join(words).strip()
-    if not command:
-        print("usage: herald root run --why '<reason>' -- <command>", file=sys.stderr)
-        return 1
-    try:
-        result = rootcmd.run(command, why=args.why or "", cwd=args.cwd or os.getcwd(),
-                             timeout=args.timeout, actor=args.actor)
-    except rootcmd.Unavailable as exc:
-        print(str(exc), file=sys.stderr)
-        return 4
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    out = result.get("output") or ""
-    if out:
-        sys.stdout.write(out if out.endswith("\n") else out + "\n")
-    state = result.get("state")
-    tail = f", exit {result['exit_code']}" if "exit_code" in result else ""
-    note = f" ({result['note']})" if result.get("note") else ""
-    print(f"[herald root: {state}{tail}{note}]", file=sys.stderr)
-    if state == "done":
-        return 0
-    if state in ("failed", "timeout"):
-        return int(result.get("exit_code") or 1) or 1
-    return 3
 
 
 def cmd_secret(args) -> int:
@@ -1902,19 +1861,19 @@ def cmd_secret(args) -> int:
     try:
         req, url = secretintake.request(
             args.path, why=args.why or "", as_json=args.json, minutes=args.minutes,
-            actor=args.actor, thread_id=notify._live_topic_thread())
+            actor=args.actor, thread_id=notify.live_topic())
     except (ValueError, LookupError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     replaces = " It replaces the value already there." if req["replaces"] else ""
-    sent = notify.telegram(
+    sent = notify.send(
         f"Paste `{req['path']}` here (works once, for {args.minutes} minutes):\n"
         f"{url}\n\nWhy: {req['why']}{replaces}", thread_id=req["thread_id"])
     if sent:
         print(f"request {req['id']}: a link for {req['path']} is on the user's phone")
     else:
         # Nowhere to push, so this is someone at a terminal: the link is theirs.
-        print(f"request {req['id']}: Telegram did not take it. Open:\n  {url}")
+        print(f"request {req['id']}: chat did not take it. Open:\n  {url}")
     if args.wait:
         state = secretintake.wait(req["id"])
         print(state)
@@ -2055,11 +2014,11 @@ def cmd_browse(args) -> int:
             return 1
         token = browse.new_view(loc["tab"], args.why, args.minutes, workspace=loc["workspace"])
         url = browse.view_link(token)
-        sent = notify.telegram(
+        sent = notify.send(
             f"A browser tab is waiting for you ({loc['url'][:80]}).\n{url}\n\n"
             f"Why: {args.why}\n\nWhat you type there goes straight to the "
             f"browser; no model sees it. Works for {args.minutes} minutes. Tap Done when you have finished.",
-            thread_id=notify._live_topic_thread())
+            topic=notify.live_topic())
         print(f"tab {loc['tab']} is with the user until they tap Done; "
               + ("the link is on their phone" if sent else f"open: {url}")
               + f". `herald browse returned {loc['tab']} --wait 600` waits for them. Other tabs still work.")
@@ -2230,7 +2189,7 @@ def cmd_apply(args) -> int:
                 print(url)
             else:
                 from herald import notify
-                notify.telegram("Your application desk. Review answers here, approve, then submit each form when it shows as ready:\n" + url)
+                notify.send("Your application desk. Review answers here, approve, then submit each form when it shows as ready:\n" + url)
                 print("sent")
             return 0
         with db.session() as con:
@@ -2620,7 +2579,7 @@ def cmd_search(args) -> int:
 # someone decides it is a read.
 PRIVATE_READS = {"status", "db", "fact", "find", "latency", "session", "check", "context", "search"}
 PRIVATE_READ_OPS = {"obligation": ("op", {"list"}), "deadline": ("op", {"list"}),
-                    "safety": ("op", {"status", "test"}), "root": ("op", {"status"}),
+                    "safety": ("op", {"status", "test"}), "chat": ("op", {"log", "status", "topics"}),
                     "secret": ("op", {"has", "status"}),
                     "config": ("action", {"get", "path"}), "ext": ("action", {"list", "available", "check"})}
 
@@ -2679,24 +2638,24 @@ def main() -> int:
     mode.add_argument("--cached", action="store_true", help="only read saved statistics")
     quota.set_defaults(fn=cmd_usage)
 
-    ask = sub.add_parser("ask", help="ask a question or request consent in your Telegram topic")
+    ask = sub.add_parser("ask", help="ask a question or request consent in your chat topic")
     content = ask.add_mutually_exclusive_group(required=True)
     content.add_argument("question", nargs="?", help="the complete question or proposed action")
     content.add_argument("--file", help="read the complete question from a UTF-8 file")
     content.add_argument("--result", dest="question_id", type=int, help="read an existing answer")
-    ask.add_argument("--option", action="append", default=[], help="a choice; repeat for each button")
-    ask.add_argument("--approval", action="store_true", help="require an explicit Approve / Decline tap")
+    ask.add_argument("--option", action="append", default=[], help="a choice; repeat for each one")
+    ask.add_argument("--approval", action="store_true", help="require an explicit Approve / Decline answer")
     waiting = ask.add_mutually_exclusive_group()
     waiting.add_argument("--wait", action="store_true", help="block until answered or expired")
     waiting.add_argument("--no-wait", dest="wait", action="store_false",
-                         help="return immediately (default); a Telegram turn is resumed by the "
+                         help="return immediately (default); a chat turn is resumed by the "
                               "answer, any other session reads it with --result")
     ask.set_defaults(wait=False)
     ask.add_argument("--timeout", type=int, default=86400, help="seconds before expiry (default: one day)")
     ask.add_argument("--actor", default="session")
-    ask.add_argument("--telegram-thread", type=int,
-                     help="default: the asking topic, otherwise Updates. An answer in a topic "
-                          "other than the asker's own is recorded and wakes nothing")
+    ask.add_argument("--topic", help="<transport>:<conversation>; default: the asking topic, otherwise "
+                     "the updates topic. An answer in a topic other than the asker's own is "
+                     "recorded and wakes nothing")
     ask.set_defaults(fn=cmd_ask)
 
     act = sub.add_parser("act", help="an outward action, through the right door")
@@ -2706,8 +2665,8 @@ def main() -> int:
                         help="who is acting, for the audit row (default session)")
     common.add_argument("--timeout", type=int, default=600,
                         help="seconds to wait for a tap (red kinds)")
-    common.add_argument("--telegram-thread", type=int, default=None,
-                        help="forum topic to ask in (default: the topic of the Telegram turn asking, else Updates)")
+    common.add_argument("--topic", default=None,
+                        help="chat topic to ask in (default: the topic of the chat turn asking, else updates)")
     up = act_sub.add_parser("drive-upload", parents=[common],
                             help="amber: put a file in Drive, private, logged")
     up.add_argument("path")
@@ -2755,21 +2714,23 @@ def main() -> int:
                     help="print what the user would be asked, and ask nothing")
     act.set_defaults(fn=cmd_act)
 
-    tg = sub.add_parser("telegram", help="what was sent to and received from Telegram")
-    tg_sub = tg.add_subparsers(dest="op", required=True)
-    tl = tg_sub.add_parser("log", help="messages, edits and files sent, with Telegram's answer, and updates received")
+    ch = sub.add_parser("chat", help="the chat surfaces (Signal, Matrix): log, topics, status")
+    ch_sub = ch.add_subparsers(dest="op", required=True)
+    tl = ch_sub.add_parser("log", help="messages, edits and files sent, with the network's answer, and events received")
     tl.add_argument("--since", help="90m, 6h, 2d or an ISO time")
     tl.add_argument("--until", help="same forms as --since")
-    tl.add_argument("--topic", help="chat:thread, as in the bridge's log, e.g. -100123:1006 or -100123:main")
-    tl.add_argument("--chat", type=int)
-    tl.add_argument("--thread", help="a topic's thread id, or main")
-    tl.add_argument("--message", type=int, help="one message id: its send and every edit")
+    tl.add_argument("--topic", help="<transport>:<conversation>, e.g. signal:dm")
+    tl.add_argument("--transport", choices=("signal", "matrix", "telegram"))
+    tl.add_argument("--message", help="one message id: its send and every edit")
     tl.add_argument("--direction", choices=("sent", "received"))
     tl.add_argument("--grep", help="text contains this")
     tl.add_argument("--limit", type=int, default=50, help="newest N matching rows (default 50)")
     tl.add_argument("--full", action="store_true", help="whole texts, not the first 400 characters")
     tl.add_argument("--json", action="store_true")
-    tg.set_defaults(fn=cmd_telegram)
+    ch_sub.add_parser("status", help="which transports are configured and answering")
+    ch_sub.add_parser("topics", help="every conversation the bot is in, and whether it is used")
+    ch_sub.add_parser("signal-daemon", help="run signal-cli's daemon (the supervisor's job)")
+    ch.set_defaults(fn=cmd_chat)
 
     sf = sub.add_parser("safety", help="Herald's own safety rules, the same on every engine")
     sf_sub = sf.add_subparsers(dest="op", required=True)
@@ -2784,24 +2745,6 @@ def main() -> int:
     sa.add_argument("--actor", default="session")
     sa.add_argument("--timeout", type=int, default=600)
     sf.set_defaults(fn=cmd_safety)
-
-    ro = sub.add_parser("root", help="run a command as root, only on the user's tap")
-    ro_sub = ro.add_subparsers(dest="op", required=True)
-    rr = ro_sub.add_parser("run", help="ask; blocks until answered and run")
-    rr.add_argument("--why", help="one line the user sees, labelled as your words")
-    rr.add_argument("--cwd", help="working directory (default: the current one)")
-    rr.add_argument("--timeout", type=int, default=600,
-                    help="kill the command after this many seconds (max 3600)")
-    rr.add_argument("--actor", default="session")
-    rr.add_argument("command", nargs=argparse.REMAINDER,
-                    help="the command, after --; run with bash -c")
-    ro_sub.add_parser("status", help="is it set up and running")
-    for op, text in (("setup", "install it: a second bot, a root-only config, a unit"),
-                     ("update", "re-install the daemon from this checkout"),
-                     ("remove", "uninstall it")):
-        rx = ro_sub.add_parser(op, help=text)
-        rx.add_argument("--for-user", help=argparse.SUPPRESS)
-    ro.set_defaults(fn=cmd_root)
 
     se = sub.add_parser("secret", help="take a secret from the user's phone, never through a model")
     se_sub = se.add_subparsers(dest="op", required=True)
@@ -2958,13 +2901,13 @@ def main() -> int:
 
     rs = sub.add_parser("restart", help="check, then restart services")
     rs.add_argument("units", nargs="*",
-                    help="default: herald-telegram and herald-brain")
+                    help="default: herald-chat and herald-brain")
     rs.add_argument("--defer", action="store_true",
                     help="request a restart instead of doing one now -- safe "
                          "mid-turn; see cmd_restart's docstring")
     rs.add_argument("--reason", help="why, for whoever reads the request later")
     rs.add_argument("--force", action="store_true",
-                    help="restart even while a Telegram topic is mid-turn, "
+                    help="restart even while a chat topic is mid-turn, "
                          "killing it -- see cmd_restart")
     rs.set_defaults(fn=cmd_restart)
 
@@ -3008,10 +2951,10 @@ def main() -> int:
     fact_p.add_argument("--budget", type=int, default=factview.BUDGET)
     fact_p.set_defaults(fn=cmd_fact)
 
-    qz = sub.add_parser("quiz", help="a quiz on Telegram, checked without a model")
+    qz = sub.add_parser("quiz", help="a quiz in chat, checked without a model")
     qz.add_argument("action", choices=["start", "status", "stop"])
     qz.add_argument("file", nargs="?", help="the set, as JSON (start)")
-    qz.add_argument("--topic", help="<chat_id>:<thread_id|main>; default: the topic mid-turn")
+    qz.add_argument("--topic", help="<transport>:<conversation>; default: the topic mid-turn")
     qz.set_defaults(fn=cmd_quiz)
 
     sess_p = sub.add_parser("session", help="one conversation's context and latency")
@@ -3190,10 +3133,10 @@ def main() -> int:
     x.add_argument("--links", action="store_true", help="also write <id>.links.tsv (label<TAB>href) per page")
     bw.set_defaults(fn=cmd_browse)
 
-    n = sub.add_parser("notify", help="tell the user on Telegram (ntfy only if Telegram is unreachable)")
+    n = sub.add_parser("notify", help="tell the user in chat (Signal, falling back to Matrix)")
     n.add_argument("title")
     n.add_argument("body", nargs="?", default="")
-    n.add_argument("--file", help="send this file to Telegram as a document; "
+    n.add_argument("--file", help="send this file in chat as a document; "
                    "title and body become its caption")
     n.add_argument("--verbatim", action="store_true",
                    help="send original file bytes without Markdown viewer compatibility changes")

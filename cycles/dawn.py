@@ -281,7 +281,7 @@ def main() -> int:
         body.extend(f"- {q}" for q in questions)
     (out_dir / f"{now:%Y-%m-%d}.md").write_text("\n".join(body))
 
-    # One notification. Telegram carries the whole digest and is where they can
+    # One notification. Chat carries the whole digest and is where they can
     # reply to it.
     body = [f"_{now:%A %-d %B}_", "", digest.strip()]
     if questions:
@@ -297,7 +297,7 @@ def main() -> int:
     engine = f"{result.engine}/{result.model}"
     cost = f"${result.cost_usd:.4f}" if result.cost_usd is not None else "?"
     print(f"{CYCLE}: {headline}  [{engine} {cost} {result.duration_ms}ms → {where}]")
-    if where != "telegram":
+    if where == "nowhere":
         print(f"  digest went to {where}", file=sys.stderr)
     return 0
 

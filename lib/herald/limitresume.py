@@ -1,4 +1,4 @@
-"""Continue a Telegram turn that a usage limit stopped, once the limit has reset.
+"""Continue a chat turn that a usage limit stopped, once the limit has reset.
 
 A turn that runs out of quota now waits for the user's limit-choice button,
 and an unanswered card defaults to waiting once the reset arrives (13 Nov 2026).
@@ -69,15 +69,16 @@ def reset_at(con, engine: str, now: float) -> float | None:
     return max(resets) if resets else None
 
 
-def schedule(ts: dict, at: float, engine: str, chat_id: int, thread_id: int | None) -> bool:
-    """Note a continuation on the topic. False once it has tried too often."""
+def schedule(ts: dict, at: float, engine: str, topic: str, thread_id=None) -> bool:
+    """Note a continuation on the topic (a chat key). False once it has tried
+    too often. `thread_id` is accepted for older callers and ignored."""
     attempts = int(ts.get(ATTEMPTS, 0)) + 1
     if attempts > MAX_ATTEMPTS:
         ts.pop(KEY, None)
         ts.pop(ATTEMPTS, None)
         return False
     ts[ATTEMPTS] = attempts
-    ts[KEY] = {"at": at, "engine": engine, "chat_id": chat_id, "thread_id": thread_id}
+    ts[KEY] = {"at": at, "engine": engine, "topic": topic}
     return True
 
 
@@ -136,12 +137,10 @@ def import_requests(threads: dict) -> bool:
                 and ts.get("engine") == record["engine"]
                 and ts.get("last_ts", 0) == record["last_ts"]
                 and (current_target if target is not None else KEY not in ts)):
-            chat, thread = key.split(":", 1)
             if target is not None and KEY in ts:
                 ts[KEY] = {**ts[KEY], "at": record["at"], "target": target}
                 imported = True
-            elif schedule(ts, record["at"], record["engine"], int(chat),
-                          None if thread == "main" else int(thread)):
+            elif schedule(ts, record["at"], record["engine"], key):
                 if target is not None:
                     ts[KEY]["target"] = target
                 imported = True
