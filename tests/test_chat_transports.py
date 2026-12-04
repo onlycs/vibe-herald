@@ -192,6 +192,15 @@ class SignalTests(unittest.TestCase):
         accepted = [c["params"] for c in self.cli.calls if c["method"] == "updateGroup"]
         self.assertEqual(accepted, [{"groupId": "OWNERS"}])
 
+    def test_read_receipts_go_to_the_sender_in_dm_and_groups(self):
+        # The bridge marks owner messages read as soon as it has them; Signal
+        # delivers receipts one to one, so a group topic is the same call.
+        for conversation in ("dm", "g.MINE"):
+            self.t.receipt(conversation, "1700000000999", OWNER)
+            self.assertEqual(self.cli.last("sendReceipt"),
+                             {"recipient": [OWNER], "targetTimestamp": [1700000000999], "type": "read"})
+        self.assertEqual(sum(c["method"] == "sendReceipt" for c in self.cli.calls), 2)
+
     def test_owner_is_recognised_by_aci_or_alias(self):
         event = self.t.parse({"envelope": {"sourceUuid": OWNER, "sourceNumber": OWNER_NUMBER,
                                            "timestamp": 5, "dataMessage": {"timestamp": 5, "message": "hi"}}})

@@ -227,9 +227,10 @@ class SignalTransport(Transport):
         self.rpc("sendTyping", params, timeout=10)
 
     def receipt(self, conversation: str, message_id: str, sender: str) -> None:
-        if conversation == "dm":
-            self.rpc("sendReceipt", {"recipient": [sender], "targetTimestamp": [int(message_id)],
-                                     "type": "read"}, timeout=10)
+        """A read receipt, sent to the sender. Signal delivers receipts one to
+        one, so this is the same call in a group topic as in the direct chat."""
+        self.rpc("sendReceipt", {"recipient": [sender], "targetTimestamp": [int(message_id)],
+                                 "type": "read"}, timeout=10)
 
     # -- conversations -------------------------------------------------------
 

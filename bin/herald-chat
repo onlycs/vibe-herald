@@ -2128,6 +2128,19 @@ def _welcome(event: Event, state: dict) -> None:
               "here. Send /help for the commands.")
 
 
+def _mark_read(transport, event: Event) -> None:
+    """Tell the owner's client the message was read, as soon as the bridge has
+    it, before the turn starts. Best effort: a failed receipt never stops the
+    message."""
+    receipt = getattr(transport, "receipt", None)
+    if receipt is None:
+        return
+    try:
+        receipt(event.conversation, event.message_id, event.sender)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[{event.key}] read receipt not sent ({type(exc).__name__})", file=sys.stderr)
+
+
 def _dispatch(update: dict, state: dict) -> None:
     """One event, in its own thread, so one slow topic never delays another."""
     event = event_of(update)
@@ -2141,6 +2154,8 @@ def _dispatch(update: dict, state: dict) -> None:
             print(f"ignoring {event.kind} in {key}: somebody other than the owner is in it",
                   file=sys.stderr)
             return
+        if event.kind == "message" and not event.edited and event.message_id:
+            _mark_read(transport, event)
         if event.kind == "membership":
             _welcome(event, state)
             return
