@@ -236,7 +236,7 @@ class Client:
             raise OpenCodeError(f"OpenCode event stream: HTTP {r.status_code}", status=r.status_code)
         data: list[str] = []
         try:
-            for raw in r.iter_lines(decode_unicode=True):
+            for raw in _lines(r):
                 if stop is not None and stop.is_set():
                     return
                 if raw is None:
@@ -260,6 +260,27 @@ class Client:
             raise OpenCodeError(f"OpenCode event stream broke: {exc}") from exc
         finally:
             r.close()
+
+
+def _lines(response) -> Iterator[str]:
+    """Lines of a streaming response as soon as each arrives.
+
+    `iter_lines()` reads 512-byte chunks and holds a short event until more
+    bytes come, which on an event stream means until the next heartbeat.
+    `read1` returns whatever has arrived."""
+    raw = response.raw
+    raw.decode_content = True
+    buf = b""
+    while True:
+        chunk = raw.read1(65536) if hasattr(raw, "read1") else raw.read(1)
+        if not chunk:
+            if buf:
+                yield buf.decode("utf-8", "replace").rstrip("\r")
+            return
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            yield line.decode("utf-8", "replace").rstrip("\r")
 
 
 # --------------------------------------------------------------------------
