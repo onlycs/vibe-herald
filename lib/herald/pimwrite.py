@@ -226,11 +226,26 @@ def primary_calendar_name() -> str | None:
     return found[0].name if found else None
 
 
+def _instant(block: dict) -> str:
+    """A start or end as one canonical string, so the hash does not change when
+    a server hands the same moment back in another offset or zone."""
+    value = (block or {}).get("dateTime") or ""
+    if value:
+        try:
+            t = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if t.tzinfo is not None:
+                return t.astimezone(dt.timezone.utc).isoformat()
+        except ValueError:
+            pass
+        return value
+    return (block or {}).get("date", "") or ""
+
+
 def field_hash(body: dict) -> str:
     parts = [
         body.get("summary") or "",
-        (body.get("start") or {}).get("dateTime", "") or (body.get("start") or {}).get("date", ""),
-        (body.get("end") or {}).get("dateTime", "") or (body.get("end") or {}).get("date", ""),
+        _instant(body.get("start") or {}),
+        _instant(body.get("end") or {}),
         body.get("location") or "",
         body.get("description") or "",
         body.get("colorId") or "",
@@ -784,6 +799,8 @@ def _check(result, what: str):
 
 def keyword(label: str) -> str:
     """A label as an IMAP keyword: an atom, so no spaces or specials."""
+    if label.strip().startswith("\\"):
+        raise ValueError(f"{label!r} is a system flag, not a label")
     kw = re.sub(r"[\s(){%*\"\\\]]+", "_", label.strip())
     kw = re.sub(r"[^\x21-\x7e]", "_", kw)
     if not kw or kw.startswith("\\"):

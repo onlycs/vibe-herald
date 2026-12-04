@@ -171,6 +171,18 @@ def _keyword(node: ast.Call, name: str):
     return next((k.value for k in node.keywords if k.arg == name), None)
 
 
+#: IMAP method names common enough elsewhere (`d.copy()`, `coll.delete(x)`,
+#: `fs.move(a, b)`) that they count only on something that looks like a client.
+_GENERIC = {"create", "delete", "rename", "copy", "move", "store",
+            "subscribe", "unsubscribe"}
+
+
+def _imap_client(node) -> bool:
+    text = ast.unparse(node).lower()
+    return ("imap" in text or "client" in text or "mail" in text or "box" in text
+            or text in ("c", "m", "conn", "server", "srv", "i"))
+
+
 def _http_client(node) -> bool:
     """Whether `node.put(...)` is an HTTP client: `requests`, or a session.
 
@@ -210,6 +222,8 @@ def _from_ast(tree: ast.AST, src: str) -> list[Call]:
             continue
         if imap and method.lower() in IMAP_METHODS:
             tier, counts = IMAP_METHODS[method.lower()]
+            if method.lower() in _GENERIC and not _imap_client(func.value):
+                continue
             if counts is None or len(node.args) in counts and not node.keywords:
                 found.append(Call("imap", method.upper(), tier, line))
                 continue
