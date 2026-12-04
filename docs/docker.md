@@ -1,168 +1,57 @@
-# Herald in Docker
+# vibe-herald in a container
 
-A second way to install Herald. It suits two kinds of people: anyone who wants
-a wall between an agent that runs shell commands and the rest of their
-computer, and anyone on Windows who wants Herald to keep running after every
-window is closed.
+This fork runs only as a container. [`deploy/README.md`](../deploy/README.md)
+is the full reference (every variable, secret, port, path and probe); this page
+explains how the image differs from upstream Herald's.
 
-[`install.md`](install.md) is the ordinary install, straight onto a Mac or a
-Linux machine. Read "What you need first" there before starting here: the
-Claude or ChatGPT subscription and the mail account requirements are the same.
+## The image holds the program
 
-## What the container changes, and what it does not
+Upstream's image was an operating system and nothing else: the first start
+cloned a release into the volume and `herald update` fast-forwarded it there.
+This image (`docker/Dockerfile`, published as `ghcr.io/onlycs/vibe-herald`)
+holds the checkout at `/opt/herald` with its virtualenv, plus signal-cli's
+native build. The volume, mounted at `/home/herald`, holds only the person:
+`HERALD_HOME` (`/home/herald/.herald`: config, secrets, the ledger) and
+signal-cli's account data under it.
 
-Herald's sessions run commands. On an ordinary install they run as you, with
-your whole home folder in reach, and what stops a bad command is Herald's own
-guard. In the container they run as an unprivileged user with no sudo and no
-way to gain privileges, and the only files they can see are in one Docker
-volume. A command that goes wrong cannot touch your documents, your SSH keys
-or your browser profile, because none of those exist inside the container.
+So an update is a new image. The entrypoint sets `mode: fork` on first start,
+which turns off upstream's fast-forward updates and lets Herald edit its own
+copy; such edits are lost when the image is replaced unless they were pushed.
 
-It does not make your accounts any safer. The container holds the mail app
-password and the chat tokens and has the network, because Herald cannot read
-your mail without them. Anything a session could do to your mail account
-on an ordinary install, it can do from the container.
+No model CLI is installed. Turns run on the OpenCode server
+(`HERALD_OPENCODE_URL`), and its sessions reach this container's files through
+`bin/herald-mcp` on port 8790. See "The OpenCode engine" in
+[`architecture.md`](architecture.md).
 
-Three things do not work in it, because each one reaches the host: reading
-iMessage on a Mac, `herald root`, and SSH to your other machines (unless you
-put a key in the volume yourself).
+## What runs
 
-## Install
+`bin/herald-supervisor` is the main process (under `tini`). It runs the job
+table from `setup/services.py`: `herald-mcp`, the signal-cli daemon and the
+chat bridge (once configured), the collectors every thirty minutes, the cycles
+at their times in the configured timezone, and bundled extensions' manifest
+jobs. Before it starts, `setup/container_defaults.py` generates the MCP tokens,
+writes extension defaults and switches the supervisor on (`HERALD_AUTOSTART=0`
+leaves it off until `herald services enable`).
 
-You need Docker: [Docker Desktop](https://www.docker.com/products/docker-desktop/)
-on Windows or a Mac, Docker Engine on Linux. On Windows, run the commands
-below in PowerShell.
+There is no watchdog: a job that exits is restarted, one that hangs is not.
+The healthcheck (`herald-supervisor --healthy`, the same as `herald health`)
+fails when the supervisor stops ticking, a job crash-loops, the database will
+not open, no source has been read in three hours, disk is short, or the
+OpenCode server is unreachable or refuses the password.
 
-```bash
-git clone https://github.com/benmross/herald herald-docker
-cd herald-docker
-docker compose -f docker/compose.yml up -d --build
-```
-
-That folder is only the recipe for the image. The first start downloads the
-newest release of Herald into the volume, which takes a
-few minutes. Watch it with:
+## Trying it locally
 
 ```bash
-docker logs -f herald
+OPENCODE_SERVER_PASSWORD=... docker compose -f docker/compose.yml up -d --build
+docker exec -it herald herald doctor
 ```
 
-When it prints "Herald is installed", press `Ctrl-C` and start setup:
+`docker/compose.yml` publishes the setup page and the MCP port on loopback only
+and expects an OpenCode server reachable from the container.
 
-```bash
-docker exec -it herald herald setup --web
-```
+## What does not work in it
 
-Open the link in your normal browser and follow [the wizard](install.md#step-3-the-wizard).
-Choose Claude only, Codex only, or both. Setup prints the install and login
-commands for your choices. Run each in the container with
-`docker exec -it herald bash` to open its terminal first, then return to setup
-and check again. No model CLI is installed automatically without your choice.
-None of it needs port forwarding: compose publishes the ports to this
-computer and to nothing else.
-
-Every `herald` command in the other guides works the same with
-`docker exec -it herald` in front of it:
-
-```bash
-docker exec -it herald herald status
-docker exec -it herald herald attach
-docker exec -it herald herald update
-```
-
-`herald update` updates Herald and its extensions inside the volume. To pick
-up a change to the image itself (the Dockerfile or compose.yml), run `git pull`
-in the recipe folder and the `up -d --build` command again. Your data is in the
-volume and survives this.
-
-### Installed before November 2026?
-
-compose.yml now names its project `herald` instead of letting Compose name it
-`docker` after the folder. The volume keeps its old name, so nothing is lost,
-but the old container has to be removed once before the new one can start:
-
-```bash
-git pull
-docker compose -p docker -f docker/compose.yml down
-docker compose -f docker/compose.yml up -d --build
-```
-
-`down` without `-v` leaves the volume alone.
-
-## Keeping it running
-
-Compose sets `restart: unless-stopped`, so the container comes back when
-Docker does.
-
-On Windows and on a Mac, switch on "Start Docker Desktop when you sign in to
-your computer" in Docker Desktop's settings. With that, Herald is running
-whenever you are logged in, with no window open. It still stops while the
-computer is asleep: a laptop asleep at 06:30 sends that digest late or not at
-all. Run `herald doctor` after downtime if the selected provider needs a new login.
-
-On a Linux server, Docker starts at boot and nothing more is needed.
-
-### Health
-
-`docker ps` shows the container as healthy or unhealthy. The check is
-`herald health`, run every minute. It fails when:
-
-- the supervisor has stopped ticking
-- the chat bridge or the brain keeps crashing (four restarts in ten minutes)
-- the database will not open or is missing tables
-- no source has been read successfully in three hours
-- less than 500 MB of disk is free
-- your provider's subscription login has lapsed (checked every 15 minutes)
-
-A missing mail login or a single failing source is a warning, not a
-failure. Before setup's last step the container is idle and counts as
-healthy. To see why it is unhealthy:
-
-```bash
-docker exec herald herald health
-docker inspect --format '{{json .State.Health}}' herald
-```
-
-## Where everything is
-
-One volume, `herald-home`, mounted at `/home/herald`. It holds the program
-(`~/herald`), your selected model CLIs and their logins, and
-`~/.herald`, which is everything Herald knows about you. The image holds an
-operating system and nothing else.
-
-Back it up by backing up that volume. Delete everything with:
-
-```bash
-docker compose -f docker/compose.yml down --volumes
-```
-
-`herald update` updates the program inside the volume, exactly as on any
-other install. Rebuild the image only when a release note says the image
-itself changed:
-
-```bash
-git pull && docker compose -f docker/compose.yml up -d --build
-```
-
-## How it differs underneath
-
-A container has no systemd, so `bin/herald-supervisor` is the container's
-main process and does the units' work: it keeps the chat bridge (and signal-cli's daemon) and the
-optional Remote Control surface running, collects every thirty minutes, and runs the cycles at their
-times of day in your configured timezone. It starts nothing until the
-wizard's "Start it running" step. `herald services status` shows what it is
-running, and `docker logs herald` shows when each job started and how it
-exited.
-
-There is no watchdog in the container. A job that exits is started again,
-but one that is alive and stuck goes unnoticed where the systemd watchdog
-would have caught it, and `docker restart herald` is what clears it.
-
-Background jobs that an extension ships as systemd units are not run in the
-container.
-
-The setup page listens on every interface inside the
-container, because a published port cannot reach a listener on the
-container's own loopback. What keeps them off your network is the
-`127.0.0.1:` in front of both port lines in `docker/compose.yml`. Leave it
-there.
+Private sessions have no bubblewrap sandbox unless the pod allows user
+namespaces; the private shell then accepts only read-only commands (see
+`lib/herald/mcpserver.py`). iMessage, `herald root` (removed in this fork) and
+systemd units shipped by extensions do not apply.
