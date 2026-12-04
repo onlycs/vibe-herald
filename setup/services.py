@@ -346,7 +346,22 @@ def container_jobs() -> dict[str, dict]:
     jobs = launchd_jobs()
     if not config.secret("telegram.bot_token"):
         jobs.pop(f"{LABEL_PREFIX}.telegram", None)
+    jobs.update(mcp_jobs())
     return jobs
+
+
+def mcp_jobs() -> dict[str, dict]:
+    """Herald's MCP server, which is how OpenCode sessions reach this
+    machine's files and shell. Run whenever the opencode engine is enabled;
+    it refuses to start without a token (setup/container_defaults.py makes one)."""
+    try:
+        if "opencode" not in config.enabled_engines():
+            return {}
+    except ValueError:
+        return {}
+    label = f"{LABEL_PREFIX}.mcp"
+    return {label: _plist(label, [config.python(), str(config.ROOT / "bin" / "herald-mcp")],
+                          keepalive=True)}
 
 
 def supervisor_state() -> dict:

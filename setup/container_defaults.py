@@ -18,6 +18,12 @@ the container entrypoint runs it on every start, before the supervisor:
 
     python setup/container_defaults.py
 
+It also makes sure the two tokens Herald's MCP server (`bin/herald-mcp`)
+needs exist in secrets.json (`mcp.token`, `mcp.private_token`). Herald both
+serves the MCP endpoint and registers it with the OpenCode server, so nobody
+has to supply these; an environment variable (`HERALD_MCP_TOKEN`,
+`HERALD_MCP_PRIVATE_TOKEN`) overrides each.
+
 It never fails the start: a problem is printed and it exits 0, because a
 missing launcher is not a reason for the whole agent to be down. It prints
 what each extension still needs (secrets and settings nobody has given it).
@@ -34,10 +40,27 @@ sys.path.insert(0, str(ROOT / "lib"))
 from herald import config, extensions  # noqa: E402
 
 
+def ensure_mcp_tokens() -> list[str]:
+    """Generate the MCP server's bearer tokens once. Returns the keys written."""
+    import secrets  # noqa: PLC0415
+    written = []
+    for key in ("mcp.token", "mcp.private_token"):
+        if not config.secret(key):
+            config.set_secret(key, secrets.token_urlsafe(32))
+            written.append(key)
+    return written
+
+
 def main() -> int:
     if not config.HOME.exists():
         print(f"container defaults: {config.HOME} does not exist yet; skipped")
         return 0
+    try:
+        made = ensure_mcp_tokens()
+        if made:
+            print(f"container defaults: generated {', '.join(made)} for herald-mcp")
+    except Exception as exc:  # noqa: BLE001 -- never block the start
+        print(f"container defaults: could not write MCP tokens: {exc}")
     for ext in extensions.enabled():
         try:
             written = extensions.apply_defaults(ext)

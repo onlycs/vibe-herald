@@ -489,3 +489,28 @@ class McpServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContainerWiringTests(unittest.TestCase):
+    def test_the_supervisor_runs_herald_mcp_when_opencode_is_enabled(self):
+        sys.path.insert(0, str(ROOT))
+        from setup import services
+        with mock.patch.object(config, "enabled_engines", return_value=("opencode",)):
+            jobs = services.mcp_jobs()
+        (label,) = jobs
+        self.assertTrue(jobs[label]["ProgramArguments"][-1].endswith("bin/herald-mcp"))
+        self.assertTrue(jobs[label]["KeepAlive"])
+        with mock.patch.object(config, "enabled_engines", return_value=("claude",)):
+            self.assertEqual(services.mcp_jobs(), {})
+
+    def test_first_start_generates_mcp_tokens_once(self):
+        sys.path.insert(0, str(ROOT))
+        from setup import container_defaults
+        store = {}
+        with mock.patch.object(config, "secret", side_effect=lambda k, d=None: store.get(k, d)), \
+                mock.patch.object(config, "set_secret", side_effect=lambda k, v: store.__setitem__(k, v)):
+            self.assertEqual(container_defaults.ensure_mcp_tokens(), ["mcp.token", "mcp.private_token"])
+            first = dict(store)
+            self.assertEqual(container_defaults.ensure_mcp_tokens(), [])
+        self.assertEqual(store, first)
+        self.assertNotEqual(store["mcp.token"], store["mcp.private_token"])
