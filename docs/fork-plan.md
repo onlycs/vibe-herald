@@ -111,8 +111,11 @@ Keep it current: tick items as they land on `main`, add commit hashes.
   0014 (telegram_* -> chat_*), notify/questions/red/study/obligations on cards,
   `herald chat` CLI, chat setup step, services jobs (`signal`, `chat`),
   Telegram + root bot removed.
-- Next: replace Telegram tests with chat tests and get pytest green; check.py;
-  docs (README, architecture, operations, questions); Decisions subsection.
+- Tests green (1086 passed): new tests/test_chat_{layer,transports,bridge}.py,
+  test_questions.py, test_notify_route.py; Telegram-only tests removed.
+  check.py holds (its "nothing personal" check fails only when HOME=/data).
+- Next: remaining Telegram mentions (watchdog, health, skills, extensions),
+  docs (README, architecture, operations, questions), Decisions subsection.
 
 ## Decisions
 
