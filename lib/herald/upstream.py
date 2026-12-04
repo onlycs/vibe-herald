@@ -41,6 +41,7 @@ to fast-forward again next time.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -87,7 +88,9 @@ def version() -> str:
 
 
 def current_commit() -> str:
-    return _git("rev-parse", "HEAD").stdout.strip()[:12]
+    # The container image has no .git; CI bakes the commit in instead.
+    return (_git("rev-parse", "HEAD").stdout.strip()
+            or os.environ.get("HERALD_COMMIT", ""))[:12]
 
 
 def _sort_key(tag: str) -> tuple:

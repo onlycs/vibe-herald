@@ -648,6 +648,17 @@ class Tasks(Base):
         self.assertEqual(self.actions()[0]["tier"], "green")
         self.assertTrue(out["id"].endswith("/"))
 
+    def test_a_calendar_is_created_only_on_request(self):
+        with mock.patch.dict(os.environ, {"HERALD_ACTOR": "collector:campus_calendar"}):
+            with self.assertRaises(PermissionError):
+                pimwrite.calendar_create(self.con, actor="c", name="UMD Campus Events",
+                                         user_request="x")
+        pimwrite.calendar_create(self.con, actor="s", name="UMD Campus Events",
+                                 user_request="make the campus events calendar")
+        self.assertEqual(self.dav.coll("UMD Campus Events").comps, ("VEVENT",))
+        self.assertEqual(pimwrite.calendar_id("UMD Campus Events"),
+                         fakepim.BASE + self.dav.coll("UMD Campus Events").path)
+
 
 # --------------------------------------------------------------------------
 # CardDAV

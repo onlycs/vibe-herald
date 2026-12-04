@@ -16,7 +16,7 @@ ledger, and the program stays general.
 | Layer | Use it when | Where it lives |
 |---|---|---|
 | Core | Most installs want it on day one, or other features build on it | the checkout |
-| Bundled extension | General, but optional or tied to one platform (iMessage, Cloudflare) | `extensions/` in the checkout, off by default |
+| Bundled extension | General, but optional or tied to one platform (iMessage, Cloudflare) | `extensions/` in the checkout, off by default (this fork turns canvas, umd, transit and purelymail on) |
 | Published extension | Tied to one service, region or institution (Canvas, a city's buses) | its own `herald-<name>` repository |
 | Personal extension | Only your accounts could use it | `$HERALD_HOME/extensions/`, unpublished |
 | Setting | A preference or a value, not code | `config.json` or `identity/constitution.md` |
@@ -40,8 +40,10 @@ $HERALD_HOME/extensions/<name>/
   snapshot.py              a section in the cycle brief
   lib/                     importable by its own code
   bin/                     its commands; each gets a launcher in ~/.local/bin
-  systemd/                 unit templates, installed with Herald's; {{ROOT}} is
-                           the checkout and {{HOME}} is $HERALD_HOME
+  systemd/                 unit templates, installed with Herald's on systemd
+                           only; {{ROOT}} is the checkout and {{HOME}} is
+                           $HERALD_HOME. Prefer `jobs` in the manifest, which
+                           every scheduler runs (below)
   skills/<name>/SKILL.md   symlinked where sessions load them
   hooks/hooks.json         shared hooks, synced into both CLIs' hook settings
   red.py                   red actions of its own, behind the same tap
@@ -98,6 +100,14 @@ Herald also ships a few of its own under `extensions/` in the checkout. Those
 are off until you turn them on, and enablement is stored in *your* config rather
 than in their manifest, so a `git pull` can never switch one on.
 
+This fork is a single-user install, so `config/defaults.json` (which
+config.json is merged over) sets `extensions.<name>.enabled` for canvas, umd,
+transit and purelymail, and `capabilities.<key>` for their capabilities. Your
+config.json still wins: `herald ext disable umd` writes `false` there. A
+bundled extension is never installed, so nothing writes its manifest's setting
+defaults or links its commands; `setup/container_defaults.py`, run by the
+container entrypoint at every start, does both (it is idempotent).
+
 ## The manifest
 
 ```json
@@ -150,6 +160,47 @@ in `lib/` that takes the remaining arguments as a list and returns an exit
 code. A name Herald already uses is never handed to an extension, and a name
 two extensions claim goes to neither. The bundled cloudflare extension's
 `herald cf` works this way.
+
+## Scheduled jobs
+
+Anything an extension needs run on a schedule, or kept running, that is not a
+collector goes in the manifest:
+
+```json
+"jobs": [
+  {"name": "campus_review", "command": "herald cycle campus_review",
+   "at": ["01:45", "07:45", "13:45", "19:45"]},
+  {"name": "keepalive", "command": "bin/tides keepalive", "every_minutes": 10},
+  {"name": "server", "command": ["bin/tides", "serve"], "keepalive": true}
+]
+```
+
+Each job has a `name` (lowercase letters, digits, `-`, `_`), a `command` (a
+string, split like a shell would, or a list), and exactly one of:
+
+| field | meaning |
+|---|---|
+| `every_minutes` | run again this many minutes after the last start |
+| `at` | `"HH:MM"` or a list of them, in the configured timezone |
+| `keepalive` | `true`: keep it running, restarting it when it exits |
+
+`herald ...` runs this checkout's `bin/herald`. A first word that is a path in
+the extension (`bin/tides`) is made absolute, and run with Herald's Python if
+it is a Python script, so a job never depends on the scheduler's `PATH`.
+
+Every scheduler runs the same declaration. `setup/services.py` adds each job
+of each enabled extension to the launchd table as `com.herald.ext.<extension>.<job>`;
+the container's `bin/herald-supervisor` runs that same table, so a job starts
+there with no install step, and logs to `logs/com.herald.ext.<extension>.<job>.log`.
+On systemd, `herald services install` writes `herald-ext-<extension>-<job>.service`
+and, for a scheduled one, a `.timer`, and `herald services enable` turns them on.
+`herald check` and `herald ext check` report a malformed entry, which is left
+out of the table rather than stopping the rest.
+
+A collector that only needs a period should not be a job: give it
+`CADENCE_MINUTES` and the shared collector timer runs it, with failure
+streaks and capability checks. A cycle on a timer (`herald cycle <name>`) is
+the usual job.
 
 ## A collector
 
@@ -259,7 +310,7 @@ herald ext enable tides
 ```
 
 `install` clones it into `$HERALD_HOME/extensions/`, prints what it would
-run (collectors, cycles, skills, units, hooks, red actions) and which settings
+run (collectors, cycles, skills, units, jobs, hooks, red actions) and which settings
 and secrets its manifest says are still unset, and leaves it **off**. A
 collector is live the moment its file exists, so without that the first run
 of somebody else's code would be the timer's, before anyone had read what it

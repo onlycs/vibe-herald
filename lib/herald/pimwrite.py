@@ -705,6 +705,28 @@ def tasklist_create(con, *, actor: str, title: str, user_request: str) -> dict:
     return {"id": url, "title": title}
 
 
+def calendar_create(con, *, actor: str, name: str, user_request: str) -> dict:
+    """Create an event calendar, only on an explicit conversational request.
+
+    Purelymail has no calendar screen of its own (calendars exist only through
+    CalDAV clients), so this is how one named in config comes to exist. Green,
+    like a new task list: an empty calendar changes nothing anyone sees.
+    """
+    request = _task_user_request(user_request)
+    name = name.strip()
+    if not name:
+        raise ValueError("a calendar needs a name")
+    if calendar_id(name):
+        raise ValueError(f"a calendar named {name!r} already exists")
+    home = _client().home("caldav")
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "calendar"
+    url = _collection_url(home) + f"herald-{slug}-{hashlib.sha1(name.encode()).hexdigest()[:6]}/"
+    _dav_mkcalendar(url, name, ("VEVENT",))
+    _log(con, actor, "green", "calendar.collection.create", name,
+         f"created calendar '{name[:60]}'. User request: {request}", f"calendar:{url}")
+    return {"id": url, "name": name}
+
+
 def _task_resource(list_url: str, task_id: str) -> str:
     if not task_id or "::" in task_id or "/" in task_id:
         raise ValueError("task_id must be the task's id within the named list")

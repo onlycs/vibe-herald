@@ -23,7 +23,7 @@
     "worker_memory_high": "2G",
     "worker_memory_max": "3G",
     "_comment": "Choose claude, codex, kiro, or a combination during setup. enabled lists the providers you use (null retains claude and codex for existing installs). default_engine is your choice for cycles, terminal sessions and new Telegram topics; null requires a choice. Model and effort null use the selected CLI defaults. No provider is preferred. Auto can switch before a turn; a mid-turn quota limit asks for a choice. engines.primary remains a compatibility alias for engines.claude.",
-    "default_engine": null,
+    "default_engine": "opencode",
     "_auto_comment": "Auto moves an unpinned Telegram topic before a turn if its provider is already at quota. A usage limit during a turn always pauses for a choice: switch to the other enabled engine default when fresh quota confirms capacity, continue after reset, or stop.",
     "_resume_comment": "Legacy setting retained for compatibility. New Telegram usage-limit failures always ask whether to switch, wait for reset, or stop. Existing queued continuations and explicit maintenance requests still run. New messages and /stop cancel pending choices and continuations; approvals never carry over.",
     "resume_after_limit": false,
@@ -45,7 +45,17 @@
     "_timeout_comment": "think_timeout_seconds is an absolute ceiling for a runaway loop, not a budget for how long real work may take. Set it to 0 for no absolute ceiling. The deadline that normally fires is think_idle_timeout_seconds: how long the engine may emit nothing at all before it counts as hung. Generous because one long tool call is silent while it runs.",
     "think_timeout_seconds": 7200,
     "think_idle_timeout_seconds": 900,
-    "enabled": null,
+    "enabled": ["opencode"],
+    "opencode": {
+      "_comment": "This fork's default engine: turns run through an OpenCode server's HTTP API (lib/herald/opencode.py). Environment variables override each value: HERALD_OPENCODE_URL, HERALD_OPENCODE_USER, OPENCODE_SERVER_PASSWORD (secret), HERALD_OPENCODE_LOCATION, HERALD_OPENCODE_MODEL, HERALD_MCP_URL. model is provider/model; effort maps onto the provider's variants. location is the directory on the OpenCode server where Herald's sessions live. mcp_url is where the OpenCode server reaches bin/herald-mcp, Herald's tools. providers limits /models to these provider ids.",
+      "url": null,
+      "user": "opencode",
+      "model": null,
+      "effort": null,
+      "location": null,
+      "mcp_url": null,
+      "providers": ["claude-agent"]
+    },
     "claude": {
       "cmd": "claude",
       "accounts": {
@@ -101,7 +111,25 @@
       "ignored": "Listed in calendars.ignore. The user has said it is not relevant to them: never surface it, never act on it, never treat it as evidence of anything. Outranks roles."
     }
   },
-  "capabilities": {},
+  "capabilities": {
+    "_comment": "vibe-herald is one person's install, so the bundled extensions' capabilities start on. A capability still reports itself off until its secrets and settings exist (`herald status`); set one to false in config.json to switch it off.",
+    "_pim_comment": "mail, calendar and contacts are the core account (herald setup --step mail). collectors/mail.py replaces the purelymail extension's mailbox reader, whose capability also needs the setting purelymail.address: leave that unset so mail is read once.",
+    "mail": true,
+    "calendar": true,
+    "contacts": true,
+    "canvas_api": true,
+    "campus_events": true,
+    "mail_events": true,
+    "wmata": true,
+    "purelymail": true
+  },
+  "extensions": {
+    "_comment": "Bundled extensions this install runs. Upstream Herald ships every bundled extension off and leaves enablement to config.json; this fork is a single-user install, so these are on by default, and `herald ext disable <name>` (extensions.<name>.enabled false in config.json) still wins. setup/container_defaults.py writes their setting defaults and links their commands and skills.",
+    "canvas": {"enabled": true},
+    "umd": {"enabled": true},
+    "transit": {"enabled": true},
+    "purelymail": {"enabled": true}
+  },
   "mail": {
     "_comment": "The mailbox, over IMAP (reading, drafts, labels as keywords, folders) and SMTP (sending, red only). Purelymail's documented servers by default; the login is secrets purelymail.username (the full address) and purelymail.password (an app password). smtp_security is ssl (port 465) or starttls (587); empty picks by port. folders: the folders the mail collector reads, by name or special use (\\Sent, \\Archive), or \"*\" for every folder but Trash, Junk and Drafts. addresses: other addresses that are you.",
     "imap_host": "imap.purelymail.com",

@@ -4,7 +4,7 @@ from __future__ import annotations
 from herald import config
 from .engine import DONE, TODO, Field, Outcome, Prompt, State, Step
 
-CHOICES = {"Claude only": ["claude"], "Codex only": ["codex"], "Both": ["claude", "codex"], "Kiro only": ["kiro"], "Claude and Kiro": ["claude", "kiro"], "Codex and Kiro": ["codex", "kiro"], "All three": ["claude", "codex", "kiro"]}
+CHOICES = {"OpenCode server": ["opencode"], "Claude only": ["claude"], "Codex only": ["codex"], "Both": ["claude", "codex"], "Kiro only": ["kiro"], "Claude and Kiro": ["claude", "kiro"], "Codex and Kiro": ["codex", "kiro"], "All three": ["claude", "codex", "kiro"]}
 
 
 def status(state: State) -> tuple[str, str]:
@@ -20,14 +20,14 @@ def prompt(state: State) -> Prompt:
     enabled = config.get("engines.enabled")
     current = next((label for label, names in CHOICES.items() if enabled == names), "Choose providers")
     return Prompt(title="Your model providers",
-        blurb="Herald runs the first-party CLI on your subscription. Choose Claude "
-              "only, Codex, Kiro, or a combination. Each supports Telegram, terminal "
-              "conversations and scheduled jobs. The next page checks only the "
-              "providers you choose and gives the install and sign-in commands.",
+        blurb="This fork runs turns through an OpenCode server (the default; set "
+              "HERALD_OPENCODE_URL and OPENCODE_SERVER_PASSWORD). The first-party Claude, "
+              "Codex and Kiro CLIs still work if installed. The next page checks only the "
+              "providers you choose.",
         fields=[Field(key="providers", label="Providers", type="choice", required=True,
                       choices=["Choose providers", *CHOICES], default=current),
                 Field(key="default_engine", label="Default provider (when using multiple providers)", type="choice",
-                      choices=["Choose if using both", "claude", "codex", "kiro"],
+                      choices=["Choose if using both", "opencode", "claude", "codex", "kiro"],
                       default=config.get("engines.default_engine") or "Choose if using both",
                       help="Used for scheduled jobs, the terminal and new Telegram topics."),
                 Field(key="auto", label="Keep going when one provider hits a limit (recommended when using multiple providers)",

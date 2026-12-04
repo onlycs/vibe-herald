@@ -109,9 +109,28 @@ def load() -> dict:
             user = copy.deepcopy(user)
             user["engines"]["claude"] = _merge(
                 engine_overrides["primary"], engine_overrides.get("claude", {}))
-        _cache = _merge(base, user)
+        _cache = _merge(_merge(base, user), _overlay("HERALD_CONFIG_OVERLAY"))
         _cache["engines"]["primary"] = copy.deepcopy(_cache["engines"]["claude"])
     return _cache
+
+
+def _overlay(env: str) -> dict:
+    """A JSON file named by `env`, merged over the user's own file.
+
+    For a deployment that keeps settings outside the volume: Kubernetes mounts
+    a ConfigMap at HERALD_CONFIG_OVERLAY and a Secret at HERALD_SECRETS_OVERLAY,
+    and those values win over config.json and secrets.json. A value set there
+    cannot be changed from inside Herald (a `herald config set` is shadowed),
+    which is the point for things like the owner's identity. A missing or
+    unreadable file is no overlay."""
+    path = os.environ.get(env)
+    if not path:
+        return {}
+    try:
+        value = json.loads(pathlib.Path(path).expanduser().read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def reload() -> dict:
@@ -130,7 +149,8 @@ def secrets() -> dict:
     """
     global _secrets
     if _secrets is None:
-        _secrets = json.loads(SECRETS_PATH.read_text()) if SECRETS_PATH.exists() else {}
+        own = json.loads(SECRETS_PATH.read_text()) if SECRETS_PATH.exists() else {}
+        _secrets = _merge(own, _overlay("HERALD_SECRETS_OVERLAY"))
     return _secrets
 
 
@@ -329,7 +349,7 @@ def agent_env() -> dict:
     return env
 
 
-ENGINE_NAMES = ("claude", "codex", "kiro")
+ENGINE_NAMES = ("opencode", "claude", "codex", "kiro")
 
 
 def enabled_engines() -> tuple[str, ...]:

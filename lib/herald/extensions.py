@@ -16,7 +16,8 @@ So they moved out, into the same private directory as the ledger:
       cycles/*.py              runnable by `herald cycle`
       lib/                     importable by its own code
       bin/                     its commands; each gets a launcher in ~/.local/bin
-      systemd/                 units, installed with the built-in ones
+      systemd/                 units, installed with the built-in ones (systemd
+                               only; the manifest's `jobs` run everywhere)
       skills/                  symlinked where sessions will load them
       hooks/hooks.json         hooks, merged into .claude/settings.json and .codex/hooks.json
       red.py                   red actions of its own, carried out only by lib/herald/red.py
@@ -138,6 +139,50 @@ class Extension:
             return {}
         return json.loads(json.dumps(raw).replace("{extension}", str(self.path)))
 
+
+    def jobs(self) -> list[dict]:
+        """Its scheduled or kept-alive commands, from the manifest's `jobs`.
+
+        Each is `{"name", "command", "argv", "every_minutes" | "at" |
+        "keepalive"}`, with `argv` resolved (see `job_argv`) and `at` always a
+        list of "HH:MM". A malformed entry is left out here and reported by
+        `job_problems`, so one bad line never stops the rest of the table.
+        """
+        out = []
+        for job in self.manifest.get("jobs") or []:
+            if _job_problem(job):
+                continue
+            at = job.get("at")
+            out.append({**job, "at": [at] if isinstance(at, str) else list(at or []),
+                        "argv": self.job_argv(job["command"])})
+        return out
+
+    def job_argv(self, command) -> list[str]:
+        """A job's command as an argument list.
+
+        `herald ...` runs this checkout's `bin/herald`. A first word that is a
+        path inside the extension (`bin/herald-canvas`, `tools/x.py`) is made
+        absolute, and run with Herald's Python when it is a Python script, so
+        no job depends on what is on the scheduler's PATH. Anything else is
+        left as given.
+        """
+        import shlex  # noqa: PLC0415
+        argv = shlex.split(command) if isinstance(command, str) else [str(a) for a in command]
+        if not argv:
+            return argv
+        if argv[0] == "herald":
+            return [str(config.ROOT / "bin" / "herald"), *argv[1:]]
+        local = (self.path / argv[0]).resolve()
+        if not pathlib.Path(argv[0]).is_absolute() and local.is_file() \
+                and local.is_relative_to(self.path.resolve()):
+            try:
+                first = local.read_text(errors="replace").splitlines()[0]
+            except (OSError, IndexError):
+                first = ""
+            if local.suffix == ".py" or "python" in first:
+                return [config.python(), str(local), *argv[1:]]
+            return [str(local), *argv[1:]]
+        return argv
 
     def own_repo(self) -> bool:
         """Whether this directory is a git repository of its own, rather than
@@ -285,6 +330,72 @@ def cycles() -> dict[str, tuple[pathlib.Path, Extension]]:
         for name, path in ext.cycles().items():
             out[name] = (path, ext)
     return out
+
+
+# --------------------------------------------------------------------------
+# Jobs: what an extension needs run on a schedule, or kept running.
+#
+#     "jobs": [{"name": "campus_review", "command": "herald cycle campus_review",
+#               "at": ["07:45", "19:45"]},
+#              {"name": "keepalive", "command": "bin/tool keepalive",
+#               "every_minutes": 10},
+#              {"name": "server", "command": "bin/tool serve", "keepalive": true}]
+#
+# Before this an extension shipped systemd unit templates, which a container
+# (no systemd) and a Mac (launchd) never ran. A job is declared once and each
+# scheduler builds its own form of it: setup/services.py turns it into a
+# launchd plist, the container supervisor's table entry (which is the launchd
+# table), or a generated systemd service and timer. A collector that only
+# needs a period should set CADENCE_MINUTES and use the shared collector timer
+# instead; a job is for anything else.
+
+JOB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _job_problem(job) -> str | None:
+    """Why one `jobs` entry cannot be scheduled, or None."""
+    if not isinstance(job, dict):
+        return "a job must be an object"
+    name = job.get("name")
+    if not isinstance(name, str) or not JOB_NAME_RE.match(name):
+        return f"job name {name!r} must be lowercase letters, digits, - or _"
+    command = job.get("command")
+    if not command or not isinstance(command, (str, list)):
+        return f"job {name} has no command"
+    schedules = [k for k in ("every_minutes", "at", "keepalive") if job.get(k)]
+    if len(schedules) != 1:
+        return f"job {name} needs exactly one of every_minutes, at or keepalive"
+    if "every_minutes" in schedules:
+        every = job["every_minutes"]
+        if not isinstance(every, int) or isinstance(every, bool) or every < 1:
+            return f"job {name}: every_minutes must be a whole number of minutes"
+    if "at" in schedules:
+        at = job["at"]
+        times = [at] if isinstance(at, str) else at
+        if not isinstance(times, list) or not all(isinstance(t, str) and _HHMM.match(t)
+                                                  for t in times):
+            return f"job {name}: at must be \"HH:MM\" or a list of them"
+    return None
+
+
+def job_problems(ext: "Extension") -> list[str]:
+    """Every malformed entry in an extension's `jobs`, for check and ext check."""
+    jobs = ext.manifest.get("jobs")
+    if jobs is None:
+        return []
+    if not isinstance(jobs, list):
+        return ["`jobs` must be a list"]
+    out = [p for p in (_job_problem(j) for j in jobs) if p]
+    names = [j.get("name") for j in jobs if isinstance(j, dict)]
+    out += [f"job {n} is declared twice" for n in sorted({n for n in names
+                                                          if names.count(n) > 1})]
+    return out
+
+
+def jobs() -> list[tuple["Extension", dict]]:
+    """(extension, job) for every job of every enabled extension."""
+    return [(ext, job) for ext in enabled() for job in ext.jobs()]
 
 
 def lib_paths() -> list[str]:
@@ -751,6 +862,7 @@ def publish_problems(name: str) -> tuple[list[str], list[str]]:
                             f"user would be asked for a bare key")
     if not (ext.path / "README.md").exists():
         problems.append("no README.md: someone installing it has nothing to read first")
+    problems += job_problems(ext)
     if ext.own_repo():
         files = _git(ext.path, "ls-files").stdout.split()
         urls = leaks.remote_urls(ext.path)

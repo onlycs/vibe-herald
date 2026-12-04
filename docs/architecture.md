@@ -35,20 +35,36 @@ path references and every prompt that mentions one.
 `lib/herald/config.py` resolves both, and `herald check` fails if anything
 personal is tracked in the program's repository.
 
-## The one rule that cannot be broken
+## Models are reached through an OpenCode server (this fork)
 
-**Herald orchestrates processes, never inference.** It runs the official
-`claude` or `codex` CLI as a subprocess and never calls a model HTTP API.
+Upstream Herald's one unbreakable rule was **"Herald orchestrates processes,
+never inference"**: it ran the official `claude` or `codex` CLI as a
+subprocess and never called a model over HTTP, because subscription logins
+are authorized only inside the vendors' first-party tools.
 
-Subscription authentication stays inside the vendor's first-party CLI.
-Herald uses Claude Code or the Codex CLI on the user's existing subscription,
-with the same provider selected for the entire run. `lib/herald/think.py` is the only module
-that launches an engine, and it must stay that way.
+vibe-herald drops that rule on purpose. It runs in a container in a homelab
+cluster beside an OpenCode server, and that server already holds the provider
+login (Claude through its `claude-agent` provider, which drives the official
+agent harness on the subscription). Running a second CLI with a second login
+inside Herald's container would duplicate the login, the updates and the
+quota for no gain. So the default engine, `opencode`, is an HTTP client of
+the OpenCode server's v2 API, and Herald holds no model credentials at all,
+only the OpenCode server's basic-auth password.
 
-It follows that `--bare` is never used, because bare mode does not read the
-subscription login. `config.agent_env()` also strips both vendors' API keys before
-every launch, because an API key exported anywhere would silently move Herald
-onto metered billing while appearing to work perfectly.
+What survives of the old rule:
+
+- `lib/herald/think.py` is still the only module that starts a model turn,
+  and `tools/check.py` still holds everything else to that. `lib/herald/opencode.py`
+  is the HTTP client; outside think.py it is used only for things that run
+  no inference (listing models, registering the MCP server, deleting a
+  private session).
+- `config.agent_env()` still strips vendor API keys from every process Herald
+  starts.
+- The `claude`, `codex` and `kiro` engines remain and still work if their
+  CLIs are installed and enabled (`engines.enabled`); they are not in the
+  image and not enabled by default.
+
+See "The OpenCode engine" below for how a turn works.
 
 ## The layers
 
@@ -78,7 +94,7 @@ L0  substrate    Linux (systemd user units) or macOS (launchd) · a private
 
 ## The five principles
 
-**1. Processes, not SDKs.** Described above.
+**1. One door to the model.** Described above: think.py, through the OpenCode server.
 
 **2. Python collects, the selected model judges.** Ingestion runs on a timer and must cost
 nothing. Judgment happens once per cycle, batched. Never spend a token on work a
@@ -399,6 +415,84 @@ queues an explicitly chosen continuation. New messages and `/stop` cancel it;
 old or repeated taps cannot revive newer work. Both the choice and the queue
 live in the topic's saved cursor. The interrupted session, including a failed
 first turn, remains available for resuming or a transcript handoff.
+
+## The OpenCode engine
+
+`think._run_opencode` runs one turn:
+
+1. **Herald's tools are registered with the server.** A session's model loop
+   runs on the OpenCode server, in another pod, on that server's filesystem,
+   where none of Herald's files are. So Herald serves its own tools over MCP:
+   `bin/herald-mcp` (`lib/herald/mcpserver.py`, port 8790, bearer token)
+   exposes `shell`, `read`, `write`, `edit`, `glob` and `grep`, all running in
+   Herald's checkout as Herald's user. Before each turn (at most every five
+   minutes) `opencode.ensure_mcp` registers it with
+   `PUT /api/experimental/mcp/herald` **at Herald's own location** on the
+   OpenCode server (`engines.opencode.location`, default `/data/herald`), so
+   no other OpenCode session sees it. A runtime registration does not survive
+   an OpenCode restart, which is why it is repeated rather than done once.
+2. **The session is locked to those tools.** It is created at that location
+   with a permission ruleset that denies everything and then allows only
+   `herald_*`, `webfetch` and `websearch`. The server's built-in shell and
+   file tools would act on the OpenCode server's disk.
+3. **The rules travel as an instruction entry.** Claude Code read `CLAUDE.md`
+   from its working directory; the OpenCode server cannot see Herald's. The
+   generated constitution, an index of skills (name, description, path, read
+   with `herald_read`) and the caller's system text are attached as one
+   durable instruction entry, `herald`.
+4. **Events stream from `/api/event`.** Text, reasoning, tool calls and
+   steps become the same `Progress` kinds the CLI engines produce, and the
+   same `runs`/`run_phases` timings (startup, model, tool). The session id is
+   reported as soon as the session exists, so the bridge can checkpoint it.
+5. **Steering and stop.** `think.steer()` posts the message with
+   `delivery: "steer"`, which lands before the agent's next model call. A
+   steer that arrives after the agent finished starts another execution and
+   the turn waits for it. `think.cancel()` posts `/interrupt`; OpenCode sends
+   the MCP server `notifications/cancelled`, which kills the running command.
+6. **The reply** is read from the session's messages: the last assistant
+   message's text, with tokens, cost, context size and the provider's
+   rate-limit status summed over the turn.
+7. **Cycles' structured output.** OpenCode has no response-schema option, so
+   the schema goes at the end of the prompt, the reply is parsed as JSON, and
+   one repair turn is sent if it does not parse.
+
+**Effort** maps onto the provider's variants (`low`, `medium`, `high`,
+`xhigh`, `max`; `ultra` is `max`). **Models** are `provider/model`
+(`claude-agent/opus` by default); `/models` lists `GET /api/model` filtered to
+`engines.opencode.providers`.
+
+### What the hooks became
+
+The guard and the prose check were Claude Code hooks. Neither runs on the
+OpenCode server, so each moved into Herald:
+
+- **The guard runs inside the MCP server.** Every tool call arrives at
+  `herald-mcp`, which calls `tools/guard.py`'s `decide_google` (the PIM
+  tiers) and `decide_safety` (lib/herald/safety.py) in-process before running
+  it, file tools included. This is stronger than the hook: a session cannot
+  unregister it. It still fails open on an internal error and logs blocks to
+  `ledger/raw/guard.log`. **Gap:** `webfetch` and `websearch` run on the
+  OpenCode server and are not seen by the egress rule. They only GET public
+  URLs, but a URL can carry data in its query string.
+- **The prose check runs after the turn.** The engine lints the final reply
+  with `tools/prose_hook.py`'s `decide()`; a flagged reply goes back into the
+  same session once with the list, the draft is retracted from the progress
+  stream, and the rewrite is returned. Same cost and same log as the hook.
+- **Extension hooks** (`hooks/hooks.json`) are Claude/Codex hook settings and
+  do not run on the opencode engine. Nothing bundled depends on one.
+
+### Private sessions
+
+`/mcp-private`, with its own token, serves only `shell`, `read`, `glob` and
+`grep`, and runs commands with `HERALD_PRIVATE=1` so every door refuses and
+`facts.db` opens read-only. The shell uses bubblewrap with the filesystem
+read-only when user namespaces work; in an unprivileged pod they usually do
+not, and then it accepts only commands built from a list of read-only programs
+with no output redirection, failing closed. The transcript lives on the
+OpenCode server, not in RAM here; the scratch directory records the session
+ids and `private.destroy` deletes them from the server when the private
+conversation ends. That is weaker than upstream's guarantee (the server kept
+the text until then, in its own database) and is documented as such.
 
 ## Topics and sessions
 

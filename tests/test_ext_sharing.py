@@ -167,12 +167,14 @@ class Sharing(unittest.TestCase):
         self.ext.install(str(src), enable=True)
         report = {"commands_linked": [], "commands_removed": [], "commands_skipped": []}
         self.ext._link_commands(report)
-        self.assertEqual(report["commands_linked"], ["herald-demo"])
+        # Bundled extensions this install enables by default (config/defaults.json)
+        # get launchers too; only the demo one is this test's business.
+        self.assertIn("herald-demo", report["commands_linked"])
         self.assertIn(self.ext.LAUNCHER_MARKER, (bindir / "herald-demo").read_text())
         self.ext.set_enabled("demo", False)
         report = {"commands_linked": [], "commands_removed": [], "commands_skipped": []}
         self.ext._link_commands(report)
-        self.assertEqual(report["commands_removed"], ["herald-demo"])
+        self.assertIn("herald-demo", report["commands_removed"])
         self.assertTrue((bindir / "herald-mine").exists())
 
     def test_publish_check_wants_setup_questions(self):

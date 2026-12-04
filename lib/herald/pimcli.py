@@ -1,4 +1,4 @@
-"""`herald mail`, `herald task` and `herald contact`: the door, as commands.
+"""`herald mail`, `herald task`, `herald calendar` and `herald contact`: the door, as commands.
 
 Sessions reach the user's mailbox, task lists and address book through these,
 the way they reach calendars through `herald amber`. Every write goes through
@@ -187,6 +187,22 @@ def cmd_task(args) -> int:
     return 0
 
 
+def cmd_calendar(args) -> int:
+    from herald import db, pimwrite  # noqa: PLC0415
+    try:
+        if args.op == "list":
+            _out([{"name": c.name, "id": c.url, "components": list(c.components)}
+                  for c in pimwrite.calendars(("VEVENT", "VTODO"))])
+            return 0
+        with db.session() as con:
+            _out(pimwrite.calendar_create(con, actor=_actor(args), name=args.name,
+                                          user_request=args.said))
+    except (ValueError, LookupError, PermissionError, RuntimeError) as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 # --------------------------------------------------------------------------
 # contact
 # --------------------------------------------------------------------------
@@ -208,7 +224,7 @@ def cmd_contact(args) -> int:
 
 
 def register(sub) -> None:
-    """Add `mail`, `task` and `contact` to bin/herald's subcommands."""
+    """Add `mail`, `task`, `calendar` and `contact` to bin/herald's subcommands."""
     who = argparse.ArgumentParser(add_help=False)
     who.add_argument("--actor", default=None,
                      help="who is acting, for the audit row (default: $HERALD_ACTOR, else session)")
@@ -270,6 +286,15 @@ def register(sub) -> None:
     lc.add_argument("--title", required=True)
     lc.add_argument("--said", required=True, help="the user's own words asking for it")
     t.set_defaults(fn=cmd_task)
+
+    k = sub.add_parser("calendar", help="calendars: list, or create one when asked "
+                                        "(events themselves are `herald amber`)")
+    ks = k.add_subparsers(dest="op", required=True)
+    ks.add_parser("list", help="read: every calendar and task list")
+    kc = ks.add_parser("create", parents=[who], help="green: a new event calendar, only when asked")
+    kc.add_argument("name")
+    kc.add_argument("--said", required=True, help="the user's own words asking for it")
+    k.set_defaults(fn=cmd_calendar)
 
     c = sub.add_parser("contact", help="contacts: add a home address (logged)")
     cs = c.add_subparsers(dest="op", required=True)

@@ -387,7 +387,7 @@ class FakeDAV(BaseAdapter):
         if method == "MKCALENDAR":
             self.add(Coll(path if path.endswith("/") else path + "/",
                           re.search(r"<D:displayname>(.*?)</D:displayname>", body.decode()).group(1),
-                          "cal", ("VTODO",)))
+                          "cal", tuple(re.findall(r"comp name='(\w+)'", body.decode()))))
             return 201, {}, b""
         return 405, {}, b""
 

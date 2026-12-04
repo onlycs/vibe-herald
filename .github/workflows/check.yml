@@ -30,7 +30,11 @@ jobs:
       - name: Tests
         env:
           HERALD_HOME: ${{ runner.temp }}/herald-home
-        run: ./venv/bin/python -m unittest discover -s tests
+        # pytest, not unittest: tests/conftest.py gives the suite its own
+        # HERALD_HOME with upstream's engine settings (see that file).
+        run: |
+          ./venv/bin/pip install --quiet pytest
+          ./venv/bin/python -m pytest -q -p no:cacheprovider tests
 
       - name: Bundled extension tests
         # These ship to everyone, so they are tested whether or not any given

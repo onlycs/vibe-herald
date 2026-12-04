@@ -1,6 +1,10 @@
-# The image holds no part of the program: the container clones a release into
-# its volume on first start, so that `herald update` works as it does anywhere.
-# The build needs two files and nothing else, least of all a ledger.
-*
-!install.sh
-!docker/entrypoint.sh
+# The image holds the program, never a person. Keep the build context to the
+# checkout's tracked files.
+.git
+venv
+**/__pycache__
+**/*.pyc
+ledger
+config/herald.json
+config/secrets.json
+.claude/settings.local.json

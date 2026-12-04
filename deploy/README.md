@@ -1,0 +1,177 @@
+# Deploying vibe-herald
+
+Everything a Kubernetes manifest for this image needs. The manifests live in
+another repository; this file is their reference. Target: the homelab k3s
+cluster, namespace `assistant`, beside the OpenCode server
+(`opencode.assistant.svc.cluster.local`, port 80).
+
+## Image
+
+`ghcr.io/onlycs/vibe-herald:main` (moving) and `ghcr.io/onlycs/vibe-herald:<commit sha>`
+(pinned), built by `.github/workflows/image.yml` on every push to `main`
+after the tests pass. `linux/amd64` only (signal-cli's native build is amd64).
+
+If the package is private, the cluster needs an image pull secret for
+`ghcr.io` (a GitHub token with `read:packages`).
+
+Runs as uid/gid 1000 (`herald`), entrypoint `tini -- /opt/herald/docker/entrypoint.sh`,
+which runs `setup/container_defaults.py` and then `bin/herald-supervisor`.
+
+## Workload shape
+
+- **One replica, `Recreate` strategy** (or a StatefulSet). Two copies would
+  share one SQLite ledger and one Signal account; Signal in particular breaks
+  if two clients run the same account at once.
+- `securityContext`: `runAsUser: 1000`, `runAsGroup: 1000`, `fsGroup: 1000`,
+  `allowPrivilegeEscalation: false`, capabilities drop `ALL`. A writable root
+  filesystem is needed (`/opt/herald` is written at run time: the `ledger`
+  symlink, generated `CLAUDE.md`, skill links).
+- Resources: 512Mi request / 2Gi limit is a reasonable start. Collectors and
+  the chat bridge are light; model work happens on the OpenCode server.
+- Healthcheck: the image's `HEALTHCHECK` is `bin/herald-supervisor --healthy`.
+  As a Kubernetes liveness probe: `exec: ["/opt/herald/venv/bin/python",
+  "/opt/herald/bin/herald-supervisor", "--healthy"]`, `periodSeconds: 60`,
+  `timeoutSeconds: 30`, `initialDelaySeconds: 300`, `failureThreshold: 3`.
+  A readiness probe can be `httpGet: {path: /healthz, port: 8790}` (Herald's
+  MCP server).
+
+## Volume
+
+One PersistentVolumeClaim, `ReadWriteOnce`, mounted at **`/home/herald`**.
+5Gi is plenty to start (the ledger, mail cache and signal-cli's store).
+
+| path | what |
+|---|---|
+| `/home/herald/.herald` | `HERALD_HOME`: `config.json`, `secrets.json`, `ledger/` (facts.db, journal, state), `extensions/`, logs |
+| `/home/herald/.herald/signal-cli` | signal-cli's account data (`signal.data_dir`); keys and session state for `theangadbot.01` |
+| `/home/herald/.local/bin` | launchers for bundled extension commands (on PATH) |
+
+Back up the PVC; it is the whole person. The program is in the image.
+
+## Ports
+
+| port | what | expose |
+|---|---|---|
+| 8790 | `bin/herald-mcp`, Herald's tools for OpenCode sessions (`/mcp`, `/mcp-private`, `/healthz`) | ClusterIP Service `herald` in `assistant`; the OpenCode pod must reach it. Nothing outside the cluster should. A NetworkPolicy allowing only the OpenCode pod is recommended: the endpoint is a shell, protected by a bearer token. |
+| 8799 | setup page (`herald setup --web`, only while it runs) | not exposed; use `kubectl port-forward` |
+| 8080 | signal-cli JSON-RPC daemon, bound to 127.0.0.1 inside the pod | never |
+
+With the Service named `herald` the default `HERALD_MCP_URL`
+(`http://herald.assistant.svc.cluster.local:8790/mcp`) is already right.
+
+## Environment variables
+
+| variable | required | default | what |
+|---|---|---|---|
+| `OPENCODE_SERVER_PASSWORD` | **yes** (Secret) | | basic-auth password of the OpenCode server (user `opencode`) |
+| `HERALD_OPENCODE_URL` | no | `http://opencode.assistant.svc.cluster.local` | OpenCode server base URL |
+| `HERALD_OPENCODE_USER` | no | `opencode` | basic-auth user |
+| `HERALD_OPENCODE_MODEL` | no | `claude-agent/opus` | default model, `provider/model` |
+| `HERALD_OPENCODE_LOCATION` | no | `/data/herald` | directory on the OpenCode server's filesystem where Herald's sessions live (created by OpenCode; holds nothing of Herald's) |
+| `HERALD_MCP_URL` | no | `http://herald.assistant.svc.cluster.local:8790/mcp` | how the OpenCode server reaches this pod's MCP server |
+| `HERALD_MCP_TOKEN`, `HERALD_MCP_PRIVATE_TOKEN` | no | generated on first start into `secrets.json` | bearer tokens for `/mcp` and `/mcp-private`. Herald serves and registers them itself, so leave unset unless you want them in a Secret |
+| `HERALD_MCP_PORT`, `HERALD_MCP_HOST` | no | `8790`, `0.0.0.0` | MCP listener |
+| `HERALD_SIGNAL_ACCOUNT` | no | config `signal.account` | the account signal-cli is registered under (the bot's ACI, or its number) |
+| `HERALD_MATRIX_ACCESS_TOKEN` | no | secret `matrix.access_token` | Matrix bot token |
+| `HERALD_CONFIG_OVERLAY` | recommended | | path of a JSON file (mount a ConfigMap) merged **over** `config.json` |
+| `HERALD_SECRETS_OVERLAY` | recommended | | path of a JSON file (mount a Secret) merged **over** `secrets.json` |
+| `HERALD_AUTOSTART` | no | `1` | `0` keeps the supervisor idle until `herald services enable` (e.g. to finish the setup interview first) |
+| `TZ` | no | | the container clock; Herald's own schedule uses config `timezone` |
+
+Set in the image, do not override: `HOME=/home/herald`,
+`HERALD_HOME=/home/herald/.herald`, `HERALD_ROOT=/opt/herald`,
+`HERALD_CONTAINER=1`, `PATH`.
+
+## Config overlay (ConfigMap)
+
+Mount at e.g. `/etc/herald/config.json` and set
+`HERALD_CONFIG_OVERLAY=/etc/herald/config.json`. Values here win over
+anything Herald writes to its own config, so keep it to what should not drift:
+
+```json
+{
+  "timezone": "America/New_York",
+  "signal": {
+    "account": "<bot ACI or number, as registered with signal-cli>",
+    "owner": "<Angad's Signal ACI (UUID) or phone number>"
+  },
+  "matrix": {
+    "homeserver": "https://matrix.example.org",
+    "user_id": "@herald:example.org",
+    "owner": "@angad:example.org"
+  },
+  "chat": {"primary": "signal", "transports": ["signal", "matrix"]},
+  "canvas": {"base_url": "https://umd.instructure.com"},
+  "umd": {"contact_email": "<address UMD feeds may contact>"}
+}
+```
+
+## Secrets overlay (Secret)
+
+Mount at e.g. `/etc/herald-secrets/secrets.json`, set
+`HERALD_SECRETS_OVERLAY` to it. Mode 0400 is fine (uid 1000 must read it).
+
+```json
+{
+  "purelymail": {"username": "<full address>", "password": "<Purelymail app password>"},
+  "matrix": {"access_token": "<bot access token>"},
+  "canvas": {"token": "<ELMS personal access token>"},
+  "transit": {"wmata_api_key": "<developer.wmata.com key>"}
+}
+```
+
+Secrets Herald generates or collects itself and keeps in the volume's
+`secrets.json`: `mcp.token`, `mcp.private_token`, anything a session collects
+with `herald secret request`.
+
+## What each surface needs
+
+**OpenCode.** Only `OPENCODE_SERVER_PASSWORD` (plus the URL if not the
+default). The OpenCode server needs nothing installed for Herald: Herald
+registers its MCP server at its own location on each turn. The OpenCode pod
+must be able to open TCP to `herald:8790`.
+
+**Signal (primary).** signal-cli runs inside this container as the
+supervisor's `signal` job (`signal-cli --config $HERALD_HOME/signal-cli -a
+<account> daemon --http 127.0.0.1:8080`). The bot account (`theangadbot.01`)
+is registered once at deploy time, headless, into the volume:
+
+```bash
+kubectl -n assistant exec -it deploy/herald -- \
+  signal-cli --config /home/herald/.herald/signal-cli -a <ACI> register --recovery-key ...
+```
+
+Then set `signal.account` and `signal.owner`, and restart the pod (or wait
+for the supervisor to start the job).
+
+**Matrix (fallback).** Homeserver URL, bot MXID, owner MXID, bot access token.
+Rooms must be unencrypted (E2EE is not implemented).
+
+**Mail, calendar, tasks, contacts (Purelymail).** `purelymail.username` and
+`purelymail.password` (an app password). Defaults: IMAP
+`imap.purelymail.com:993`, SMTP `smtp.purelymail.com:465`, DAV discovery from
+`https://purelymail.com` (`/.well-known/caldav`, `/.well-known/carddav`);
+override under `mail.*` and `dav.*`.
+
+**Extensions** (bundled, on by default): canvas needs `canvas.token`; transit
+needs `transit.wmata_api_key`; umd needs `umd.contact_email` and a CalDAV
+calendar named "UMD Campus Events" (`calendars.write.campus_event`).
+
+## First start
+
+1. Apply the PVC, Secret(s), ConfigMap, Deployment and Service.
+2. The entrypoint creates `HERALD_HOME`, generates the MCP tokens, sets
+   `mode: fork` (updates come from new images, never `git` in the pod),
+   applies extension defaults and switches the supervisor on.
+3. Register signal-cli (above).
+4. Optionally run the setup interview, which writes who Angad is into the
+   ledger: `kubectl -n assistant port-forward deploy/herald 8799` and
+   `kubectl -n assistant exec -it deploy/herald -- herald setup --web`.
+5. `kubectl -n assistant exec deploy/herald -- herald doctor` lists anything
+   still missing.
+
+## Updating
+
+Push to `main`; CI builds `:main` and `:<sha>`. Roll the Deployment (or pin
+the sha). Changes Herald makes to its own program inside the pod (fork mode)
+are lost on the next image unless they were pushed to the repository.

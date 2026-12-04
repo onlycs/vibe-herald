@@ -15,6 +15,16 @@
 
 ---
 
+> **This is vibe-herald**, a single-user fork of [Herald](https://github.com/benmross/herald)
+> that runs as a container in a homelab cluster. Turns go through an
+> [OpenCode](https://opencode.ai) server's HTTP API instead of a local CLI,
+> Signal is the chat surface with Matrix as a fallback, and mail, calendar,
+> tasks and contacts live on Purelymail over IMAP/SMTP/CalDAV/CardDAV. The
+> canvas, umd and transit extensions are bundled and on. Deployment:
+> [`deploy/README.md`](deploy/README.md). Work in progress:
+> [`docs/fork-plan.md`](docs/fork-plan.md). The rest of this README is
+> upstream's and describes upstream Herald.
+
 Herald reads your accounts, writes what it learns into a ledger on your disk,
 and works for you around the clock. You talk to it on Telegram, from your phone
 or your computer, and that is where it tells you things.
@@ -100,14 +110,23 @@ text from mail and web pages is kept from acting as instructions.
 
 ## Extensions
 
-Send your Herald a repository URL and ask it to install it. It shows you what
-the extension runs and leaves it off until you say so.
+Three are bundled with this fork under [`extensions/`](extensions/), adapted
+to run in the container (no Google, no Telegram, no systemd), and on by
+default along with `purelymail`. Each README says which secrets and settings
+it needs.
+
+| Bundled | What it does |
+|---|---|
+| [canvas](extensions/canvas/README.md) | Canvas LMS (UMD's ELMS) through a personal access token: courses, grades, submissions, announcements. From [herald-canvas](https://github.com/benmross/herald-canvas) |
+| [umd](extensions/umd/README.md) | UMD campus events on a calendar of their own, filtered against criteria you write. From [herald-umd](https://github.com/benmross/herald-umd) |
+| [transit](extensions/transit/README.md) | DC buses and Metro: live arrivals, alerts, trip planning. From [herald-transit](https://github.com/benmross/herald-transit) |
+
+Others can be installed: send your Herald a repository URL and ask it to
+install it. It shows you what the extension runs and leaves it off until you
+say so.
 
 | Extension | What it does |
 |---|---|
-| [canvas](https://github.com/benmross/herald-canvas) | Canvas LMS: courses, grades, submissions, announcements |
-| [umd](https://github.com/benmross/herald-umd) | UMD campus events, filtered against criteria you write |
-| [transit](https://github.com/benmross/herald-transit) | DC buses and Metro: live arrivals, alerts, trip planning |
 | [shop](https://github.com/benmross/herald-shop) | clothes in your sizes from H&M, Uniqlo, Old Navy and Kohl's |
 | [discord](https://github.com/benmross/herald-discord) | messages from your own Discord client, with club channels read for events |
 | [ios](https://github.com/benmross/herald-ios) | build and ship iPhone apps by driving your Mac over SSH |

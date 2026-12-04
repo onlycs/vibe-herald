@@ -67,8 +67,12 @@ def python_files() -> list[pathlib.Path]:
     for sub in ("lib", "collectors", "cycles", "tools", "tests"):
         out += sorted((ROOT / sub).rglob("*.py"))
     out += [ROOT / "bin" / "herald", ROOT / "bin" / "herald-telegram"]
-    if config.EXTENSIONS.is_dir():
-        for ext in sorted(config.EXTENSIONS.iterdir()):
+    # Bundled extensions too: on an install that enables them by default
+    # their collectors run on the same timer as everything else.
+    for base in (ROOT / "extensions", config.EXTENSIONS):
+        if not base.is_dir():
+            continue
+        for ext in sorted(base.iterdir()):
             if (ext / "herald-extension.json").exists():
                 out += sorted(ext.rglob("*.py"))
     # This file names every forbidden pattern in order to look for them, so
@@ -102,6 +106,21 @@ def main() -> int:
             launchers.append(f"{p.relative_to(ROOT)}: launches {m.group(1)!r}")
     c.check("only lib/herald/think.py launches an engine", not launchers,
             "; ".join(launchers[:3]) + ". Route it through think.think() instead.")
+
+    # The opencode engine is an HTTP client, so "launching" it is sending a
+    # prompt to the OpenCode server. lib/herald/opencode.py defines that call;
+    # only think.py may make it.
+    prompters = []
+    for p in files:
+        if p.name in ("think.py", "opencode.py") or "tests" in p.parts:
+            continue
+        text = p.read_text()
+        if re.search(r"\.prompt\(\s*\w+\s*,", text) and "opencode" in text:
+            prompters.append(str(p.relative_to(ROOT)))
+        if re.search(r"/api/session/[^\"']*/prompt", text):
+            prompters.append(str(p.relative_to(ROOT)))
+    c.check("only lib/herald/think.py sends a prompt to the OpenCode server", not prompters,
+            ", ".join(sorted(set(prompters))[:3]) + ". Route it through think.think() instead.")
 
     bare = [str(p.relative_to(ROOT)) for p in files if "--bare" in p.read_text()]
     c.check("no --bare anywhere", not bare,
@@ -266,6 +285,11 @@ def main() -> int:
     for ext in sorted(config.EXTENSIONS.glob("*/collectors/*.py")) \
             if config.EXTENSIONS.is_dir() else []:
         collector_files.append(ext)
+    # A bundled extension's collectors, once it is on: off, its capabilities
+    # are not registered and it runs nowhere.
+    for ext in extensions.enabled():
+        if ext.bundled:
+            collector_files += list(ext.collectors().values())
     for p in collector_files:
         if p.stem.startswith("_"):
             continue
@@ -275,7 +299,8 @@ def main() -> int:
             label = f"{p.parent.parent.name}/{p.parent.name}/{p.name}"
         text = p.read_text()
         missing = [k for k in ("NAME =", "CADENCE_MINUTES =", "REQUIRES =",
-                               "def collect(") if k not in text]
+                               "def collect(") if k not in text
+                   and not (k == "def collect(" and re.search(r"^collect\s*=", text, re.M))]
         if missing:
             # REQUIRES is the newest of these and the easiest to leave off. A
             # collector without it runs for everyone, including the people who
@@ -400,6 +425,7 @@ def main() -> int:
         for unit in ext.units():
             if not unit.name.startswith("herald-"):
                 problems.append(f"unit {unit.name} should be named herald-*")
+        problems += extensions.job_problems(ext)
         if problems:
             c.fail(f"extensions/{ext.name}", "; ".join(problems))
         else:
@@ -571,6 +597,7 @@ def main() -> int:
         else:
             c.ok(p.name)
     ext_units = {u.name for ext in extensions.all_extensions() for u in ext.units()}
+    ext_units |= set([] if in_container else services.extension_units())
     for live in sorted(dest.glob("herald-*")):
         if live.name in ext_units or (ROOT / "systemd" / live.name).exists():
             continue

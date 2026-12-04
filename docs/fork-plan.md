@@ -22,24 +22,31 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 
 ## Checklist
 
-### 1. OpenCode engine (branch: main)
-- [ ] `opencode` engine in `lib/herald/think.py` over the OpenCode v2 HTTP API
-      (`lib/herald/opencode.py` holds the HTTP client; think.py stays the only
-      module that starts a model turn)
-- [ ] default engine; config `engines.opencode.*`, env `HERALD_OPENCODE_URL`,
+### 1. OpenCode engine (branch: wip/opencode -> main, c51c24e)
+- [x] `opencode` engine in `lib/herald/think.py` (`_run_opencode`) over the
+      OpenCode v2 HTTP API; `lib/herald/opencode.py` is the HTTP client
+- [x] default engine; config `engines.opencode.*`, env `HERALD_OPENCODE_URL`,
       `OPENCODE_SERVER_PASSWORD`, model default `claude-agent/opus`, effort -> variant
-- [ ] new session per conversation, resume by session ID
-- [ ] streaming progress (SSE `/api/event`) into `Progress`
-- [ ] steering (`delivery: "steer"`), interrupt for `/stop`
-- [ ] `/models` from `GET /api/model`
-- [ ] `runs` / `run_phases` bookkeeping
-- [ ] structured JSON output for cycles (prompt + parse + one repair turn)
-- [ ] Herald MCP server (`bin/herald-mcp`) exposing Herald's filesystem and
-      shell to OpenCode sessions, with `tools/guard.py` rules applied in-process
-- [ ] prose Stop hook ported as a Herald-side post-turn check
-- [ ] private sessions via a read-only MCP identity
-- [ ] docs/architecture.md: drop "processes, never HTTP APIs", explain why
-- [ ] tests (mock OpenCode server)
+- [x] new session per conversation, resume by session ID
+- [x] streaming progress (SSE `/api/event`) into `Progress`
+- [x] steering (`delivery: "steer"`), interrupt for `/stop` (verified live)
+- [x] `/models` from `GET /api/model`
+- [x] `runs` / `run_phases` bookkeeping (verified live)
+- [x] structured JSON output for cycles (prompt + parse + one repair turn)
+- [x] Herald MCP server (`bin/herald-mcp`, `lib/herald/mcpserver.py`) with
+      `tools/guard.py` applied in-process; MCP `notifications/cancelled` kills
+      the running shell
+- [x] prose Stop hook ported as a Herald-side post-turn check
+- [x] private sessions via `/mcp-private` + `HERALD_MCP_PRIVATE_TOKEN`;
+      `private.destroy` deletes the OpenCode sessions
+- [x] tests: `tests/test_opencode.py` (fake OpenCode server) + `tests/conftest.py`
+      (throwaway HERALD_HOME for the suite, legacy engine config for old tests)
+- [x] docs/architecture.md: rule dropped and explained; "The OpenCode engine"
+      section (hooks -> MCP guard + post-turn prose; private; gaps)
+- [x] supervisor job for `herald-mcp` (`services.mcp_jobs`); tokens generated
+      at first start (`setup/container_defaults.py`); check.py rule: only
+      think.py prompts the OpenCode server
+- [x] SSE read latency fix (read1 instead of iter_lines), verified live
 
 ### 2. Chat surfaces: Signal (primary), Matrix (fallback), Telegram removed (branch: wip/chat)
 - [ ] transport-agnostic chat layer (`lib/herald/chat/`)
@@ -62,20 +69,53 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [ ] tests (mock IMAP/SMTP/DAV)
 
 ### 4. Bundled extensions canvas, umd, transit (branch: wip/ext)
-- [ ] vendored under `extensions/` with upstream attribution
-- [ ] no Google, no Telegram, no systemd; supervisor jobs
-- [ ] Canvas headless login (API token)
-- [ ] enabled by default for this install; keys documented
+- [x] vendored under `extensions/` with upstream attribution (f0d5d2a; each
+      README's header names the upstream commit, author and licence status)
+- [x] no Google, no Telegram, no systemd; supervisor jobs (manifest `jobs`,
+      89ecb8d; umd 0c8a479; transit 4c50e88)
+- [x] Canvas headless login (API token `canvas.token`, a4bca68)
+- [x] enabled by default for this install; keys documented (88c6e60,
+      04f829a; each extension README has a "Deploy: what it needs" table)
+- [ ] after wip/pim merges: resolve every `TODO(pim-merge)` in
+      `extensions/umd/lib/umd_pim.py` and `collectors/campus_calendar.py`
+- [ ] container entrypoint runs `python setup/container_defaults.py` before
+      `bin/herald-supervisor` (coordinator owns `docker/`)
 
 ### 5. Container image and CI (branch: main)
-- [ ] `docker/Dockerfile`: checkout + venv baked in, signal-cli, one volume
-- [ ] entrypoint runs `bin/herald-supervisor`
-- [ ] `.github/workflows/image.yml` -> `ghcr.io/onlycs/vibe-herald:{main,sha}`
-- [ ] `deploy/README.md`: env vars, secrets, ports, volume paths
+- [x] `docker/Dockerfile`: debian:trixie-slim, checkout at /opt/herald + venv,
+      signal-cli 0.14.10 native (sha256 pinned), one volume /home/herald
+      (HERALD_HOME=/home/herald/.herald, signal-cli data under it)
+- [x] entrypoint: container_defaults.py (MCP tokens, mode=fork, extension
+      defaults, autostart unless HERALD_AUTOSTART=0) then `bin/herald-supervisor`
+- [x] `.github/workflows/image.yml` -> `ghcr.io/onlycs/vibe-herald:{main,sha}`
+      (tests gate the push); check.yml switched to pytest
+- [x] `deploy/README.md`: env vars, secrets, ports, volume paths, probes,
+      first start (written against the chat/pim WIP keys; recheck after merge)
+- [x] `HERALD_CONFIG_OVERLAY` / `HERALD_SECRETS_OVERLAY`: mounted JSON merged
+      over config.json / secrets.json (ConfigMap + Secret), never written back
+- [ ] image never built locally (no docker here): first CI run is the test
 
 ### 6. Tests and checks
 - [ ] `python -m pytest` green
 - [ ] `tools/check.py` green
+
+## Branch state (updated 2026-12-04)
+
+- `wip/opencode`: engine done, full suite green (1204 + 20 new). Merged to main.
+- `wip/ext`: done by its subagent (b6a44a9): canvas/umd/transit vendored,
+  manifest `jobs`, enable-by-default, `setup/container_defaults.py` (entrypoint
+  must run it before the supervisor; `~/.local/bin` on PATH). umd's calendar
+  writes wait on wip/pim (`TODO(pim-merge)` in `extensions/umd/lib/umd_pim.py`).
+  Suite green on its branch (1297 passed).
+- `wip/chat`: subagent hit the usage limit before committing; its worktree
+  was saved as WIP commit 8be1a90. Has `lib/herald/chat/` (base, signal,
+  matrix, sessions, outbox, turns, cards, commands, markdown...), `bin/herald-chat`,
+  Telegram and root bot deleted. Tests NOT adapted yet (old Telegram tests fail
+  to import). Subagent session `ses_dc21ff0f8ffeCBQAUA9FM5uL36` resumed.
+- `wip/pim`: same, saved as WIP a217141. Has `lib/herald/pim.py`, `dav.py`,
+  `pimwrite.py`, `pimcli.py`, collectors `mail.py`, `calendars.py`, `tasks.py`;
+  Google modules deleted. Tests NOT adapted yet. Subagent session
+  `ses_dc2208b5fffeqPwMHvv7w30FcR` resumed.
 
 ## Decisions
 
@@ -120,9 +160,55 @@ Keep it current: tick items as they land on `main`, add commit hashes.
    bubblewrap version.
 8. Root bot (`herald-rootd`) is dropped: no root in the container.
 
+### Extensions
+
+9. **Vendored, not installed.** canvas, umd and transit are copied into
+   `extensions/` (upstream `git archive`, no nested `.git`) rather than
+   `herald ext install`ed into `$HERALD_HOME`, so the image carries them and
+   `herald ext update` never fast-forwards over the container changes. None of
+   the three upstream repositories has a LICENSE file; the author's Herald is
+   MIT, and each README records that.
+10. **Enabled by default through `config/defaults.json`.** `extensions.<name>.enabled`
+    and `capabilities.<key>` for canvas, umd, transit and purelymail, because
+    `Extension.enabled` and `capabilities.enabled` already read the merged
+    config: no new code path, and the user's config.json still wins. Rejected:
+    a first-run config file the entrypoint seeds (a second source of truth that
+    only exists in the container). What a bundled extension never gets without
+    an install step (its manifest's setting defaults, launchers for its
+    commands, skill links) is done by `setup/container_defaults.py`, idempotent,
+    which the entrypoint runs at every start.
+11. **Extension jobs are a manifest field, not unit files.** `"jobs": [{"name",
+    "command", "every_minutes" | "at" | "keepalive"}]`. `setup/services.py`
+    adds them to the launchd table (which *is* the supervisor's table), and
+    renders `herald-ext-<ext>-<job>` service/timer units on systemd. Only umd
+    needed one (the campus review at 01:45/07:45/13:45/19:45); canvas's
+    keepalive/login units died with the browser login, and transit's schedule
+    rebuild was already a collector on the shared timer.
+12. **Canvas: personal access token only.** Upstream's noVNC-over-Tailscale
+    browser login with a ten-minute cookie keepalive, and its mobile-OAuth QR
+    path, cannot work headless; both were removed rather than kept dormant.
+    `canvas.base_url` defaults to `https://umd.instructure.com`.
+13. **umd: one adapter, `extensions/umd/lib/umd_pim.py`.** Mail is read from
+    mail-role `message` facts by IMAP folder (`umd.event_mail_folders`,
+    falling back to upstream's `umd.event_mail_labels`); calendar reads and
+    writes go through the write door, assumed to be `herald.pimwrite` with
+    gwrite's calendar API, plus core `calsync` (assumed retargeted by
+    wip/pim). Until the door exists, the calendar pass reports
+    `calendar_unavailable` and writes nothing, and the review still judges.
+14. **`tools/check.py` now scans enabled bundled extensions** (tier rules and
+    collector contract) as it already scanned personal ones.
+
 ## Needs from Angad
 
 - (filled in as work proceeds)
+- Canvas personal access token -> secret `canvas.token`
+  (ELMS: Account > Settings > Approved Integrations > New Access Token).
+- WMATA API key (developer.wmata.com, Default Tier) -> secret
+  `transit.wmata_api_key`.
+- `umd.contact_email` (UMD address for the scrapers' User-Agent) and
+  `umd.review_criteria` (what campus events to keep), plus a CalDAV calendar
+  named "UMD Campus Events"; optionally a mail folder for campus mail named in
+  `umd.event_mail_folders`.
 
 ## PIM: progress (branch wip/pim)
 
