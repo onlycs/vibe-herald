@@ -15,6 +15,16 @@
 
 ---
 
+> **This is vibe-herald**, a single-user fork of [Herald](https://github.com/benmross/herald)
+> that runs as a container in a homelab cluster. Turns go through an
+> [OpenCode](https://opencode.ai) server's HTTP API instead of a local CLI,
+> Signal is the chat surface with Matrix as a fallback, and mail, calendar,
+> tasks and contacts live on Purelymail over IMAP/SMTP/CalDAV/CardDAV. The
+> canvas, umd and transit extensions are bundled and on. Deployment:
+> [`deploy/README.md`](deploy/README.md). Work in progress:
+> [`docs/fork-plan.md`](docs/fork-plan.md). The rest of this README is
+> upstream's and describes upstream Herald.
+
 Herald reads your accounts, writes what it learns into a ledger on your disk,
 and works for you around the clock. You talk to it on Telegram, from your phone
 or your computer, and that is where it tells you things.
