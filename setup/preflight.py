@@ -82,22 +82,41 @@ INSTALL = {
 LOGIN = {"kiro": "kiro-cli login", "claude": "claude auth login", "codex": "codex login"}
 
 
-def opencode_checks() -> list[dict]:
-    """The OpenCode server answers, accepts the password, and offers the
-    configured model. No prompt is sent."""
+def opencode_checks(*, retry_wait: float = 3.0) -> list[dict]:
+    """The OpenCode server answers, accepts the password, has Herald's
+    location, and offers the configured model. No prompt is sent.
+
+    A location the server has just started serving loads its model list
+    lazily: the first /api/model can come back without the claude-agent
+    models, so a missing model is asked for once more before it fails."""
+    import time  # noqa: PLC0415
     from herald import opencode as oc  # noqa: PLC0415
     url = oc.base_url()
+    want = oc.model_ref(oc.default_model())
+    client = oc.Client(timeout=10)
+
+    def has_model() -> bool:
+        return any(m.get("providerID") == want["providerID"] and m.get("id") == want["id"]
+                   for m in client.models(oc.location()))
     try:
-        models = oc.Client(timeout=10).models(oc.location())
+        found = has_model()
+        if not found:
+            time.sleep(retry_wait)
+            found = has_model()
+    except oc.LocationMissing as exc:
+        return [dict(name="OpenCode server", ok=True, required=True, detail=f"reachable at {url}",
+                     fix=""),
+                dict(name="OpenCode location", ok=False, required=True,
+                     detail=f"{exc.directory} does not exist on the OpenCode server",
+                     fix=f"Create HERALD_OPENCODE_LOCATION ({exc.directory}) on the OpenCode "
+                         f"server, e.g. `mkdir -p {exc.directory}` in its pod or init container; "
+                         f"OpenCode does not create it.")]
     except oc.OpenCodeError as exc:
         auth = exc.status in (401, 403)
         return [dict(name="OpenCode server", ok=False, required=True,
                      detail="password refused" if auth else "unreachable",
                      fix=("Set OPENCODE_SERVER_PASSWORD to the server's password." if auth else
                           f"Check HERALD_OPENCODE_URL ({url}) and that the server is up."))]
-    want = oc.model_ref(oc.default_model())
-    found = any(m.get("providerID") == want["providerID"] and m.get("id") == want["id"]
-                for m in models)
     return [dict(name="OpenCode server", ok=True, required=True, detail=f"reachable at {url}",
                  fix=""),
             dict(name="OpenCode model", ok=found, required=True,

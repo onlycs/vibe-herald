@@ -477,7 +477,8 @@ first turn, remains available for resuming or a transcript handoff.
    Herald's checkout as Herald's user. Before each turn (at most every five
    minutes) `opencode.ensure_mcp` registers it with
    `PUT /api/experimental/mcp/herald` **at Herald's own location** on the
-   OpenCode server (`engines.opencode.location`, default `/data/herald`), so
+   OpenCode server (`engines.opencode.location`, default `/data/herald`; the
+   directory must already exist on that server, which does not create it), so
    no other OpenCode session sees it. A runtime registration does not survive
    an OpenCode restart, which is why it is repeated rather than done once.
 2. **The session is locked to those tools.** It is created at that location

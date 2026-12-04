@@ -36,6 +36,8 @@ class FakeOpenCode:
         self.lock = threading.Lock()
         self.interrupted = threading.Event()
         self.script = "answer"
+        self.missing_location = False
+        self.lazy_models = 0     # how many /api/model calls answer without claude-agent
         self.reply = "All done."
         self.n = 0
         fake = self
@@ -87,6 +89,13 @@ class FakeOpenCode:
                     finally:
                         with fake.lock:
                             fake.listeners.remove(q)
+                if fake.missing_location and "location%5Bdirectory%5D" in self.path:
+                    return self._json(404, {"_tag": "LocationNotFoundError",
+                                            "location": {"directory": "/srv/herald"},
+                                            "message": "Location not found: /srv/herald"})
+                if path == "/api/model" and fake.lazy_models > 0:
+                    fake.lazy_models -= 1
+                    return self._json(200, {"data": [{"id": "gpt", "providerID": "other", "name": "Other"}]})
                 if path == "/api/model":
                     return self._json(200, {"data": [
                         {"id": "opus", "providerID": "claude-agent", "name": "Opus",
@@ -106,6 +115,10 @@ class FakeOpenCode:
                 path = self.path.split("?", 1)[0]
                 body = self._body()
                 fake.calls.append(("POST", path, body))
+                if fake.missing_location and path == "/api/session":
+                    return self._json(404, {"_tag": "LocationNotFoundError",
+                                            "location": {"directory": "/srv/herald"},
+                                            "message": "Location not found: /srv/herald"})
                 parts = path.strip("/").split("/")
                 if path == "/api/session":
                     fake.n += 1
@@ -134,6 +147,10 @@ class FakeOpenCode:
                 path = self.path.split("?", 1)[0]
                 body = self._body()
                 fake.calls.append(("PUT", path, body))
+                if fake.missing_location and "location%5Bdirectory%5D" in self.path:
+                    return self._json(404, {"_tag": "LocationNotFoundError",
+                                            "location": {"directory": "/srv/herald"},
+                                            "message": "Location not found: /srv/herald"})
                 if path.startswith("/api/experimental/mcp/"):
                     fake.mcp[path.rsplit("/", 1)[1]] = (body, self.path)
                 elif "/instructions/entries/" in path:
@@ -374,6 +391,12 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(think.forget_opencode_sessions(scratch), 1)
         self.assertEqual(self.fake.sessions, {})
 
+    def test_a_missing_location_fails_the_turn_with_what_to_create(self):
+        self.fake.missing_location = True
+        r = self.run_think()
+        self.assertFalse(r.ok)
+        self.assertIn("create HERALD_OPENCODE_LOCATION (/srv/herald) on the OpenCode server", r.error)
+
     def test_models_come_from_the_server_catalog(self):
         rows = think.available_models("opencode")
         self.assertEqual([r["model"] for r in rows], ["claude-agent/opus"])
@@ -546,12 +569,24 @@ class PreflightTests(unittest.TestCase):
         fake = FakeOpenCode()
         self.addCleanup(fake.close)
         with mock.patch.dict(os.environ, {"HERALD_OPENCODE_URL": fake.url, "OPENCODE_SERVER_PASSWORD": "x"}):
-            rows = preflight.opencode_checks()
+            rows = preflight.opencode_checks(retry_wait=0)
             self.assertTrue(all(r["ok"] for r in rows), rows)
             with mock.patch.dict(os.environ, {"HERALD_OPENCODE_MODEL": "claude-agent/nope"}):
-                self.assertFalse(preflight.opencode_checks()[1]["ok"])
+                self.assertFalse(preflight.opencode_checks(retry_wait=0)[1]["ok"])
+            # A new location's model list loads lazily: one retry covers it.
+            fake.lazy_models = 1
+            self.assertTrue(preflight.opencode_checks(retry_wait=0)[1]["ok"])
+            fake.lazy_models = 2
+            self.assertFalse(preflight.opencode_checks(retry_wait=0)[1]["ok"])
+            # A missing location is named as such, not "unreachable".
+            fake.missing_location = True
+            server, location = preflight.opencode_checks(retry_wait=0)
+            self.assertTrue(server["ok"])
+            self.assertFalse(location["ok"])
+            self.assertIn("Create HERALD_OPENCODE_LOCATION", location["fix"])
+            self.assertNotIn("unreachable", location["detail"] + location["fix"])
         with mock.patch.dict(os.environ, {"HERALD_OPENCODE_URL": "http://127.0.0.1:9"}):
-            row, = preflight.opencode_checks()
+            row, = preflight.opencode_checks(retry_wait=0)
             self.assertFalse(row["ok"])
 
 

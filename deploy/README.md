@@ -73,7 +73,7 @@ browser's own push service, not through the ingress).
 | `HERALD_OPENCODE_URL` | no | `http://opencode.assistant.svc.cluster.local` | OpenCode server base URL |
 | `HERALD_OPENCODE_USER` | no | `opencode` | basic-auth user |
 | `HERALD_OPENCODE_MODEL` | no | `claude-agent/opus` | default model, `provider/model` |
-| `HERALD_OPENCODE_LOCATION` | no | `/data/herald` | directory on the OpenCode server's filesystem where Herald's sessions live (created by OpenCode; holds nothing of Herald's) |
+| `HERALD_OPENCODE_LOCATION` | no | `/data/herald` | directory on the OpenCode server's filesystem where Herald's sessions live. **It must already exist there: OpenCode does not create it** and answers 404 `LocationNotFoundError` until it does (create it in the OpenCode pod's init container or image). Holds nothing of Herald's. |
 | `HERALD_MCP_URL` | no | `http://herald.assistant.svc.cluster.local:8790/mcp` | how the OpenCode server reaches this pod's MCP server |
 | `HERALD_MCP_TOKEN`, `HERALD_MCP_PRIVATE_TOKEN` | no | generated on first start into `secrets.json` | bearer tokens for `/mcp` and `/mcp-private`. Herald serves and registers them itself, so leave unset unless you want them in a Secret |
 | `HERALD_MCP_PORT`, `HERALD_MCP_HOST` | no | `8790`, `0.0.0.0` | MCP listener |
@@ -133,10 +133,20 @@ with `herald secret request`.
 
 ## What each surface needs
 
-**OpenCode.** Only `OPENCODE_SERVER_PASSWORD` (plus the URL if not the
-default). The OpenCode server needs nothing installed for Herald: Herald
-registers its MCP server at its own location on each turn. The OpenCode pod
-must be able to open TCP to `herald:8790`.
+**OpenCode.** `OPENCODE_SERVER_PASSWORD` (plus the URL if not the default),
+and one thing on the OpenCode side: **the directory `HERALD_OPENCODE_LOCATION`
+(default `/data/herald`) must exist on the OpenCode server's filesystem.**
+OpenCode does not create it; until it exists every call at that location gets
+404 `LocationNotFoundError`, which `herald doctor` reports as "create
+HERALD_OPENCODE_LOCATION on the OpenCode server". Create it in the OpenCode
+pod's init container (e.g. `mkdir -p /data/herald` on its data volume).
+Nothing else is installed for Herald: Herald registers its MCP server at that
+location on each turn. The OpenCode pod must be able to open TCP to
+`herald:8790`.
+
+A location the OpenCode server has only just started serving loads its model
+list lazily, so the first `/api/model` there may not list `claude-agent`
+yet; `herald doctor` asks once more before reporting the model missing.
 
 **Signal (primary).** signal-cli runs inside this container as the
 supervisor's `com.herald.signal` job (`herald chat signal-daemon`, which execs

@@ -143,6 +143,12 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
 
 ## Known gaps
 
+- Deployment finding (fixed): OpenCode does not create
+  `HERALD_OPENCODE_LOCATION`; Herald now reports a missing location as
+  "create HERALD_OPENCODE_LOCATION on the OpenCode server" (opencode.LocationMissing)
+  and the doctor's model check retries once for a new location's lazily
+  loaded model list. The OpenCode pod's init creates /data/herald.
+
 - Matrix has no E2EE (rooms must be unencrypted).
 - signal-cli `--receive-mode on-start`: messages received while the bridge was
   down are lost if signal-cli also restarts before the bridge reads them.

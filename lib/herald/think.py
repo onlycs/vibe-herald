@@ -1957,8 +1957,9 @@ def _opencode_window(client, ref: dict) -> int | None:
                 window = (m.get("limit") or {}).get("context")
                 break
     except Exception:  # noqa: BLE001 -- a missing window only disables a heuristic
-        window = None
-    _opencode_windows[key] = (time.monotonic(), window)
+        return None    # not cached: a failed lookup says nothing about the model
+    if window:
+        _opencode_windows[key] = (time.monotonic(), window)
     return window
 
 

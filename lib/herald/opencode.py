@@ -17,7 +17,9 @@ container can be configured from a Kubernetes manifest:
     user       HERALD_OPENCODE_USER       default opencode
     password   OPENCODE_SERVER_PASSWORD   (secret; also secrets.json opencode.password)
     location   HERALD_OPENCODE_LOCATION   the directory sessions are created in on
-                                          the OpenCode server, default /data/herald
+                                          the OpenCode server, default /data/herald.
+                                          It must exist there: OpenCode answers 404
+                                          LocationNotFoundError otherwise (LocationMissing)
     model      HERALD_OPENCODE_MODEL      default claude-agent/opus
 
 How sessions reach Herald's files is `mcp_url`/`HERALD_MCP_URL`: the address
@@ -58,6 +60,19 @@ class OpenCodeError(RuntimeError):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+class LocationMissing(OpenCodeError):
+    """The OpenCode server is up and accepted the password, but the directory
+    Herald's sessions live in does not exist on *its* filesystem. OpenCode does
+    not create it; it answers 404 LocationNotFoundError until someone does."""
+
+    def __init__(self, directory: str):
+        super().__init__(
+            f"The OpenCode server has no directory {directory}: create "
+            f"HERALD_OPENCODE_LOCATION ({directory}) on the OpenCode server "
+            f"(e.g. `mkdir -p {directory}` in its pod or init container).", status=404)
+        self.directory = directory
 
 
 def _setting(key: str, env: str, default=None):
@@ -134,6 +149,9 @@ class Client:
             detail = r.text[:500]
             try:
                 payload = r.json()
+                if isinstance(payload, dict) and payload.get("_tag") == "LocationNotFoundError":
+                    raise LocationMissing(str((payload.get("location") or {}).get("directory")
+                                              or (params or {}).get("location[directory]") or location()))
                 detail = payload.get("message") or payload.get("error") or detail
                 if isinstance(detail, dict):
                     detail = detail.get("message") or json.dumps(detail)[:500]
