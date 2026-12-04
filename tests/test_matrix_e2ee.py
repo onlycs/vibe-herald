@@ -245,17 +245,17 @@ class EncryptedChatTests(unittest.TestCase):
         self.assertTrue(stored)
         self.assertTrue(all(e["type"] == "m.room.encrypted" for e in stored), [e["type"] for e in stored])
         self.assertNotIn("hi", json.dumps(stored))
-        # The owner can read it.
+        # The owner can read it (collected across syncs: nio resumes from its token).
         from nio import RoomMessageText
-
-        async def read():
-            await self.owner.sync(timeout=100)
-            return [ev for ev in self.owner.rooms[room].timeline_events if isinstance(ev, RoomMessageText)] \
-                if hasattr(self.owner.rooms[room], "timeline_events") else None
-        resp = self.owner_loop.run(self.owner.sync(timeout=100, full_state=True,
-                                                   since=None))
-        texts = [ev.body for ev in resp.rooms.join[room].timeline.events if isinstance(ev, RoomMessageText)]
-        self.assertIn("hi **back**".replace("**", ""), [t.replace("**", "") for t in texts])
+        texts = []
+        for _ in range(10):
+            resp = self.owner_loop.run(self.owner.sync(timeout=200, full_state=True))
+            if room in resp.rooms.join:
+                texts += [ev.body for ev in resp.rooms.join[room].timeline.events
+                          if isinstance(ev, RoomMessageText)]
+            if "hi back" in texts:
+                break
+        self.assertIn("hi back", texts)
 
     def test_home_room_is_created_once_encrypted_and_invites_the_owner(self):
         bot = self.bot()
@@ -442,14 +442,14 @@ class EncryptedChatTests(unittest.TestCase):
             c["m.relates_to"] = {"rel_type": "m.reference", "event_id": req}
             return c
 
+        seen: list[dict] = []
+
         def owner_events(kind):
-            resp = self.owner_loop.run(o.sync(timeout=100, full_state=True, since=None))
-            out = []
-            for ev in resp.rooms.join[room].timeline.events:
-                src = getattr(ev, "source", {}) or {}
-                if src.get("type") == kind and src.get("sender") == BOT:
-                    out.append(src)
-            return out
+            # nio continues from its own last sync token, so keep everything seen.
+            resp = self.owner_loop.run(o.sync(timeout=100, full_state=True))
+            if room in resp.rooms.join:
+                seen.extend(getattr(ev, "source", {}) or {} for ev in resp.rooms.join[room].timeline.events)
+            return [s for s in seen if s.get("type") == kind and s.get("sender") == BOT]
 
         req = self.owner_loop.run(owner_room_send("m.room.message", {
             "msgtype": "m.key.verification.request", "body": "verify", "to": BOT,
