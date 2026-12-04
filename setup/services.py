@@ -367,7 +367,24 @@ def container_jobs() -> dict[str, dict]:
     Herald's MCP server runs whenever the opencode engine is enabled."""
     jobs = launchd_jobs()
     jobs.update(mcp_jobs())
+    jobs.update(bridge_jobs())
     return jobs
+
+
+def bridge_jobs() -> dict[str, dict]:
+    """The browser bridge (port 8791), when it is on and some integration
+    (canvas) is configured."""
+    if not config.get("bridge.enabled", True):
+        return {}
+    try:
+        from herald import browserbridge  # noqa: PLC0415
+        if not browserbridge.integrations():
+            return {}
+    except Exception:  # noqa: BLE001
+        return {}
+    label = f"{LABEL_PREFIX}.bridge"
+    return {label: _plist(label, [config.python(), str(config.ROOT / "bin" / "herald-bridge")],
+                          keepalive=True)}
 
 
 def mcp_jobs() -> dict[str, dict]:

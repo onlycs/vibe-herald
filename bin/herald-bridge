@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Serve the browser bridge (port 8791). See lib/herald/browserbridge.py.
+
+The supervisor runs it while `bridge.enabled` is on and an integration
+(canvas) is configured. It is the one Herald port meant to be published
+through an ingress; the MCP server on 8790 never is.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+
+from herald import browserbridge  # noqa: E402
+
+if __name__ == "__main__":
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__)
+        raise SystemExit(0)
+    raise SystemExit(browserbridge.serve())

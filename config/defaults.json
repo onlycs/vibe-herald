@@ -248,6 +248,24 @@
     "worker_memory_max": "3G",
     "review_port": 8794
   },
+  "bridge": {
+    "_comment": "The browser bridge (bin/herald-bridge, lib/herald/browserbridge.py): port 8791, the one Herald port meant to be published through an ingress. A browser extension posts session cookies to it, and browsers subscribed at /push/ get a Web Push when Herald needs a login. url is its public address (env HERALD_BRIDGE_URL), shown with /pair codes. integrations: per service, the cookie hosts it accepts ({setting} placeholders allowed), the program in an extension's bin/ that checks and keeps them, the page a push opens, and its title.",
+    "enabled": true,
+    "port": 8791,
+    "url": null,
+    "integrations": {
+      "canvas": {
+        "domains": ["{canvas.base_url}"],
+        "handler": "herald-canvas connect --cookies-json",
+        "login": "{canvas.base_url}/login",
+        "title": "Herald needs Canvas"
+      }
+    },
+    "push": {
+      "contact": null,
+      "extra_hosts": []
+    }
+  },
   "safety": {
     "_comment": "Herald's own safety rules, applied by tools/guard.py before every hooked tool call on every engine. Each rule is block, warn or off; `herald safety allow <rule>` lifts one for ten minutes on a tap. See lib/herald/safety.py.",
     "engine_mode": "auto",

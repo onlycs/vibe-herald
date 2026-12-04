@@ -1902,6 +1902,44 @@ def _secret_in_chat(args) -> int:
     return 0
 
 
+def cmd_bridge(args) -> int:
+    """The browser bridge. See lib/herald/browserbridge.py."""
+    from herald import browserbridge as bb  # noqa: PLC0415
+    if args.op == "pair":
+        code, expires = bb.new_pairing_code()
+        url = bb.public_url() or "(set bridge.url or HERALD_BRIDGE_URL to its public address)"
+        print(f"Pairing code {code}, works once until "
+              f"{dt.datetime.fromtimestamp(expires).strftime('%H:%M')}.\nBridge URL: {url}")
+        return 0
+    if args.op == "revoke":
+        ok = bb.revoke(args.device)
+        print("revoked" if ok else "no such device")
+        return 0 if ok else 1
+    if args.op == "unsubscribe":
+        ok = bb.unsubscribe(args.subscription)
+        print("removed" if ok else "no such subscription")
+        return 0 if ok else 1
+    if args.op == "ping":
+        try:
+            req, created = bb.request_login(args.integration)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        n = bb.ping(req) if created else 0
+        print(f"request {req['id']}: {'pushed to ' + str(n) + ' browser(s)' if created else 'already open'}")
+        return 0 if (n or not created) else 1
+    print(f"bridge {'on' if config.get('bridge.enabled', True) else 'off'}, "
+          f"public URL {bb.public_url() or 'not set'}, integrations: {', '.join(bb.integrations()) or 'none'}")
+    for device, info in bb.devices().items():
+        print(f"  device {device}  {info.get('name', '')}  paired "
+              f"{dt.datetime.fromtimestamp(info.get('created', 0)).strftime('%d %b %Y')}")
+    for sid, info in bb.subscriptions().items():
+        print(f"  push {sid}  {info.get('name', '')}  (device {info.get('device')})")
+    for r in bb.open_requests():
+        print(f"  open login request {r['id']} for {r['integration']}")
+    return 0
+
+
 def cmd_obligation(args) -> int:
     """Open loops: add, close, list. See lib/herald/obligations.py.
 
@@ -2785,6 +2823,18 @@ def main() -> int:
     sw = se_sub.add_parser("wait", help="block until a request is stored or expired")
     sw.add_argument("id")
     se.set_defaults(fn=cmd_secret)
+
+    br = sub.add_parser("bridge", help="the browser bridge: pair the extension, push subscriptions")
+    br_sub = br.add_subparsers(dest="op", required=True)
+    br_sub.add_parser("pair", help="a one-time code (10 minutes) for the extension or /push/ page")
+    br_sub.add_parser("status", help="devices, push subscriptions and open login requests")
+    brv = br_sub.add_parser("revoke", help="forget a paired device and its subscriptions")
+    brv.add_argument("device")
+    bru = br_sub.add_parser("unsubscribe", help="forget one push subscription")
+    bru.add_argument("subscription")
+    brp = br_sub.add_parser("ping", help="open a login request and push it (to test the setup)")
+    brp.add_argument("integration", nargs="?", default="canvas")
+    br.set_defaults(fn=cmd_bridge)
 
     ob = sub.add_parser("obligation", help="open loops: add, done, drop, list")
     ob_sub = ob.add_subparsers(dest="op", required=True)

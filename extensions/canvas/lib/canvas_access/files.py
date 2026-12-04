@@ -1,4 +1,4 @@
-"""Submit the exact approved file bytes; never forward a bearer token to storage."""
+"""Submit the exact approved file bytes; never forward a Canvas cookie to storage."""
 from __future__ import annotations
 
 import hashlib
@@ -62,10 +62,9 @@ def upload(client, cid, aid, file, content):
         p = urlsplit(target)
         if p.scheme != "https" or p.netloc != urlsplit(client.base).netloc or not p.path.startswith("/api/v1/files/"):
             raise CanvasError("Canvas upload completion pointed outside your institution")
-        if p.fragment or p.username or p.password:
+        if p.query or p.fragment or p.username or p.password:
             raise CanvasError("Canvas upload completion returned an invalid API URL")
-        response = http(client.session, "GET", target,
-                        headers={"Authorization": "Bearer " + client.tokens.access_token()})
+        response = client.store.request("GET", p.path)
     result = checked_json(response)
     if not isinstance(result.get("id"), int):
         raise CanvasError("Canvas did not confirm the uploaded file")

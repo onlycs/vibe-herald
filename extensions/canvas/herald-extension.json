@@ -1,20 +1,21 @@
 {
   "name": "canvas",
-  "description": "Canvas LMS (UMD's ELMS by default) through a personal access token: courses, grades, submission state, announcements and inbox headers, with tap-approved writes and courses you can lock to metadata only.",
-  "version": "0.4.0+vibe.1",
+  "description": "Canvas LMS (UMD's ELMS by default) through your own browser session: courses, grades, submission state, announcements and inbox headers, with tap-approved writes and courses you can lock to metadata only. A browser extension keeps the session cookie fresh; Herald asks your browser (Web Push) or you (chat) when it lapses.",
+  "version": "0.5.0+vibe.1",
   "upstream": "https://github.com/benmross/herald-canvas",
   "enabled": false,
   "setup": [
-    {
-      "key": "canvas.token",
-      "secret": true,
-      "prompt": "A Canvas personal access token (Canvas > Account > Settings > Approved Integrations > New Access Token)"
-    },
     {
       "key": "canvas.base_url",
       "prompt": "Your school's Canvas address (UMD's ELMS unless you change it)",
       "example": "https://umd.instructure.com",
       "default": "https://umd.instructure.com",
+      "required": false
+    },
+    {
+      "key": "canvas.auth_dir",
+      "prompt": "Where the Canvas session cookies are kept (mode 700)",
+      "default": "{HOME}/canvas",
       "required": false
     },
     {
@@ -48,15 +49,13 @@
       "key": "canvas_api",
       "title": "Canvas",
       "summary": "Courses, grades, submission state, announcements and inbox headers.",
-      "secrets": [
-        "canvas.token"
-      ],
-      "setup_hint": "Create a token in Canvas (Account > Settings > Approved Integrations > New Access Token), then herald secret request canvas.token."
+      "setup_hint": "Install the canvas-bridge browser extension and pair it (/pair in chat), or paste your canvas_session cookie when Herald asks in chat."
     }
   ],
   "steps": [
-    "In Canvas (https://umd.instructure.com for UMD), open Account > Settings, scroll to Approved Integrations and choose + New Access Token. Give it a purpose such as Herald; leave the expiry blank or pick a date you will remember, because Herald stops reading Canvas the day it expires.",
-    "Copy the token Canvas shows once, and paste it into the page Herald sends for canvas.token (herald secret request canvas.token). Never paste it in chat.",
+    "Install the Herald canvas-bridge extension in the browser you use for Canvas (Firefox, Zen or LibreWolf; see browser/canvas-bridge/README.md), send /pair to Herald in chat, and enter the bridge URL and the code in the extension's options. From then on it hands Herald your Canvas session whenever it changes.",
+    "Open <bridge URL>/push/ once in that browser, enter a new /pair code, and allow notifications, so Herald can ask you to sign in when the session lapses. In LibreWolf first set dom.push.enabled and dom.push.connection.enabled to true in about:config.",
+    "Or, without the extension: when Herald asks in chat, send it your canvas_session cookie (DevTools > Storage > Cookies > your Canvas site). The chat bridge hands it straight to herald-canvas connect; no model or log sees it.",
     "Optional: list the course codes whose syllabus forbids AI tools in canvas.metadata_only_courses, so Herald sees only their dates and grades."
   ],
   "sources": {
@@ -66,5 +65,12 @@
         "assignment": "course"
       }
     }
-  }
+  },
+  "jobs": [
+    {
+      "name": "keepalive",
+      "command": "bin/herald-canvas keepalive",
+      "every_minutes": 10
+    }
+  ]
 }

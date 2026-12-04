@@ -313,7 +313,15 @@ def handler_argv(handler: list[str] | str | None) -> list[str] | None:
         bindir = (ext.path / "bin").resolve()
         candidate = (bindir / prog.name) if not prog.is_absolute() else prog.resolve()
         if candidate.is_file() and candidate.resolve().parent == bindir:
-            return [str(candidate.resolve()), *argv[1:]]
+            path = str(candidate.resolve())
+            try:
+                first = candidate.read_bytes()[:128].split(b"\n", 1)[0]
+            except OSError:
+                first = b""
+            # A Python script runs with Herald's own interpreter, whatever its
+            # shebang finds on PATH.
+            return ([config.python(), path, *argv[1:]] if b"python" in first
+                    else [path, *argv[1:]])
     raise ValueError(f"a handler must be a program in an enabled extension's bin/ "
                      f"directory; {argv[0]!r} is not")
 

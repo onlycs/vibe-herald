@@ -13,23 +13,44 @@ def status(con, **fields):
                 title="Canvas connection", data=fields)
 
 
-def require_login(con):
+def current(con) -> dict:
     row = con.execute("SELECT data FROM facts WHERE source='canvas' AND kind='status' AND external_id='api'").fetchone()
-    prior = json.loads(row[0]) if row else {}
+    return json.loads(row[0]) if row else {}
+
+
+def require_login(con, *, ask=True):
+    """Record that Canvas needs a login. With `ask`, also ask for a cookie in
+    chat, once per lapse: a request whose answer goes straight to `herald-canvas
+    connect`. Collectors pass ask=False and leave asking (browser first) to the
+    keepalive job; they run inside the ledger's write transaction and must not
+    wait on anyone."""
+    prior = current(con)
     told = prior.get("login_notified", False)
-    if not told:
-        # notify.push returns whether it landed, so a failed delivery is
-        # tried again on the next run rather than recorded as told.
-        told = notify.push("Canvas needs a new access token",
-                           "Canvas rejected Herald's access token, or none is stored. "
-                           "Create one in Canvas (Account > Settings > Approved Integrations > "
-                           "New Access Token) and ask Herald for the secret page for canvas.token.")
-    status(con, connected=False, login_required=True, login_notified=bool(told))
+    if ask and not told:
+        from .relogin import ask_for_cookie
+        told = ask_for_cookie()
+        if not told:
+            # No chat to take the cookie: say how to do it from a terminal.
+            told = notify.push("Canvas needs a login",
+                               "Canvas's session lapsed. Sign in to Canvas in your browser (the "
+                               "Herald extension sends the new session), or run `herald-canvas "
+                               "connect` on the server and paste the canvas_session cookie.")
+    status(con, connected=False, login_required=True, login_notified=bool(told),
+           **{k: prior[k] for k in ("last_sync", "user") if k in prior})
     return {"login_required": 1}
 
 
+def connected(con, user: dict | None = None):
+    """A live session: forget that a lapse was reported, so the next one is."""
+    prior = current(con)
+    fields = {k: prior[k] for k in ("last_sync",) if k in prior}
+    if user:
+        fields["user"] = user.get("name")
+    status(con, connected=True, login_required=False, login_notified=False, **fields)
+
+
 def collect_api(con, client=None):
-    client = client or Client()
+    client = client or Client(recover=False)
     try:
         courses = client.catalog()
         assignments = {}
@@ -44,7 +65,7 @@ def collect_api(con, client=None):
                 announcements += [(c, t) for t in topics]
         conversations = client.get("/api/v1/conversations")
     except AuthRequired:
-        return require_login(con)
+        return require_login(con, ask=False)
 
     # Publish the complete snapshot only after all required requests succeeded.
     db.clear(con, "canvas", "course")
@@ -78,7 +99,7 @@ def collect_api(con, client=None):
 
 
 def collect_news(con, client=None):
-    client = client or Client()
+    client = client or Client(recover=False)
     courses = [json.loads(r[0]) for r in con.execute("SELECT data FROM facts WHERE source='canvas' AND kind='course'")]
     changed = 0
     for course in courses:
@@ -90,7 +111,7 @@ def collect_news(con, client=None):
         try:
             signature = client.news_signature(course)
         except AuthRequired:
-            return require_login(con)
+            return require_login(con, ask=False)
         if old and old.get("hash") != signature["hash"]:
             label = course.get("course_code") or course.get("name") or "A restricted course"
             if not notify.push(f"{label} News changed", f"Your {label} News page was updated.\n{signature['url']}"):

@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 
 import requests
 from herald import config, red
-from .auth import AuthRequired, CanvasError, PersonalToken, checked_json, http
+from .auth import AuthRequired, CanvasError, checked_json, http
+from .session import SessionStore
 
 
 COURSE_FIELDS = ("id", "name", "course_code", "workflow_state", "default_view", "enrollments", "html_url")
@@ -63,22 +64,47 @@ def canonical(path):
 
 
 class Client:
-    def __init__(self, tokens=None, session=None, sleep=time.sleep):
-        self.tokens = tokens or PersonalToken()
-        self.base = self.tokens.base
+    """Canvas over the saved browser session (session.SessionStore).
+
+    `recover`: when the session has lapsed, ask the user's browser for a login
+    and wait for it (relogin.ask_browser), then retry the call once; with no
+    browser to ask, post the chat cookie request and fail. Interactive callers
+    (herald-canvas, red.py actions) recover; collectors pass recover=False.
+    """
+
+    def __init__(self, store=None, session=None, sleep=time.sleep, recover=True):
+        self.store = store or SessionStore()
+        self.base = self.store.base
+        # Storage uploads go through this one: no Canvas cookie, no auth header.
         self.session = session or requests.Session()
+        self.session.trust_env = False
         self.sleep = sleep
+        self.recover = recover
         self.courses = None
 
+    def _relogin(self) -> bool:
+        from .relogin import ask_browser  # noqa: PLC0415
+        if ask_browser(wait=True):
+            return True
+        try:
+            from herald import db  # noqa: PLC0415
+            from .sync import require_login  # noqa: PLC0415
+            with db.session() as con:
+                require_login(con, ask=True)
+                con.commit()
+        except Exception:  # noqa: BLE001 -- the caller still gets AuthRequired
+            pass
+        return False
+
     def _request(self, method, path, *, params=None, data=None):
-        token = self.tokens.access_token()
-        url = self.base + path
-        response = http(self.session, method, url, params=params, json=data,
-                        headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
-        if response.status_code == 401:
-            token = self.tokens.access_token(rejected=token)
-            response = http(self.session, method, url, params=params, json=data,
-                            headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+        try:
+            response = self.store.request(method, path, params=params, json=data)
+        except AuthRequired:
+            # A lapsed session means Canvas did nothing (401 or a login
+            # redirect), so one replay after a fresh login is the same action.
+            if not self.recover or not self._relogin():
+                raise AuthRequired("Canvas needs a login: Herald asked in your browser or chat")
+            response = self.store.request(method, path, params=params, json=data)
         if method == "GET":
             for _ in range(2):
                 if response.status_code != 429:
@@ -88,10 +114,7 @@ class Client:
                 except ValueError:
                     delay = 2
                 self.sleep(delay)
-                response = http(self.session, method, url, params=params,
-                                headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
-        if response.status_code == 401:
-            raise AuthRequired("Canvas authorization was rejected; reconnect Canvas")
+                response = self.store.request(method, path, params=params)
         if response.status_code == 204:
             return None, response
         return checked_json(response), response
