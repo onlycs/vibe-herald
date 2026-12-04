@@ -107,7 +107,12 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       first start (written against the chat/pim WIP keys; recheck after merge)
 - [x] `HERALD_CONFIG_OVERLAY` / `HERALD_SECRETS_OVERLAY`: mounted JSON merged
       over config.json / secrets.json (ConfigMap + Secret), never written back
-- [ ] image never built locally (no docker here): first CI run is the test
+- [x] image built and pushed by CI (`image` green since eccc0b2); `check`
+      green since 9292f5f. Cause of the red `check`: tests/conftest.py undid
+      test_browse_daemon's class-level `config.HOME` patch (those tests only
+      run where Playwright is installed, i.e. in check.yml). check.yml now
+      annotates failed tests (tools/junit_annotations.py), since job logs need
+      auth to read and annotations do not.
 
 ### 6. Tests and checks
 - [x] `python -m pytest` green on main after all merges (1099 passed, 28
