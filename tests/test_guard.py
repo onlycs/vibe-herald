@@ -171,6 +171,21 @@ class Connectors(unittest.TestCase):
             self.assertTrue(ok, tool)
 
 
+class TheMcpServerAppliesTheTiers(unittest.TestCase):
+    """OpenCode sessions reach Herald through herald-mcp, which calls the guard
+    in-process. It once looked the tier check up by an optional name, so a
+    rename would have waved every unlogged write through."""
+
+    def test_an_mcp_shell_call_that_sends_mail_is_blocked(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        from herald import mcpserver
+        with self.assertRaises(mcpserver.ToolError) as caught:
+            mcpserver._check("Bash", {"command": "python3 -c 'import smtplib; s.sendmail(a, b, c)'"},
+                             str(ROOT), False)
+        self.assertIn("red.py", str(caught.exception))
+
+
 class FailsOpen(unittest.TestCase):
     def test_a_malformed_event_does_not_raise(self):
         ok, _ = guard.decide({"tool_name": "Bash", "tool_input": {"command": "python3 -c '"}})

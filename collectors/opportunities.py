@@ -157,7 +157,7 @@ def collect(con) -> dict:
         if data.get("from_me"):
             continue
         # Forwarding can put the same RFC message in both accounts. Keep the
-        # existing Gmail candidate identity when both copies are available.
+        # existing core-mail candidate identity when both copies are available.
         message_id = (data.get("message_id") or "").strip()
         if message_id and message_id in seen_mail:
             continue

@@ -141,7 +141,7 @@ class VenvReExec(unittest.TestCase):
     comparing resolved interpreter paths said "already in the venv" while
     running under the system one -- with none of its packages. It was invisible
     for as long as everything needing them ran as a subprocess through
-    config.python(); the first in-process import of googleapiclient found it.
+    config.python(); the first in-process import of a venv-only package found it.
     """
 
     def test_the_check_is_on_the_prefix_not_the_interpreter_path(self):

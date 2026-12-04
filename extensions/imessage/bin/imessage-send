@@ -12,7 +12,7 @@ refuses:
 
 **off** (default)
     Refuses. Herald can still draft you something to paste. Sending is
-    impossible in the same way `gwrite` has no send function -- structurally,
+    impossible in the same way `pimwrite` has no send function -- structurally,
     not because a prompt said not to.
 
 **ask**
