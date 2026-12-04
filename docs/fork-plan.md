@@ -41,8 +41,12 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       `private.destroy` deletes the OpenCode sessions
 - [x] tests: `tests/test_opencode.py` (fake OpenCode server) + `tests/conftest.py`
       (throwaway HERALD_HOME for the suite, legacy engine config for old tests)
-- [ ] docs/architecture.md: drop "processes, never HTTP APIs", explain why
-- [ ] supervisor job for `herald-mcp`; token generation at first run
+- [x] docs/architecture.md: rule dropped and explained; "The OpenCode engine"
+      section (hooks -> MCP guard + post-turn prose; private; gaps)
+- [x] supervisor job for `herald-mcp` (`services.mcp_jobs`); tokens generated
+      at first start (`setup/container_defaults.py`); check.py rule: only
+      think.py prompts the OpenCode server
+- [x] SSE read latency fix (read1 instead of iter_lines), verified live
 
 ### 2. Chat surfaces: Signal (primary), Matrix (fallback), Telegram removed (branch: wip/chat)
 - [ ] transport-agnostic chat layer (`lib/herald/chat/`)
@@ -78,10 +82,16 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       `bin/herald-supervisor` (coordinator owns `docker/`)
 
 ### 5. Container image and CI (branch: main)
-- [ ] `docker/Dockerfile`: checkout + venv baked in, signal-cli, one volume
-- [ ] entrypoint runs `bin/herald-supervisor`
-- [ ] `.github/workflows/image.yml` -> `ghcr.io/onlycs/vibe-herald:{main,sha}`
-- [ ] `deploy/README.md`: env vars, secrets, ports, volume paths
+- [x] `docker/Dockerfile`: debian:trixie-slim, checkout at /opt/herald + venv,
+      signal-cli 0.14.10 native (sha256 pinned), one volume /home/herald
+      (HERALD_HOME=/home/herald/.herald, signal-cli data under it)
+- [x] entrypoint: container_defaults.py (MCP tokens, mode=fork, extension
+      defaults, autostart unless HERALD_AUTOSTART=0) then `bin/herald-supervisor`
+- [x] `.github/workflows/image.yml` -> `ghcr.io/onlycs/vibe-herald:{main,sha}`
+      (tests gate the push); check.yml switched to pytest
+- [ ] `deploy/README.md`: env vars, secrets, ports, volume paths (needs the
+      chat branch's final Signal/Matrix keys)
+- [ ] image never built locally (no docker here): first CI run is the test
 
 ### 6. Tests and checks
 - [ ] `python -m pytest` green

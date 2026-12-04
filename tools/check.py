@@ -107,6 +107,21 @@ def main() -> int:
     c.check("only lib/herald/think.py launches an engine", not launchers,
             "; ".join(launchers[:3]) + ". Route it through think.think() instead.")
 
+    # The opencode engine is an HTTP client, so "launching" it is sending a
+    # prompt to the OpenCode server. lib/herald/opencode.py defines that call;
+    # only think.py may make it.
+    prompters = []
+    for p in files:
+        if p.name in ("think.py", "opencode.py") or "tests" in p.parts:
+            continue
+        text = p.read_text()
+        if re.search(r"\.prompt\(\s*\w+\s*,", text) and "opencode" in text:
+            prompters.append(str(p.relative_to(ROOT)))
+        if re.search(r"/api/session/[^\"']*/prompt", text):
+            prompters.append(str(p.relative_to(ROOT)))
+    c.check("only lib/herald/think.py sends a prompt to the OpenCode server", not prompters,
+            ", ".join(sorted(set(prompters))[:3]) + ". Route it through think.think() instead.")
+
     bare = [str(p.relative_to(ROOT)) for p in files if "--bare" in p.read_text()]
     c.check("no --bare anywhere", not bare,
             f"{', '.join(bare)} — bare mode does not read the subscription login, "
