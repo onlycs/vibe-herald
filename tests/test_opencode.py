@@ -1,0 +1,491 @@
+"""The opencode engine (think._run_opencode) against a fake OpenCode server,
+and Herald's MCP server (lib/herald/mcpserver.py) called directly.
+
+The fake speaks just enough of the v2 API: sessions, prompt (steer), interrupt,
+messages, model switch, instruction entries, runtime MCP registration and the
+/api/event stream. Each prompt plays a short script of events.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import queue
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from herald import config, mcpserver, opencode, think  # noqa: E402
+
+
+class FakeOpenCode:
+    def __init__(self):
+        self.sessions: dict[str, dict] = {}
+        self.listeners: list[queue.Queue] = []
+        self.calls: list[tuple] = []
+        self.mcp: dict = {}
+        self.instructions: dict = {}
+        self.lock = threading.Lock()
+        self.interrupted = threading.Event()
+        self.script = "answer"
+        self.reply = "All done."
+        self.n = 0
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _json(self, status, obj=None):
+                body = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(n) or b"null")
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                fake.calls.append(("GET", path))
+                if path == "/api/event":
+                    q: queue.Queue = queue.Queue()
+                    with fake.lock:
+                        fake.listeners.append(q)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b'data: {"type":"server.connected","data":{}}\n\n')
+                        self.wfile.flush()
+                        while True:
+                            try:
+                                ev = q.get(timeout=0.2)
+                            except queue.Empty:
+                                self.wfile.write(b": heartbeat\n\n")
+                                self.wfile.flush()
+                                continue
+                            if ev is None:
+                                return
+                            self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    finally:
+                        with fake.lock:
+                            fake.listeners.remove(q)
+                if path == "/api/model":
+                    return self._json(200, {"data": [
+                        {"id": "opus", "providerID": "claude-agent", "name": "Opus",
+                         "variants": [{"id": "low"}, {"id": "max"}], "limit": {"context": 1000000},
+                         "status": "active", "enabled": True},
+                        {"id": "gpt", "providerID": "other", "name": "Other", "variants": []}]})
+                parts = path.strip("/").split("/")
+                if parts[:2] == ["api", "session"] and len(parts) == 3:
+                    s = fake.sessions.get(parts[2])
+                    return self._json(200, {"data": s["info"]}) if s else self._json(404, {"message": "not found"})
+                if parts[:2] == ["api", "session"] and parts[3:] == ["message"]:
+                    s = fake.sessions[parts[2]]
+                    return self._json(200, {"data": list(reversed(s["messages"]))})
+                return self._json(404, {})
+
+            def do_POST(self):
+                path = self.path.split("?", 1)[0]
+                body = self._body()
+                fake.calls.append(("POST", path, body))
+                parts = path.strip("/").split("/")
+                if path == "/api/session":
+                    fake.n += 1
+                    sid = f"ses_{fake.n}"
+                    fake.sessions[sid] = {"info": {"id": sid, "model": body.get("model"),
+                                                   "permissions": body.get("permissions"),
+                                                   "time": {"created": 1}},
+                                          "messages": []}
+                    return self._json(200, {"data": fake.sessions[sid]["info"]})
+                sid = parts[2]
+                if parts[3:] == ["prompt"]:
+                    fake.n += 1
+                    mid = f"msg_{fake.n:04d}"
+                    fake.sessions[sid]["messages"].append({"id": mid, "type": "user", "text": body["text"]})
+                    threading.Thread(target=fake.play, args=(sid, mid, body["text"]), daemon=True).start()
+                    return self._json(200, {"data": {"id": mid, "delivery": body.get("delivery")}})
+                if parts[3:] == ["interrupt"]:
+                    fake.interrupted.set()
+                    return self._json(200, {"interrupted": True})
+                if parts[3:] == ["model"]:
+                    fake.sessions[sid]["info"]["model"] = body["model"]
+                    return self._json(204)
+                return self._json(404, {})
+
+            def do_PUT(self):
+                path = self.path.split("?", 1)[0]
+                body = self._body()
+                fake.calls.append(("PUT", path, body))
+                if path.startswith("/api/experimental/mcp/"):
+                    fake.mcp[path.rsplit("/", 1)[1]] = (body, self.path)
+                elif "/instructions/entries/" in path:
+                    fake.instructions[path] = body["value"]
+                return self._json(204)
+
+            def do_DELETE(self):
+                path = self.path.split("?", 1)[0]
+                fake.calls.append(("DELETE", path))
+                fake.sessions.pop(path.rsplit("/", 1)[1], None)
+                return self._json(204)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.running: dict[str, bool] = {}
+        self.pending_steers: dict[str, list] = {}
+
+    def emit(self, sid, kind, **data):
+        ev = {"type": kind, "data": {"sessionID": sid, **data}}
+        with self.lock:
+            for q in self.listeners:
+                q.put(ev)
+
+    def add_assistant(self, sid, text, rate="allowed"):
+        self.n += 1
+        self.sessions[sid]["messages"].append({
+            "id": f"msg_{self.n:04d}", "type": "assistant",
+            "content": [{"type": "text", "text": text}] if text else [],
+            "tokens": {"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 100, "write": 20}},
+            "cost": 0.01, "native": {"rateLimit": {"status": rate}}})
+
+    def play(self, sid, mid, text):
+        with self.lock:
+            busy = self.running.get(sid)
+            if busy:
+                self.pending_steers.setdefault(sid, []).append(text)
+        self.emit(sid, "session.inbox.delivered", inboxID=mid)
+        if busy:
+            return
+        self.running[sid] = True
+        self.emit(sid, "session.execution.started")
+        script = self.script
+        if "JSON" in text and "Reply again" in text:
+            script = "json-fixed"
+        if text.startswith(think._STOP_HOOK_FEEDBACK):
+            script = "rewrite"
+        if script in ("answer", "slow"):
+            self.emit(sid, "session.tool.input.started", id="t1", name="herald_shell")
+            self.emit(sid, "session.tool.called", id="t1", input={"command": "ls ledger"})
+            time.sleep(0.6 if script == "slow" else 0.05)
+            self.emit(sid, "session.tool.success", id="t1")
+            self.emit(sid, "session.step.ended", finish="tool-calls")
+            steers = self.pending_steers.pop(sid, [])
+            reply = self.reply + ("".join(f" [{s}]" for s in steers))
+            self.emit(sid, "session.text.ended", text=reply)
+            self.add_assistant(sid, reply)
+            self.emit(sid, "session.step.ended", finish="stop")
+            self.running[sid] = False
+            self.emit(sid, "session.execution.succeeded")
+        elif script == "hang":
+            self.emit(sid, "session.tool.called", id="t1", input={"command": "sleep 600"})
+            self.interrupted.wait(10)
+            self.running[sid] = False
+            self.emit(sid, "session.execution.interrupted")
+        elif script == "bad-json":
+            self.add_assistant(sid, "Sure! Here it is: not json")
+            self.emit(sid, "session.step.ended", finish="stop")
+            self.running[sid] = False
+            self.emit(sid, "session.execution.succeeded")
+        elif script == "json-fixed":
+            self.add_assistant(sid, '{"count": 3}')
+            self.emit(sid, "session.step.ended", finish="stop")
+            self.running[sid] = False
+            self.emit(sid, "session.execution.succeeded")
+        elif script == "rewrite":
+            self.add_assistant(sid, "Plain rewrite.")
+            self.emit(sid, "session.step.ended", finish="stop")
+            self.running[sid] = False
+            self.emit(sid, "session.execution.succeeded")
+        elif script == "limited":
+            self.add_assistant(sid, "", rate="rejected")
+            self.emit(sid, "session.step.ended", finish="error",
+                      native={"rateLimit": {"status": "rejected"}})
+            self.running[sid] = False
+            self.emit(sid, "session.execution.failed", error={"message": "usage limit reached"})
+
+    def close(self):
+        with self.lock:
+            for q in self.listeners:
+                q.put(None)
+        self.server.shutdown()
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeOpenCode()
+        self.addCleanup(self.fake.close)
+        env = {"HERALD_OPENCODE_URL": self.fake.url, "OPENCODE_SERVER_PASSWORD": "pw",
+               "HERALD_MCP_TOKEN": "tok", "HERALD_MCP_PRIVATE_TOKEN": "ptok",
+               "HERALD_MCP_URL": "http://herald:8790/mcp", "HERALD_OPENCODE_LOCATION": "/srv/herald"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        real_get = config.get
+
+        def get(path, default=None):
+            if path == "engines.enabled":
+                return ["opencode"]
+            if path == "engines.default_engine":
+                return "opencode"
+            if path == "prose.mode":
+                return "off"
+            return real_get(path, default)
+
+        for patcher in (mock.patch.object(config, "get", side_effect=get),
+                        mock.patch.object(think, "_record"),
+                        mock.patch.object(think, "_load_prose_hook", return_value=_PassHook())):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        opencode._registered.clear()
+
+    def run_think(self, prompt="hello", **kw):
+        kw.setdefault("label", "test")
+        kw.setdefault("engine", "opencode")
+        kw.setdefault("idle_timeout", 20)
+        kw.setdefault("timeout", 60)
+        return think.think(prompt, **kw)
+
+    def test_a_turn_creates_a_locked_down_session_and_streams_progress(self):
+        seen = []
+        r = self.run_think(on_progress=lambda p: seen.append((p.kind, p.text)), effort="max")
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(r.text, "All done.")
+        self.assertEqual(r.engine, "opencode")
+        self.assertEqual(r.session_id, "ses_1")
+        self.assertEqual(r.context_tokens, 130)
+        self.assertEqual(r.context_window, 1000000)
+        info = self.fake.sessions["ses_1"]["info"]
+        self.assertEqual(info["model"], {"providerID": "claude-agent", "id": "opus", "variant": "max"})
+        rules = info["permissions"]
+        self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+        self.assertIn({"action": "herald_*", "resource": "*", "effect": "allow"}, rules)
+        self.assertNotIn("shell", [r_["action"] for r_ in rules if r_["effect"] == "allow"])
+        self.assertIn(("session", "ses_1"), seen)
+        self.assertIn(("tool", "shell: ls ledger"), seen)
+        self.assertIn(("text", "All done."), seen)
+        body, raw_path = self.fake.mcp["herald"]
+        self.assertEqual(body["config"]["url"], "http://herald:8790/mcp")
+        self.assertEqual(body["config"]["headers"], {"Authorization": "Bearer tok"})
+        self.assertIn("location%5Bdirectory%5D=%2Fsrv%2Fherald", raw_path)
+        (instructions,) = self.fake.instructions.values()
+        self.assertIn("herald_shell", instructions)
+
+    def test_resume_reuses_the_session_and_switches_the_model(self):
+        first = self.run_think()
+        r = self.run_think(resume=first.session_id, model="claude-agent/sonnet")
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(r.session_id, first.session_id)
+        self.assertEqual(len(self.fake.sessions), 1)
+        self.assertEqual(self.fake.sessions[first.session_id]["info"]["model"]["id"], "sonnet")
+
+    def test_a_missing_session_reads_as_a_missing_transcript(self):
+        r = self.run_think(resume="ses_gone")
+        self.assertFalse(r.ok)
+        self.assertRegex(r.error, r"(?i)no conversation found")
+
+    def test_steer_lands_in_the_running_turn(self):
+        self.fake.script = "slow"
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", self.run_think(cancel_key="k")))
+        t.start()
+        deadline = time.time() + 5
+        while not think.current_progress("k") and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(think.steer("k", "also this"))
+        t.join(10)
+        self.assertTrue(out["r"].ok, out["r"].error)
+        self.assertIn("[also this]", out["r"].text)
+        self.assertFalse(think.steer("k", "too late"))
+
+    def test_stop_interrupts_the_session(self):
+        self.fake.script = "hang"
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", self.run_think(cancel_key="k2")))
+        t.start()
+        deadline = time.time() + 5
+        while not think.current_progress("k2") and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(think.cancel("k2"))
+        t.join(10)
+        self.assertTrue(self.fake.interrupted.is_set())
+        self.assertTrue(out["r"].cancelled)
+
+    def test_structured_output_is_parsed_and_repaired_once(self):
+        self.fake.script = "bad-json"
+        r = self.run_think(json_schema={"type": "object", "properties": {"count": {"type": "integer"}}})
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(r.structured, {"count": 3})
+        prompts = [c[2]["text"] for c in self.fake.calls if c[0] == "POST" and c[1].endswith("/prompt")]
+        self.assertIn("JSON Schema", prompts[0])
+        self.assertEqual(len(prompts), 2)
+
+    def test_a_rate_limit_is_reported_as_one(self):
+        self.fake.script = "limited"
+        r = self.run_think()
+        self.assertFalse(r.ok)
+        self.assertTrue(r.rate_limited)
+        self.assertEqual(r.session_id, "ses_1")
+
+    def test_the_prose_check_asks_for_one_rewrite(self):
+        hook = _FlagOnceHook()
+        seen = []
+        with mock.patch.object(think, "_load_prose_hook", return_value=hook):
+            r = self.run_think(on_progress=lambda p: seen.append(p.kind))
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(r.text, "Plain rewrite.")
+        self.assertIn("retract", seen)
+        self.assertEqual(hook.calls[-1].get("stop_hook_active"), True)
+
+    def test_lean_calls_use_no_tools_and_leave_no_session(self):
+        r = self.run_think(lean=True, cwd=tempfile.gettempdir())
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(self.fake.sessions, {})
+        self.assertNotIn("herald", self.fake.mcp)
+
+    def test_private_sessions_use_the_private_toolset_and_are_deleted(self):
+        scratch = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(scratch, ignore_errors=True))
+        with mock.patch.object(think, "_private_scratch", return_value=scratch):
+            r = self.run_think()
+        self.assertTrue(r.ok, r.error)
+        rules = self.fake.sessions[r.session_id]["info"]["permissions"]
+        self.assertIn({"action": "herald-private_*", "resource": "*", "effect": "allow"}, rules)
+        self.assertNotIn({"action": "herald_*", "resource": "*", "effect": "allow"}, rules)
+        self.assertEqual(self.fake.mcp["herald-private"][0]["config"]["url"], "http://herald:8790/mcp-private")
+        self.assertEqual(think.forget_opencode_sessions(scratch), 1)
+        self.assertEqual(self.fake.sessions, {})
+
+    def test_models_come_from_the_server_catalog(self):
+        rows = think.available_models("opencode")
+        self.assertEqual([r["model"] for r in rows], ["claude-agent/opus"])
+        self.assertEqual(rows[0]["efforts"], ["low", "max"])
+
+
+class _PassHook:
+    def decide(self, event):
+        return True, ""
+
+
+class _FlagOnceHook:
+    def __init__(self):
+        self.calls = []
+
+    def decide(self, event):
+        self.calls.append(event)
+        if event.get("stop_hook_active") or event["last_assistant_message"] == "Plain rewrite.":
+            return True, ""
+        return False, "rewrite it"
+
+
+class ModelRefTests(unittest.TestCase):
+    def test_effort_maps_onto_variants(self):
+        self.assertEqual(opencode.model_ref("claude-agent/opus", "ultra"),
+                         {"providerID": "claude-agent", "id": "opus", "variant": "max"})
+        self.assertEqual(opencode.model_ref("claude-agent/haiku", None),
+                         {"providerID": "claude-agent", "id": "haiku"})
+        self.assertEqual(opencode.model_ref("sonnet", "low")["providerID"], "claude-agent")
+
+    def test_fork_defaults_select_opencode(self):
+        defaults = json.loads((ROOT / "config" / "defaults.json").read_text())
+        self.assertEqual(defaults["engines"]["default_engine"], "opencode")
+        self.assertEqual(defaults["engines"]["enabled"], ["opencode"])
+
+
+class McpServerTests(unittest.TestCase):
+    def call(self, name, args, private=False):
+        reply = mcpserver.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": name, "arguments": args}}, private=private)
+        result = reply["result"]
+        return result["isError"], result["content"]
+
+    def test_initialize_and_tool_lists(self):
+        init = mcpserver.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": {"protocolVersion": "2025-06-18"}})
+        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+        names = {t["name"] for t in mcpserver.handle(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]}
+        self.assertEqual(names, {"shell", "read", "write", "edit", "glob", "grep"})
+        private = {t["name"] for t in mcpserver.handle(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, private=True)["result"]["tools"]}
+        self.assertNotIn("write", private)
+        self.assertNotIn("edit", private)
+        self.assertIsNone(mcpserver.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+    def test_shell_runs_in_the_checkout(self):
+        err, content = self.call("shell", {"command": "pwd; echo hi"})
+        self.assertFalse(err)
+        self.assertIn(str(config.ROOT), content[0]["text"])
+        self.assertIn("[exit 0]", content[0]["text"])
+
+    def test_the_guard_runs_before_the_shell(self):
+        err, content = self.call("shell", {"command": "git push --force origin main"})
+        self.assertTrue(err)
+        self.assertIn("Blocked", content[0]["text"])
+
+    def test_file_tools_round_trip(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "a.txt")
+            self.assertFalse(self.call("write", {"path": path, "content": "one\ntwo\n"})[0])
+            self.assertFalse(self.call("edit", {"path": path, "old_string": "two", "new_string": "three"})[0])
+            err, content = self.call("read", {"path": path})
+            self.assertEqual(content[0]["text"], "1: one\n2: three")
+            self.assertIn("a.txt", self.call("glob", {"pattern": "*.txt", "path": td})[1][0]["text"])
+            self.assertIn("three", self.call("grep", {"pattern": "thr", "path": td})[1][0]["text"])
+            err, content = self.call("edit", {"path": path, "old_string": "nope", "new_string": "x"})
+            self.assertTrue(err)
+
+    def test_images_come_back_as_images(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "p.png")
+            pathlib.Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 10)
+            err, content = self.call("read", {"path": path})
+            self.assertFalse(err)
+            self.assertEqual(content[0]["type"], "image")
+
+    def test_private_shell_without_a_sandbox_is_read_only(self):
+        with mock.patch.object(mcpserver, "_BWRAP", False):
+            self.assertTrue(self.call("shell", {"command": "echo x > /tmp/x"}, private=True)[0])
+            self.assertTrue(self.call("shell", {"command": "python -c 'open(\"x\",\"w\")'"}, private=True)[0])
+            self.assertTrue(self.call("shell", {"command": "sed -i s/a/b/ f"}, private=True)[0])
+            err, content = self.call("shell", {"command": "ls ledger 2>&1 | head -3"}, private=True)
+            self.assertFalse(err, content)
+            self.assertTrue(self.call("write", {"path": "/tmp/x", "content": "x"}, private=True)[0])
+
+    def test_http_requires_the_token(self):
+        import requests
+        server = mcpserver.ThreadingHTTPServer(("127.0.0.1", 0), mcpserver.Handler)
+        server.tokens = {"/mcp": "secret"}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        self.assertEqual(requests.post(url, json=msg, timeout=5).status_code, 401)
+        self.assertEqual(requests.post(url, json=msg, timeout=5,
+                                       headers={"Authorization": "Bearer wrong"}).status_code, 401)
+        r = requests.post(url, json=msg, timeout=5, headers={"Authorization": "Bearer secret"})
+        self.assertEqual(r.json()["result"], {})
+        self.assertEqual(requests.post(url + "-private", json=msg, timeout=5,
+                                       headers={"Authorization": "Bearer secret"}).status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -238,6 +238,9 @@ def subscription_usage(engine: str, timeout: int = 45) -> dict | str:
     Screen interpretation belongs to usage.py and must fail on layout drift.
     """
     resolve_engine(engine)
+    if engine == "opencode":
+        raise RuntimeError("Quota readings are not implemented for the opencode engine; "
+                           "the OpenCode server reports rate limits on each step instead")
     if engine == "codex":
         with _catalog_process([config.engine_settings(engine).get("cmd") or engine,
                                "app-server"], timeout=timeout) as ask:
@@ -373,7 +376,10 @@ def available_models(engine: str, *, include_efforts: bool = True) -> list[dict]
     No credential files, SDK clients or model HTTP APIs are involved.
     """
     resolve_engine(engine)
-    if engine == "kiro":
+    if engine == "opencode":
+        from . import opencode as oc  # noqa: PLC0415
+        result = oc.catalog()
+    elif engine == "kiro":
         value = subprocess.run([config.engine_settings(engine).get("cmd") or "kiro-cli",
             "chat", "--v3", "--list-models", "--format", "json"],
             env=config.agent_env(), capture_output=True, text=True, timeout=20)
@@ -1795,6 +1801,589 @@ def _run_codex_app_server(prompt: str, *, model: str | None, effort: str | None,
     return code, payload, context_tokens, "".join(out), "" if payload else "".join(err), cancelled.is_set()
 
 
+# --------------------------------------------------------------------------
+# The OpenCode engine.
+#
+# Where the other three engines are first-party CLIs launched as
+# subprocesses, this one is an HTTP client of an OpenCode server (v2 API) that
+# runs elsewhere in the cluster and owns the provider login. This fork drops
+# upstream's "processes, never HTTP APIs" rule on purpose: the OpenCode server
+# is itself the first-party harness, signed in once, and sharing it is the
+# point of running Herald beside it. docs/architecture.md, "The OpenCode
+# engine", has the reasoning.
+#
+# Shape of a turn:
+#
+#   1. register Herald's MCP server at the Herald location (opencode.ensure_mcp)
+#   2. create a session there with a deny-all-but-Herald permission ruleset,
+#      or reuse the one being resumed (switching its model if asked)
+#   3. attach the constitution, a skills index and the caller's system text
+#      as one durable instruction entry
+#   4. subscribe to /api/event, then POST the prompt
+#   5. read events for this session: text, reasoning, tool calls, steps;
+#      forward steers as `delivery: "steer"`; `/stop` is POST /interrupt
+#   6. when the execution ends with nothing of ours left in the inbox, read
+#      the session's messages for the reply, tokens, cost and rate limits
+#   7. Herald-side Stop hook: lint the reply with prose.py and ask once for a
+#      rewrite, exactly as tools/prose_hook.py did under Claude Code
+#   8. cycles' structured output: schema in the prompt, JSON parsed from the
+#      reply, one repair turn if it does not parse
+# --------------------------------------------------------------------------
+
+class _RemoteRun:
+    """Stands in for a Popen in `_active`, so `cancel()` and `steer()` see a
+    live run while the turn is executing on the OpenCode server."""
+
+    def __init__(self):
+        self.done = threading.Event()
+
+    def poll(self):
+        return 0 if self.done.is_set() else None
+
+
+_OPENCODE_TOOLS_NOTE = """\
+# How you act here
+
+You are running inside an OpenCode session, but your hands are Herald's MCP
+tools, which run on the machine where Herald and its ledger live:
+`herald_shell`, `herald_read`, `herald_write`, `herald_edit`, `herald_glob`
+and `herald_grep`. Relative paths resolve against Herald's checkout
+({root}); `ledger/` there is the memory, and `herald ...` commands run with
+`herald_shell`. The session's own working directory and any built-in shell or
+file tools belong to a different machine and are disabled. Web fetch and web
+search are available for public pages.
+
+Every tool call passes Herald's safety rules first. A blocked call says why;
+do not look for another way around it.
+"""
+
+_OPENCODE_PRIVATE_NOTE = """\
+This session's tools are the private set (`herald-private_*`): they read and
+cannot write, and the shell accepts read-only commands.
+"""
+
+
+def _skills_index() -> str:
+    """Name, description and path of every skill a Claude Code session in the
+    checkout would have discovered on its own."""
+    seen, rows = set(), []
+    for base in (config.ROOT / ".claude" / "skills", config.ROOT / "skills"):
+        if not base.is_dir():
+            continue
+        for skill in sorted(base.glob("*/SKILL.md")):
+            name = skill.parent.name
+            if name in seen:
+                continue
+            seen.add(name)
+            try:
+                head = skill.read_text(errors="replace")[:3000]
+            except OSError:
+                continue
+            m = re.search(r"^description:\s*(.+)$", head, re.M)
+            desc = (m.group(1).strip().strip('"') if m else "")[:600]
+            rel = skill.relative_to(config.ROOT) if skill.is_relative_to(config.ROOT) else skill
+            rows.append(f"- {name} ({rel}): {desc}")
+    if not rows:
+        return ""
+    return ("# Skills\n\nRead a skill's SKILL.md with `herald_read` before doing "
+            "the work it describes.\n\n" + "\n".join(rows) + "\n")
+
+
+def _opencode_instructions(append_system_prompt: str | None, *, lean: bool,
+                           private: bool, cwd: Path) -> str:
+    if lean:
+        return "Reply with one word."
+    parts = [_OPENCODE_TOOLS_NOTE.format(root=config.ROOT)]
+    if private:
+        parts.append(_OPENCODE_PRIVATE_NOTE)
+    if cwd and Path(cwd).resolve() != config.ROOT.resolve():
+        parts.append(f"This task's working directory is {cwd}: pass it as `workdir` to "
+                     f"`herald_shell` and use absolute paths under it.\n")
+    constitution = config.ROOT / "CLAUDE.md"
+    try:
+        parts.append(constitution.read_text())
+    except OSError:
+        pass
+    skills = _skills_index()
+    if skills:
+        parts.append(skills)
+    if append_system_prompt:
+        parts.append(append_system_prompt)
+    return "\n\n".join(p.strip() for p in parts if p and p.strip())
+
+
+def _opencode_schema_prompt(prompt: str, schema: dict) -> str:
+    return (prompt + "\n\n---\nWhen you have finished, your final message must be only a "
+            "JSON object that matches this JSON Schema, with no prose and no code fence:\n"
+            + json.dumps(schema, indent=1))
+
+
+def _opencode_parse(text: str) -> dict | None:
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        value = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            value = json.loads(text[start:end + 1])
+        except (json.JSONDecodeError, ValueError):
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _opencode_tool_summary(name: str, tool_input) -> str:
+    name = (name or "tool").removeprefix("herald-private_").removeprefix("herald_")
+    return _tool_summary({"name": name, "input": tool_input if isinstance(tool_input, dict) else {}})
+
+
+_opencode_windows: dict[str, tuple[float, int | None]] = {}
+
+
+def _opencode_window(client, ref: dict) -> int | None:
+    key = f"{ref.get('providerID')}/{ref.get('id')}"
+    hit = _opencode_windows.get(key)
+    if hit and time.monotonic() - hit[0] < 600:
+        return hit[1]
+    window = None
+    try:
+        from . import opencode as oc  # noqa: PLC0415
+        for m in client.models(oc.location()):
+            if m.get("providerID") == ref.get("providerID") and m.get("id") == ref.get("id"):
+                window = (m.get("limit") or {}).get("context")
+                break
+    except Exception:  # noqa: BLE001 -- a missing window only disables a heuristic
+        window = None
+    _opencode_windows[key] = (time.monotonic(), window)
+    return window
+
+
+def _opencode_turn(client, sid: str, text: str, *, state: dict, on_progress,
+                   cancel_key: str | None, timeout: int, idle_timeout: int,
+                   cancelled: threading.Event, steer_queue: queue.Queue,
+                   submitted: list[str] | None = None) -> dict:
+    """Send `text` into session `sid` and follow it to the end of execution.
+
+    Returns {"outcome": succeeded|failed|interrupted|timeout|cancelled,
+    "error": str|None, "first_message": id of the prompt}. Steers queued for
+    `cancel_key` are forwarded as they arrive; a steer that lands after the
+    agent finished starts another execution, and the turn waits for that too.
+    """
+    from . import opencode as oc  # noqa: PLC0415
+    events: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    connected = threading.Event()
+
+    def pump():
+        backoff = 0.5
+        while not stop.is_set():
+            try:
+                for ev in client.events(stop=stop, read_timeout=max(30, min(idle_timeout, 120))):
+                    if stop.is_set():
+                        return
+                    if ev.get("type") == "server.connected":
+                        connected.set()
+                        events.put({"type": "herald.reconnected"})
+                        backoff = 0.5
+                        continue
+                    data = ev.get("data") or {}
+                    if isinstance(data, dict) and data.get("sessionID") == sid:
+                        events.put(ev)
+            except oc.OpenCodeError as exc:
+                events.put({"type": "herald.stream_error", "error": str(exc)})
+            if stop.wait(backoff):
+                return
+            backoff = min(backoff * 2, 10)
+
+    reader = threading.Thread(target=pump, daemon=True, name=f"opencode-events-{sid[-6:]}")
+    reader.start()
+    debug_trace = getattr(_private, "debug_trace", None)
+    ours: set[str] = set()
+    delivered: set[str] = set()
+    outcome, error = None, None
+    first_message = None
+    interrupt_sent = None
+    hard_deadline = time.monotonic() + timeout if timeout else float("inf")
+    idle_deadline = time.monotonic() + idle_timeout
+
+    def send(message: str) -> None:
+        nonlocal first_message
+        if debug_trace:
+            debug_trace.emit("stdin", {"text": message})
+        item = client.prompt(sid, message, delivery="steer")
+        if item.get("id"):
+            ours.add(item["id"])
+            first_message = first_message or item["id"]
+        if submitted is not None:
+            submitted.append(message)
+
+    try:
+        connected.wait(10)
+        send(text)
+        while True:
+            now = time.monotonic()
+            if cancelled.is_set():
+                if interrupt_sent is None:
+                    interrupt_sent = now
+                    with contextlib.suppress(oc.OpenCodeError):
+                        client.interrupt(sid)
+                elif now - interrupt_sent > 15:
+                    outcome = "cancelled"
+                    break
+            if now >= hard_deadline or now >= idle_deadline:
+                outcome = "timeout"
+                error = (f"opencode hit its {timeout}s ceiling" if now >= hard_deadline
+                         else f"opencode went silent for {idle_timeout}s")
+                with contextlib.suppress(oc.OpenCodeError):
+                    client.interrupt(sid)
+                break
+            while not cancelled.is_set() and not steer_queue.empty():
+                send(steer_queue.get_nowait())
+            try:
+                ev = events.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            kind = ev.get("type") or ""
+            data = ev.get("data") or {}
+            if debug_trace:
+                debug_trace.emit("stdout", json.dumps(ev)[:20000])
+            if kind == "herald.stream_error":
+                continue
+            if kind == "herald.reconnected":
+                # Events may have been missed while the stream was down. If the
+                # session went idle in the gap, the execution is over.
+                try:
+                    info = client.session(sid)
+                except oc.OpenCodeError:
+                    continue
+                busy, idle = (info.get("time") or {}).get("busy"), (info.get("time") or {}).get("idle")
+                if idle and (not busy or idle >= busy) and state.get("started") and not (ours - delivered):
+                    outcome = info.get("outcome") or "succeeded"
+                    break
+                continue
+            idle_deadline = time.monotonic() + idle_timeout
+            mark = state.get("mark") or state.get("t0")
+            if kind == "session.inbox.delivered":
+                delivered.add(data.get("inboxID"))
+            elif kind == "session.execution.started":
+                if not state.get("started"):
+                    state["started"] = True
+                    _mark(state, "startup", None, state["t0"])
+            elif kind == "session.text.ended":
+                body = (data.get("text") or "").strip()
+                if body and on_progress:
+                    on_progress(Progress("text", body))
+            elif kind == "session.reasoning.ended":
+                body = (data.get("text") or "").strip()
+                if body and on_progress:
+                    on_progress(Progress("thinking", body))
+            elif kind == "session.tool.called":
+                summary = _opencode_tool_summary(data.get("name") or state.get("tool_names", {}).get(data.get("id")),
+                                                 data.get("input"))
+                state.setdefault("pending_tools", {})[data.get("id")] = (
+                    (summary.split(":", 1)[0]), time.monotonic(), summary)
+                if on_progress:
+                    on_progress(Progress("tool", summary))
+                if cancel_key:
+                    with _active_lock:
+                        entry = _active.get(cancel_key)
+                        if entry is not None:
+                            entry["progress"] = summary
+            elif kind == "session.tool.input.started":
+                state.setdefault("tool_names", {})[data.get("id")] = data.get("name")
+            elif kind in ("session.tool.success", "session.tool.failed"):
+                pend = state.setdefault("pending_tools", {}).pop(data.get("id"), None)
+                if pend:
+                    _mark(state, "tool", pend[0], pend[1], pend[2])
+            elif kind == "session.step.ended":
+                if mark is not None:
+                    _mark(state, "model", None, mark)
+                state["round_trips"] = state.get("round_trips", 0) + 1
+                limit = ((data.get("native") or {}).get("rateLimit") or {})
+                if limit.get("status") == "rejected":
+                    state["rate_limited"] = True
+            elif kind == "session.step.failed":
+                error = json.dumps(data.get("error") or data)[:2000]
+            elif kind == "session.retry.scheduled":
+                state["retry_note"] = json.dumps(data)[:500]
+            elif kind in ("session.execution.succeeded", "session.execution.failed",
+                          "session.execution.interrupted"):
+                outcome = kind.rsplit(".", 1)[1]
+                if kind == "session.execution.failed" and data.get("error"):
+                    error = json.dumps(data["error"])[:2000]
+                if cancelled.is_set():
+                    outcome = "cancelled"
+                    break
+                if ours - delivered:
+                    continue  # a steer of ours is queued and starts another execution
+                if cancel_key:
+                    with _active_lock:
+                        entry = _active.get(cancel_key)
+                        pending = not steer_queue.empty()
+                        if entry is not None and not pending:
+                            entry["accepting_steers"] = False
+                else:
+                    pending = not steer_queue.empty()
+                if pending:
+                    outcome = None
+                    continue
+                break
+    finally:
+        stop.set()
+    return {"outcome": outcome, "error": error, "first_message": first_message}
+
+
+def _opencode_reply(client, sid: str, since: str | None) -> dict:
+    """The reply and accounting of the turn that began with message `since`."""
+    rows = client.messages(sid, limit=200, order="desc")
+    turn = []
+    for m in rows:
+        if m.get("id") == since:
+            break
+        turn.append(m)
+    assistants = [m for m in reversed(turn) if m.get("type") == "assistant"]
+
+    def text_of(m):
+        return "\n\n".join((c.get("text") or "") for c in m.get("content") or []
+                           if isinstance(c, dict) and c.get("type") == "text").strip()
+
+    final = ""
+    if assistants:
+        final = text_of(assistants[-1])
+        if not final:
+            for m in reversed(assistants):
+                final = text_of(m)
+                if final:
+                    break
+    usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+             "cache_creation_input_tokens": 0}
+    cost = 0.0
+    for m in assistants:
+        t = m.get("tokens") or {}
+        usage["input_tokens"] += int(t.get("input") or 0)
+        usage["output_tokens"] += int(t.get("output") or 0) + int(t.get("reasoning") or 0)
+        usage["cache_read_input_tokens"] += int((t.get("cache") or {}).get("read") or 0)
+        usage["cache_creation_input_tokens"] += int((t.get("cache") or {}).get("write") or 0)
+        cost += float(m.get("cost") or 0)
+    context = None
+    limited = False
+    error = None
+    if assistants:
+        last = assistants[-1]
+        t = last.get("tokens") or {}
+        context = (int(t.get("input") or 0) + int((t.get("cache") or {}).get("read") or 0)
+                   + int((t.get("cache") or {}).get("write") or 0)) or None
+        rate = ((last.get("native") or {}).get("rateLimit") or {})
+        limited = rate.get("status") == "rejected"
+        if last.get("error"):
+            error = json.dumps(last["error"])[:2000] if not isinstance(last["error"], str) else last["error"]
+    return {"text": final, "usage": usage, "cost": cost, "context_tokens": context,
+            "rate_limited": limited, "error": error, "steps": len(assistants)}
+
+
+def _remember_private_session(sid: str) -> None:
+    scratch = _private_scratch()
+    if scratch is None:
+        return
+    with contextlib.suppress(OSError):
+        with (Path(scratch) / "opencode-sessions").open("a") as fh:
+            fh.write(sid + "\n")
+
+
+def _run_opencode(prompt: str, *, model: str | None, effort: str | None, cwd: Path,
+                  timeout: int, idle_timeout: int, append_system_prompt: str | None,
+                  json_schema: dict | None, resume: str | None, on_progress=None,
+                  cancel_key: str | None = None, timing: dict | None = None,
+                  lean: bool = False, label: str = "",
+                  submitted: list[str] | None = None,
+                  ) -> tuple[int, dict | None, int | None, str, str, bool]:
+    from . import opencode as oc  # noqa: PLC0415
+    client = oc.Client()
+    private = _private_scratch() is not None
+    state: dict = {"t0": time.monotonic(), "mark": None, "phases": [], "pending_tools": {},
+                   "round_trips": 0}
+    cancelled = threading.Event()
+    steer_queue: queue.Queue = queue.Queue()
+    run = _RemoteRun()
+    sid = resume
+    out = ""
+    ref = oc.model_ref(model, effort)
+    try:
+        if not lean:
+            oc.ensure_mcp(client, private=private)
+        if resume:
+            try:
+                info = client.session(resume)
+            except oc.OpenCodeError as exc:
+                if exc.status == 404:
+                    return (1, {"is_error": True, "session_id": None,
+                                "result": f"No conversation found with session ID: {resume}"},
+                            None, "", str(exc), False)
+                raise
+            current = info.get("model") or {}
+            if (current.get("providerID"), current.get("id"), current.get("variant")) != \
+                    (ref.get("providerID"), ref.get("id"), ref.get("variant")):
+                client.switch_model(resume, ref)
+        else:
+            info = client.create_session(
+                directory=oc.location(), title=(label or "herald")[:80], model=ref,
+                permissions=oc.permissions(private=private, lean=lean),
+                metadata={"herald": {"label": label, "private": private, "lean": lean}})
+            sid = info["id"]
+            if private:
+                _remember_private_session(sid)
+        out = json.dumps({"session_id": sid}) + "\n"
+        if on_progress and not lean:
+            on_progress(Progress("session", sid))
+        client.set_instruction(sid, "herald", _opencode_instructions(
+            append_system_prompt, lean=lean, private=private, cwd=cwd))
+        if cancel_key:
+            with _active_lock:
+                _active[cancel_key] = {"proc": run, "cancelled": cancelled,
+                                       "steer_queue": steer_queue,
+                                       "accepting_steers": not lean, "progress": "",
+                                       "protocol_cancel": True}
+        text = _opencode_schema_prompt(prompt, json_schema) if json_schema else prompt
+        turn_kwargs = dict(state=state, on_progress=on_progress, cancel_key=cancel_key,
+                           timeout=timeout, idle_timeout=idle_timeout, cancelled=cancelled,
+                           steer_queue=steer_queue, submitted=submitted)
+        turn = _opencode_turn(client, sid, text, **turn_kwargs)
+        if turn["outcome"] == "cancelled":
+            return (130, None, None, out, "cancelled", True)
+        if turn["outcome"] == "timeout":
+            return (124, None, None, out, turn["error"] or "opencode timed out", False)
+        reply = _opencode_reply(client, sid, _message_before(client, sid, turn["first_message"]))
+        if turn["outcome"] != "succeeded":
+            message = turn["error"] or reply["error"] or f"OpenCode execution {turn['outcome']}"
+            limited = state.get("rate_limited") or reply["rate_limited"]
+            return (1, {"is_error": True, "session_id": sid, "result": message,
+                        "api_error_status": 429 if limited else None,
+                        "usage": reply["usage"]}, reply["context_tokens"], out, message, False)
+        final = reply["text"]
+        structured = None
+        extra = {"usage": reply["usage"], "cost": reply["cost"]}
+
+        def again(message: str) -> dict | None:
+            more = _opencode_turn(client, sid, message, **turn_kwargs)
+            if more["outcome"] != "succeeded":
+                return None
+            r = _opencode_reply(client, sid, _message_before(client, sid, more["first_message"]))
+            for k in extra["usage"]:
+                extra["usage"][k] += r["usage"].get(k) or 0
+            extra["cost"] += r["cost"]
+            return r
+
+        if json_schema:
+            structured = _opencode_parse(final)
+            if structured is None and not cancelled.is_set():
+                r = again("Your last message was not a JSON object matching the schema. "
+                          "Reply again with only that JSON object: no prose, no code fence.")
+                if r is not None:
+                    reply = r
+                    final = r["text"]
+                    structured = _opencode_parse(final)
+        elif not lean and not cancelled.is_set():
+            final, rewritten = _opencode_prose(final, sid, on_progress, again)
+            if rewritten is not None:
+                reply = rewritten
+        payload = {"result": final, "session_id": sid, "is_error": False,
+                   "total_cost_usd": extra["cost"] or None, "usage": extra["usage"],
+                   "num_turns": state.get("round_trips") or None,
+                   "structured_output": structured,
+                   "context_window": _opencode_window(client, ref)}
+        return (0, payload, reply["context_tokens"], out, "", False)
+    except oc.OpenCodeError as exc:
+        return (1, {"is_error": True, "session_id": sid, "result": str(exc)}, None, out, str(exc),
+                cancelled.is_set())
+    finally:
+        run.done.set()
+        if cancel_key:
+            with _active_lock:
+                if _active.get(cancel_key, {}).get("proc") is run:
+                    _active.pop(cancel_key, None)
+        if timing is not None:
+            timing["phases"] = state.get("phases") or []
+            timing["round_trips"] = state.get("round_trips") or 0
+        if lean and sid and not resume:
+            with contextlib.suppress(Exception):
+                client.delete_session(sid)
+
+
+def _message_before(client, sid: str, first: str | None) -> str | None:
+    """The id that bounds a turn's messages from below: the message just
+    before the prompt that opened it, so the prompt itself is inside."""
+    if not first:
+        return None
+    rows = client.messages(sid, limit=200, order="desc")
+    for i, m in enumerate(rows):
+        if m.get("id") == first:
+            return rows[i + 1]["id"] if i + 1 < len(rows) else None
+    return None
+
+
+def _opencode_prose(text: str, sid: str, on_progress, again) -> tuple[str, dict | None]:
+    """tools/prose_hook.py, run by Herald where Claude Code used to run it.
+
+    A flagged reply goes back into the same session once, with the list, and
+    the rewrite is what the caller gets. The draft is retracted from the
+    progress stream so a surface holding it as a possible answer drops it."""
+    if not text.strip():
+        return text, None
+    try:
+        hook = _load_prose_hook()
+        allowed, feedback = hook.decide({"last_assistant_message": text, "session_id": sid})
+    except Exception:  # noqa: BLE001 -- fails open, as the hook did
+        return text, None
+    if allowed:
+        return text, None
+    if on_progress:
+        on_progress(Progress("retract", _STOP_HOOK_FEEDBACK + " " + feedback))
+    r = again(_STOP_HOOK_FEEDBACK + " " + feedback)
+    if r is None or not r["text"].strip():
+        return text, None
+    with contextlib.suppress(Exception):
+        hook.decide({"last_assistant_message": r["text"], "session_id": sid,
+                     "stop_hook_active": True})
+    return r["text"], r
+
+
+_prose_hook = None
+
+
+def _load_prose_hook():
+    global _prose_hook
+    if _prose_hook is None:
+        import importlib.util  # noqa: PLC0415
+        spec = importlib.util.spec_from_file_location(
+            "herald_prose_hook", config.ROOT / "tools" / "prose_hook.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _prose_hook = module
+    return _prose_hook
+
+
+def forget_opencode_sessions(scratch) -> int:
+    """Delete the OpenCode sessions a private scratch directory recorded.
+    Called by `private.destroy`. Returns how many were deleted."""
+    path = Path(scratch) / "opencode-sessions"
+    try:
+        ids = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+    except OSError:
+        return 0
+    from . import opencode as oc  # noqa: PLC0415
+    client = oc.Client()
+    n = 0
+    for sid in dict.fromkeys(ids):
+        with contextlib.suppress(Exception):
+            client.delete_session(sid)
+            n += 1
+    return n
+
+
 def _run_process(engine: str, cmd: list[str], prompt: str, *, write, steerable: bool,
                  handler, finish, cwd: Path, timeout: int, idle_timeout: int,
                  on_progress=None, cancel_key: str | None = None,
@@ -2431,7 +3020,13 @@ def think(prompt: str, *, label: str,
         if resolve_engine(engine) == "kiro":
             return Result(ok=False, engine="kiro", model=model,
                           error="Kiro private sessions are not supported; choose Claude or Codex.")
-        reason = private_mod.unavailable()
+        if resolve_engine(engine) == "opencode":
+            from . import opencode as oc  # noqa: PLC0415
+            reason = None if oc.mcp_token(private=True) else (
+                "Private sessions on the OpenCode engine need Herald's private MCP "
+                "token (HERALD_MCP_PRIVATE_TOKEN), which is not set.")
+        else:
+            reason = private_mod.unavailable()
         if reason:
             return Result(ok=False, engine=engine or "", model=model, error=reason)
         _private.scratch = Path(private)
@@ -2467,6 +3062,9 @@ def think(prompt: str, *, label: str,
               normalize_effort(effort) or normalize_effort(config.get(f"{block}.effort")))
     if model is None:
         model = config.get(f"{block}.model")
+    if model is None and engine == "opencode":
+        from . import opencode as oc  # noqa: PLC0415
+        model = oc.default_model()
     # Who decides what a Claude session may do without asking. Since 4 Oct 2026
     # this is Herald's `safety.engine_mode`, per surface: "auto" keeps Claude's
     # own classifier on top of Herald's guard; "herald" makes the guard
@@ -2494,6 +3092,12 @@ def think(prompt: str, *, label: str,
         add_dirs.append(home)
 
     def _run_launch(text: str, resume_id: str | None, timing: dict):
+        if engine == "opencode":
+            return _run_opencode(
+                text, model=model, effort=effort, cwd=cwd, timeout=timeout,
+                idle_timeout=idle_timeout, append_system_prompt=append_system_prompt,
+                json_schema=json_schema, resume=resume_id, on_progress=on_progress,
+                cancel_key=cancel_key, timing=timing, lean=lean, label=label)
         if engine == "kiro":
             try:
                 return _run_kiro(text, model=model, effort=effort, cwd=cwd,
@@ -2697,6 +3301,12 @@ def think(prompt: str, *, label: str,
 def interactive(engine: str | None = None) -> int:
     """A first-party terminal conversation with the selected provider."""
     engine = resolve_engine(engine)
+    if engine == "opencode":
+        from . import opencode as oc  # noqa: PLC0415
+        print("The opencode engine has no terminal CLI in this container. Open the "
+              f"OpenCode server ({oc.base_url()}) in its web UI or attach a TUI to it "
+              f"(`opencode attach {oc.base_url()}`), or talk to Herald over chat.")
+        return 1
     settings = config.engine_settings(engine)
     cmd = [settings.get("cmd") or engine]
     if engine == "kiro":

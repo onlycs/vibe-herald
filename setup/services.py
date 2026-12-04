@@ -111,12 +111,13 @@ def install_systemd(force: bool = False) -> list[str]:
               "or pass --force if this checkout is meant to replace it.")
     SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
     written = []
-    for source in unit_sources():
-        target = SYSTEMD_DIR / source.name
-        text = render(source.read_text())
+    rendered = {source.name: render(source.read_text()) for source in unit_sources()}
+    rendered.update(extension_units())
+    for name, text in rendered.items():
+        target = SYSTEMD_DIR / name
         if not target.exists() or target.read_text() != text:
             target.write_text(text)
-            written.append(source.name)
+            written.append(name)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
     return written
 
@@ -238,6 +239,7 @@ def launchd_jobs() -> dict[str, dict]:
         jobs[f"{LABEL_PREFIX}.browser"] = _plist(
             f"{LABEL_PREFIX}.browser",
             [python, str(config.ROOT / "bin" / "herald-browser")], keepalive=True)
+    jobs.update(extension_jobs())
     return jobs
 
 
@@ -253,6 +255,60 @@ def chat_wanted() -> bool:
     """The bridge runs once any chat transport is configured."""
     from herald import chat  # noqa: PLC0415
     return chat.available()
+
+
+def extension_job_label(ext_name: str, job_name: str) -> str:
+    return f"{LABEL_PREFIX}.ext.{ext_name}.{job_name}"
+
+
+def extension_jobs() -> dict[str, dict]:
+    """Every enabled extension's manifest `jobs`, as launchd table entries.
+
+    The container supervisor runs this same table, so a job declared once in a
+    manifest runs on a Mac, in a container, and (through `extension_units`)
+    under systemd.
+    """
+    out = {}
+    for ext, job in extensions.jobs():
+        label = extension_job_label(ext.name, job["name"])
+        calendar = [{"Hour": int(t[:2]), "Minute": int(t[3:])} for t in job["at"]]
+        out[label] = _plist(label, job["argv"],
+                            interval=(job.get("every_minutes") or 0) * 60 or None,
+                            calendar=calendar or None,
+                            keepalive=bool(job.get("keepalive")))
+    return out
+
+
+def extension_units() -> dict[str, str]:
+    """unit file name -> text, for every enabled extension's manifest `jobs`.
+
+    `herald-ext-<extension>-<job>.service`, plus a `.timer` for a scheduled
+    one. Times of day are systemd's local time.
+    """
+    import shlex  # noqa: PLC0415
+    out = {}
+    for ext, job in extensions.jobs():
+        stem = f"herald-ext-{ext.name}-{job['name']}"
+        keep = bool(job.get("keepalive"))
+        out[f"{stem}.service"] = (
+            f"[Unit]\nDescription=Herald {ext.name} extension: {job['name']}\n"
+            f"After=network-online.target\n\n[Service]\n"
+            f"Type={'simple' if keep else 'oneshot'}\n"
+            f"WorkingDirectory={config.ROOT}\n"
+            f"ExecStart={shlex.join(job['argv'])}\n"
+            f"Environment=PYTHONUNBUFFERED=1\nEnvironment=HERALD_ROOT={config.ROOT}\n"
+            f"Environment=HERALD_HOME={config.HOME}\n"
+            + ("Restart=always\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n"
+               if keep else ""))
+        if keep:
+            continue
+        when = (f"OnBootSec=2min\nOnUnitActiveSec={job['every_minutes']}min\n"
+                if job.get("every_minutes") else
+                "".join(f"OnCalendar=*-*-* {t}:00\n" for t in job["at"]) + "Persistent=true\n")
+        out[f"{stem}.timer"] = (
+            f"[Unit]\nDescription=Herald {ext.name} extension: {job['name']}\n\n"
+            f"[Timer]\n{when}Unit={stem}.service\n\n[Install]\nWantedBy=timers.target\n")
+    return out
 
 
 def _browse_daemon_wanted() -> bool:
@@ -385,7 +441,10 @@ def wanted_units(chat_configured: bool | None = None) -> list[str]:
                 or (u == "herald-secrets.service" and secretintake.enabled())
                 or (u == "herald-debug.service" and config.get("debug.url"))
                 or (u in ("herald-browser.service", "herald-browser-review.service") and _browser_wanted())
-                or (u == "herald-browse-daemon.service" and _browse_daemon_wanted())]
+                or (u == "herald-browse-daemon.service" and _browse_daemon_wanted())] + [
+            # An extension job's timer, or its service when it is kept alive.
+            name for name in extension_units()
+            if name.endswith(".timer") or f"{name[:-8]}.timer" not in extension_units()]
     if platform_name() in ("launchd", "container"):
         return [label for label in launchd_jobs()
                 if chat_configured or not label.endswith((".chat", ".signal"))]

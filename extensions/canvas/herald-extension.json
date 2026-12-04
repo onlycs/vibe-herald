@@ -1,0 +1,70 @@
+{
+  "name": "canvas",
+  "description": "Canvas LMS (UMD's ELMS by default) through a personal access token: courses, grades, submission state, announcements and inbox headers, with tap-approved writes and courses you can lock to metadata only.",
+  "version": "0.4.0+vibe.1",
+  "upstream": "https://github.com/benmross/herald-canvas",
+  "enabled": false,
+  "setup": [
+    {
+      "key": "canvas.token",
+      "secret": true,
+      "prompt": "A Canvas personal access token (Canvas > Account > Settings > Approved Integrations > New Access Token)"
+    },
+    {
+      "key": "canvas.base_url",
+      "prompt": "Your school's Canvas address (UMD's ELMS unless you change it)",
+      "example": "https://umd.instructure.com",
+      "default": "https://umd.instructure.com",
+      "required": false
+    },
+    {
+      "key": "canvas.metadata_only_courses",
+      "prompt": "Course codes Herald may see only names, dates and grades for, never content or files (for a syllabus that bans AI tools on course materials). Empty for none",
+      "type": "list",
+      "example": "[\"CMSC132\"]",
+      "required": false
+    },
+    {
+      "key": "canvas.upload_roots",
+      "prompt": "Directories a submission may upload files from",
+      "type": "list",
+      "default": [
+        "{HOME}/ledger/raw"
+      ],
+      "required": false
+    },
+    {
+      "key": "canvas.upload_hosts",
+      "prompt": "Storage hosts Canvas may hand uploads to, besides Canvas itself",
+      "type": "list",
+      "default": [
+        "uploads.instructure.com"
+      ],
+      "required": false
+    }
+  ],
+  "provides_capabilities": [
+    {
+      "key": "canvas_api",
+      "title": "Canvas",
+      "summary": "Courses, grades, submission state, announcements and inbox headers.",
+      "secrets": [
+        "canvas.token"
+      ],
+      "setup_hint": "Create a token in Canvas (Account > Settings > Approved Integrations > New Access Token), then herald secret request canvas.token."
+    }
+  ],
+  "steps": [
+    "In Canvas (https://umd.instructure.com for UMD), open Account > Settings, scroll to Approved Integrations and choose + New Access Token. Give it a purpose such as Herald; leave the expiry blank or pick a date you will remember, because Herald stops reading Canvas the day it expires.",
+    "Copy the token Canvas shows once, and paste it into the page Herald sends for canvas.token (herald secret request canvas.token). Never paste it in chat.",
+    "Optional: list the course codes whose syllabus forbids AI tools in canvas.metadata_only_courses, so Herald sees only their dates and grades."
+  ],
+  "sources": {
+    "canvas": {
+      "search": {
+        "announcement": "course",
+        "assignment": "course"
+      }
+    }
+  }
+}

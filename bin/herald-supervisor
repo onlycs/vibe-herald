@@ -2,7 +2,7 @@
 """Run Herald's background jobs where there is no systemd and no launchd.
 
 A container has neither. This process is the container's entrypoint and does
-what the nine systemd units do on a Linux machine: keeps the Telegram bridge
+what the nine systemd units do on a Linux machine: keeps the chat bridge (and signal-cli's daemon)
 and the brain alive, runs the collectors every thirty minutes, and fires the
 cycles at their times of day. The job table is `services.container_jobs()`,
 which is the launchd table, so the three schedulers cannot drift apart.
@@ -141,7 +141,7 @@ class Supervisor:
                 self.waiting_said = True
             self.write_state({}, False)
             return
-        config.reload()   # the Telegram token arrives while this is running
+        config.reload()   # chat settings arrive while this is running
         jobs = services.container_jobs()
         now = dt.datetime.now(config.tz())
         clock = time.time()
@@ -150,7 +150,7 @@ class Supervisor:
                 continue
             if due(job, now, self.last_start.get(label), self.fired, clock):
                 self.start(label, job)
-        # A job dropped from the table (Telegram unconfigured) is stopped.
+        # A job dropped from the table (chat unconfigured) is stopped.
         for label in [l for l in self.procs if l not in jobs]:
             self.procs[label].terminate()
         if len(self.fired) > 200:

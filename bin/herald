@@ -1117,6 +1117,8 @@ def cmd_ext(args) -> int:
                 parts.append(f"{len(ext.cycles())} cycle(s)")
             if ext.units():
                 parts.append(f"{len(ext.units())} unit(s)")
+            if ext.jobs():
+                parts.append(f"{len(ext.jobs())} job(s)")
             if ext.skills():
                 parts.append(f"{len(ext.skills())} skill(s)")
             if ext.hooks():
@@ -1269,6 +1271,9 @@ def cmd_ext(args) -> int:
         _print_sync(report)
         if ext.units():
             print(_c("  it ships systemd units: run tools/install-units.sh", DIM))
+        if ext.jobs():
+            print(_c("  it has scheduled jobs: `herald services install` (the "
+                     "container's supervisor picks them up by itself)", DIM))
         return 0
 
     if args.action == "sync":
@@ -1282,7 +1287,8 @@ def _print_provides(ext) -> None:
     for label, items in (("collectors", list(ext.collectors())),
                          ("cycles", list(ext.cycles())),
                          ("skills", [p.name for p in ext.skills()]),
-                         ("units", [p.name for p in ext.units()])):
+                         ("units", [p.name for p in ext.units()]),
+                         ("jobs", [j["name"] for j in ext.jobs()])):
         if items:
             print(f"    {label}: {', '.join(items)}")
     if ext.hooks():

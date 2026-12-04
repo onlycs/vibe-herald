@@ -329,7 +329,7 @@ def agent_env() -> dict:
     return env
 
 
-ENGINE_NAMES = ("claude", "codex", "kiro")
+ENGINE_NAMES = ("opencode", "claude", "codex", "kiro")
 
 
 def enabled_engines() -> tuple[str, ...]:
