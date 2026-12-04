@@ -51,7 +51,7 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 ### 2. Chat surfaces: Signal (primary), Matrix (fallback), Telegram removed (branch: wip/chat)
 - [x] transport-agnostic chat layer (`lib/herald/chat/`), migration 0014
 - [x] Signal transport over signal-cli JSON-RPC (HTTP daemon in the container)
-- [x] Matrix transport over the client-server API (no E2EE; see Decisions)
+- [x] Matrix transport, end-to-end encrypted (wip/matrix-e2ee; Decisions "Matrix E2EE")
 - [x] bridge ported (`bin/herald-chat`), commands, threads, attachments,
       splitting, progress, owner-only auth, approvals/questions, outbox and
       turn recovery
@@ -149,7 +149,9 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
   and the doctor's model check retries once for a new location's lazily
   loaded model list. The OpenCode pod's init creates /data/herald.
 
-- Matrix has no E2EE (rooms must be unencrypted).
+- Matrix: no server-side key backup (the crypto store on the volume is the
+  only copy of the bot's Megolm sessions); emoji verification is tested
+  against matrix-nio standing in for Element, not against Element itself.
 - signal-cli `--receive-mode on-start`: messages received while the bridge was
   down are lost if signal-cli also restarts before the bridge reads them.
 - Chat commands and card answers are not journaled; one arriving in the instant
@@ -289,9 +291,8 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
     `m.reaction`, `m.typing`, uploads to `/_matrix/media/v3/upload`, downloads
     from the authenticated `/_matrix/client/v1/media/download` with a legacy
     fallback. Outbox sends reuse a transaction id so retries are deduplicated.
-    **No E2EE**: rooms must be unencrypted; an encrypted event gets a one-time
-    notice. Adding it means matrix-nio[e2e] (libolm), a crypto store on the
-    volume and device verification; deferred.
+    (Superseded: Matrix is now end-to-end encrypted through matrix-nio; see
+    "Matrix E2EE" below.)
 20. **Primary and fallback.** `chat.primary` (default `signal`) gets digests and
     alerts; on a failed send `chat.deliver` tries the other configured
     transport's home (Matrix: `matrix.home_room`, else a direct room created on
@@ -433,6 +434,53 @@ C7. **Chat secret intake** (`secretintake.request_chat`, `herald secret
     or, for handler requests, as the next message; `cancel` withdraws. The
     message itself stays on the chat network; the reply asks Angad to delete it.
 
+### Matrix E2EE (branch wip/matrix-e2ee)
+
+M1. **Crypto stack: matrix-nio 0.26 `[e2e]`, which runs on vodozemac.**
+    Options checked (Dec 2026): mautrix-python's `encryption` extra still
+    needs python-olm (libolm, deprecated); vodozemac's own Python bindings
+    are only primitives (Account, Session, GroupSession, Sas) with no
+    device tracking, key sharing or store; matrix-rust-sdk has no maintained
+    Python crypto bindings on PyPI. matrix-nio moved its `e2e` extra from
+    python-olm to vodozemac in 0.26 (July 2026) and brings Olm/Megolm,
+    to-device key sharing, key requests, encrypted attachments, a SQLite
+    crypto store and legacy SAS. Pinned `>=0.26,<0.27` because the transport
+    uses two of its internals (`_send`, the olm machine's outgoing queue).
+M2. **What nio lacks, Herald adds** (lib/herald/chat/matrix_crypto.py and
+    matrix.py): cross-signing (keys generated and signed with `cryptography`'s
+    Ed25519, uploaded with password UIA, or reported as a MAS approval URL
+    when the server wants a browser approval to replace existing keys); the
+    bot's device signed by its self-signing key; owner trust (TOFU pin of the
+    owner's master key, devices trusted only if their pinned identity signed
+    them, others blacklisted and reported); verification requests and the
+    in-room flow Element uses to verify another user (nio does only to-device
+    start/accept/key/mac), with the MAC also covering the bot's master key so
+    Element marks the bot *user* verified.
+M3. **Never plaintext.** nio's `room_send` sends reactions unencrypted; the
+    transport encrypts every event type itself, refuses a room whose
+    encryption state is missing (a room once seen encrypted is remembered),
+    turns encryption on in an unencrypted room before the first send, and
+    drops plaintext (or undecryptable, or unverified-device) events received
+    in encrypted rooms, telling the owner once.
+M4. **Stable device.** `$HERALD_HOME/matrix/` (volume): `session.json`
+    (user, device, token; 0600), `store/` (nio SQLite crypto store pickled
+    with the generated secret `matrix.store_key`), `cross_signing.json`
+    (0600), `trust.json`. Password login happens once; a revoked token
+    re-logs in with the same device id; a token for a different device than
+    the store is refused.
+M5. **Owner identity change:** Matrix sends stop (`hold`), the owner is told
+    on the other network, and `/matrix trust` or an emoji verification
+    covering the new master key resumes.
+M6. **Key backup: not done** (optional in the brief). The bot's Megolm
+    sessions live only in the crypto store on the volume; losing the volume
+    loses the bot's ability to read old messages, which a restored backup of
+    the volume covers. The owner's own history is unaffected.
+M7. Tests: tests/fakematrix.py (an in-memory homeserver) with two real nio
+    clients exchanging Olm/Megolm traffic (messages, reactions, edits,
+    encrypted files both ways), cross-signing with password UIA and the MAS
+    approval case, TOFU trust and identity change, both emoji verification
+    flows. tests/test_matrix_e2ee.py.
+
 ## Needs from Angad
 
 - `OPENCODE_SERVER_PASSWORD` in the Herald pod's environment (Secret), and a
@@ -442,9 +490,13 @@ C7. **Chat secret intake** (`secretintake.request_chat`, `herald secret
 - Signal: register `theangadbot.01` with signal-cli into `$HERALD_HOME/signal-cli`
   at deploy; set `signal.account` (the number or ACI it is registered under; or
   env `HERALD_SIGNAL_ACCOUNT`) and `signal.owner` (Angad's ACI or number).
-- Matrix (optional fallback): `matrix.homeserver`, `matrix.user_id`,
-  `matrix.owner`, secret `matrix.access_token` (or env
-  `HERALD_MATRIX_ACCESS_TOKEN`); rooms unencrypted.
+- Matrix (fallback, E2EE): `matrix.homeserver`
+  (`https://matrix-client.matrix.org`), `matrix.user_id` (the bot),
+  `matrix.owner` (`@angadtendulkar4:matrix.org`), secret `matrix.password`
+  (or `matrix.access_token` + `matrix.device_id`). If the bot account already
+  has cross-signing keys, approve the reset link Herald sends, then
+  `/matrix crosssign`. Optionally verify Herald from Element (emoji over
+  Signal, `/matrix yes`).
 
 - Purelymail app password (Account > Security > App passwords), then
   `herald setup --step mail` (or secrets `purelymail.username`,

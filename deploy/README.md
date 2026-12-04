@@ -80,7 +80,8 @@ browser's own push service, not through the ingress).
 | `HERALD_BRIDGE_URL` | recommended | config `bridge.url` | the browser bridge's public https URL (the ingress), shown with `/pair` codes and used as the Web Push contact |
 | `HERALD_BRIDGE_PORT`, `HERALD_BRIDGE_HOST` | no | `8791`, `0.0.0.0` | browser bridge listener |
 | `HERALD_SIGNAL_ACCOUNT` | no | config `signal.account` | the account signal-cli is registered under (the bot's ACI, or its number) |
-| `HERALD_MATRIX_ACCESS_TOKEN` | no | secret `matrix.access_token` | Matrix bot token |
+| `HERALD_MATRIX_PASSWORD` | no | secret `matrix.password` | the Matrix bot's password: first login, re-login on the same device if the token is revoked, cross-signing setup |
+| `HERALD_MATRIX_ACCESS_TOKEN` | no | secret `matrix.access_token` | instead of a password login: a token (with config `matrix.device_id`) |
 | `HERALD_CONFIG_OVERLAY` | recommended | | path of a JSON file (mount a ConfigMap) merged **over** `config.json` |
 | `HERALD_SECRETS_OVERLAY` | recommended | | path of a JSON file (mount a Secret) merged **over** `secrets.json` |
 | `HERALD_AUTOSTART` | no | `1` | `0` keeps the supervisor idle until `herald services enable` (e.g. to finish the setup interview first) |
@@ -104,9 +105,9 @@ anything Herald writes to its own config, so keep it to what should not drift:
     "owner": "<Angad's Signal ACI (UUID) or phone number>"
   },
   "matrix": {
-    "homeserver": "https://matrix.example.org",
-    "user_id": "@herald:example.org",
-    "owner": "@angad:example.org"
+    "homeserver": "https://matrix-client.matrix.org",
+    "user_id": "@<bot localpart>:matrix.org",
+    "owner": "@angadtendulkar4:matrix.org"
   },
   "chat": {"primary": "signal", "transports": ["signal", "matrix"]},
   "canvas": {"base_url": "https://umd.instructure.com"},
@@ -122,7 +123,7 @@ Mount at e.g. `/etc/herald-secrets/secrets.json`, set
 ```json
 {
   "purelymail": {"username": "<full address>", "password": "<Purelymail app password>"},
-  "matrix": {"access_token": "<bot access token>"},
+  "matrix": {"password": "<the bot account's password>"},
   "transit": {"wmata_api_key": "<developer.wmata.com key>"}
 }
 ```
@@ -170,8 +171,37 @@ group with just Angad and the bot as another conversation. Approvals and
 questions arrive as cards with a code (`A7`); answer `yes A7`, quote the card,
 or react 👍/👎.
 
-**Matrix (fallback).** Homeserver URL, bot MXID, owner MXID, bot access token.
-Rooms must be unencrypted (E2EE is not implemented).
+**Matrix (fallback), end-to-end encrypted.** Config `matrix.homeserver`
+(`https://matrix-client.matrix.org` for matrix.org), `matrix.user_id` (the
+bot), `matrix.owner` (`@angadtendulkar4:matrix.org`), and the secret
+`matrix.password`. Alternatively `matrix.access_token` plus config
+`matrix.device_id` (a token without its device id is refused, because the
+crypto store belongs to one device); the password is still needed for
+cross-signing.
+
+- **Login happens once.** Herald logs in with the localpart as an `m.id.user`
+  identifier (what matrix.org's MAS accepts), then keeps the device in
+  `/home/herald/.herald/matrix/session.json`. A restart restores it; a revoked
+  token is replaced by logging in again *on the same device*. Never delete
+  that directory: it is the crypto store (`store/`, encrypted with the
+  generated secret `matrix.store_key`), the session and the bot's
+  cross-signing keys (`cross_signing.json`). Losing it means a new device and
+  messages Herald can no longer read.
+- **Cross-signing** is set up on first start: Herald creates the bot's keys
+  and signs its device, so Element shows the device as verified by the bot.
+  matrix.org allows the *first* upload without a password; if the bot account
+  already has cross-signing keys (it was ever opened in Element), replacing
+  them needs approval in a browser: Herald sends the link over Signal, approve
+  it while signed in as the bot, then send `/matrix crosssign`.
+- **Trust.** Your devices are trusted when your own cross-signing identity
+  signed them (pinned the first time Herald sees it). A device it did not sign
+  gets no room keys and is reported. If your identity changes, Herald stops
+  sending on Matrix and tells you on Signal; `/matrix trust` accepts it.
+- **Verifying Herald** from Element (its user page > Verify): Herald posts the
+  emoji over Signal; reply `/matrix yes` if they match.
+- Every room is encrypted: Herald creates rooms with encryption and turns it
+  on in a room you invite it to; it never sends or reads plaintext there.
+- `/matrix status` shows the device, cross-signing and your devices' trust.
 
 **Mail, calendar, tasks, contacts (Purelymail).** `purelymail.username` and
 `purelymail.password` (an app password). Defaults: IMAP
