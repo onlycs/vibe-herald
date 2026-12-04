@@ -201,7 +201,7 @@ class SessionStore:
             # Usually a stale token. Refresh once and replay; never more.
             csrf = self._refresh_csrf()
             if csrf:
-                headers["X-CSRF-Token"] = csrf
+                headers = {**headers, "X-CSRF-Token": csrf}
                 response = http(self.session, method, self.base + path, headers=headers, **kwargs)
         return response
 

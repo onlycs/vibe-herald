@@ -15,7 +15,7 @@ sys.path.insert(0, str(_EXT.parents[1] / "lib"))
 sys.path.insert(0, str(_EXT / "lib"))
 
 from herald import db  # noqa: E402
-from canvas_access.auth import AuthRequired, CanvasError, PersonalToken, base_url  # noqa: E402
+from canvas_access.auth import AuthRequired, CanvasError, base_url  # noqa: E402
 from canvas_access.client import Client  # noqa: E402
 from canvas_access.files import prepare_file, submit, upload  # noqa: E402
 from canvas_access.sync import collect_api, collect_news  # noqa: E402
@@ -51,66 +51,26 @@ def tearDownModule():
     _pin.stop()
 
 
-class AuthTests(unittest.TestCase):
-    """A personal access token: read from secrets, never refreshed, and a
-    rejection of the token we hold is final."""
-
-    def secret(self, value):
-        return patch("canvas_access.auth.config.secret",
-                     side_effect=lambda key, default=None: value if key == "canvas.token" else default)
-
-    def test_token_comes_from_the_secret(self):
-        with self.secret("test-token"):
-            self.assertEqual(PersonalToken(BASE).access_token(), "test-token")
-
-    def test_missing_token_says_how_to_make_one(self):
-        with self.secret(None), self.assertRaisesRegex(AuthRequired, "New Access Token"):
-            PersonalToken(BASE).access_token()
-
-    def test_rejected_token_is_final_not_retried(self):
-        with self.secret("test-token"), self.assertRaisesRegex(AuthRequired, "rejected"):
-            PersonalToken(BASE).access_token(rejected="test-token")
-
-    def test_a_newer_token_than_the_rejected_one_is_used(self):
-        with self.secret("test-new"):
-            self.assertEqual(PersonalToken(BASE).access_token(rejected="test-old"), "test-new")
-
+class BaseUrlTests(unittest.TestCase):
     def test_base_url_defaults_to_umd_and_must_be_a_bare_https_origin(self):
-        with patch("canvas_access.auth.config.get", return_value=None):
+        with patch("canvas_access.auth.config.get", side_effect=lambda key, default=None: default):
             self.assertEqual(base_url(), "https://umd.instructure.com")
-        for bad in ("http://school.instructure.com", "https://user:pw@school.instructure.com",
-                    "https://school.instructure.com/courses", "https://school.instructure.com:8443"):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                PersonalToken(bad)
-
-    def test_rejected_token_on_a_live_request_raises_without_the_token(self):
-        session = Mock()
-        session.request.return_value = response({"errors": "test-token"}, 401)
-        with self.secret("test-token"):
-            client = Client(PersonalToken(BASE), session=session, sleep=lambda _: None)
-            with self.assertRaises(AuthRequired) as caught:
-                client._request("GET", "/api/v1/users/self")
-        self.assertNotIn("test-token", str(caught.exception))
-        self.assertEqual(session.request.call_count, 1)
-        self.assertEqual(session.request.call_args.kwargs["headers"]["Authorization"], "Bearer test-token")
-
-    def test_network_error_does_not_expose_the_token(self):
-        import requests
-        session = Mock()
-        session.request.side_effect = requests.RequestException("Bearer test-token")
-        with self.secret("test-token"):
-            client = Client(PersonalToken(BASE), session=session)
-            with self.assertRaises(CanvasError) as caught:
-                client._request("GET", "/api/v1/users/self")
-        self.assertNotIn("test-token", str(caught.exception))
+        for bad in ("http://school.instructure.com", "https://u:p@school.instructure.com",
+                    "https://school.instructure.com/login", "https://school.instructure.com:8443"):
+            with self.subTest(bad=bad), patch("canvas_access.auth.config.get",
+                                              side_effect=lambda key, default=None, b=bad: b if key == "canvas.base_url" else default), \
+                    self.assertRaises(ValueError):
+                base_url()
 
 
 class ClientTests(unittest.TestCase):
+    """The course boundary, over a fake session store: every Canvas response
+    is what `store.request` returns."""
+
     def setUp(self):
-        self.tokens = Mock(base=BASE)
-        self.tokens.access_token.return_value = "test-access"
-        self.session = Mock()
-        self.client = Client(self.tokens, session=self.session, sleep=lambda _: None)
+        self.store = Mock(base=BASE)
+        self.session = self.store
+        self.client = Client(self.store, sleep=lambda _: None, recover=False)
         self.client.courses = {"132": RESTRICTED, "120": NORMAL}
 
     def test_restricted_assignment_strips_all_content_and_submission_answers(self):
@@ -165,23 +125,17 @@ class ClientTests(unittest.TestCase):
         self.session.request.side_effect = [response([{"id": 1}], links={"next": {"url": next_url}}), response([{"id": 2}])]
         self.assertEqual(self.client.get("/api/v1/courses/120/assignments"), [{"id": 1}, {"id": 2}])
 
-    def test_off_origin_pagination_never_receives_bearer(self):
+    def test_off_origin_pagination_is_refused(self):
         self.session.request.return_value = response([], links={"next": {"url": "https://evil.example/api/v1/courses/120/assignments?page=2"}})
         with self.assertRaises(CanvasError):
             self.client.get("/api/v1/courses/120/assignments")
         self.assertEqual(self.session.request.call_count, 1)
 
-    def test_401_refreshes_once_and_replays_get(self):
-        self.session.request.side_effect = [response({}, 401), response({"id": 5})]
-        self.tokens.access_token.side_effect = ["test-old", "test-new"]
-        self.assertEqual(self.client.get("/api/v1/users/self"), {"id": 5})
-        self.tokens.access_token.assert_called_with(rejected="test-old")
-
-    def test_storage_redirect_is_never_followed(self):
-        self.session.request.return_value = response({}, 302)
-        with self.assertRaises(CanvasError):
-            self.client.get("/api/v1/courses/120/files")
-        self.assertFalse(self.session.request.call_args.kwargs["allow_redirects"])
+    def test_a_lapsed_session_without_recovery_raises_auth_required(self):
+        self.store.request.side_effect = AuthRequired("expired")
+        with self.assertRaises(AuthRequired):
+            self.client.get("/api/v1/users/self")
+        self.assertEqual(self.store.request.call_count, 1)
 
     def test_inbox_never_stores_unscoped_course_content(self):
         self.session.request.return_value = response([{"id": 4, "subject": "Course update", "last_message": POISON, "messages": [{"body": POISON}]}])
@@ -203,7 +157,7 @@ class CollectionTests(unittest.TestCase):
         db.put_fact(self.con, "canvas", "assignment", external_id="feed:existing", title="Feed deadline", data={})
 
     def test_sync_preserves_feed_and_never_stores_restricted_text(self):
-        real = Client(Mock(base=BASE), session=Mock())
+        real = Client(Mock(base=BASE), session=Mock(), recover=False)
         real.courses = {"132": RESTRICTED, "120": NORMAL}
         def fetch(path, params=None):
             if path.endswith("assignments"):
@@ -240,14 +194,30 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(collect_news(self.con, client)["news_changes"], 1)
             self.assertEqual(tell.call_count, 2)
 
-    def test_revoked_auth_notifies_once_without_deleting_existing_facts(self):
+    def test_a_lapse_in_a_collector_is_recorded_and_asks_nobody(self):
+        # Collectors hold the ledger's write transaction: asking (a push, a chat
+        # card) is the keepalive job's, outside it.
         client = Mock()
-        client.catalog.side_effect = AuthRequired("revoked")
-        with patch("canvas_access.sync.notify.push", return_value=True) as tell:
+        client.catalog.side_effect = AuthRequired("expired")
+        with patch("canvas_access.sync.notify.push", return_value=True) as tell, \
+                patch("canvas_access.relogin.ask_for_cookie", return_value=True) as card:
+            self.assertEqual(collect_api(self.con, client), {"login_required": 1})
             collect_api(self.con, client)
-            collect_api(self.con, client)
-            tell.assert_called_once()
+        tell.assert_not_called()
+        card.assert_not_called()
+        status = json.loads(self.con.execute("SELECT data FROM facts WHERE kind='status'").fetchone()[0])
+        self.assertTrue(status["login_required"])
         self.assertEqual(self.con.execute("SELECT count(*) FROM facts WHERE kind='assignment'").fetchone()[0], 1)
+
+    def test_asking_for_a_cookie_happens_once_per_lapse(self):
+        from canvas_access.sync import connected, require_login
+        with patch("canvas_access.relogin.ask_for_cookie", return_value=True) as card:
+            require_login(self.con)
+            require_login(self.con)
+            self.assertEqual(card.call_count, 1)
+            connected(self.con, {"name": "Angad"})
+            require_login(self.con)
+            self.assertEqual(card.call_count, 2)
 
 
 class FileTests(unittest.TestCase):
@@ -266,7 +236,7 @@ class FileTests(unittest.TestCase):
                 client._request.assert_not_called()
                 client.write.assert_not_called()
 
-    def test_storage_request_has_no_bearer_and_changed_origin_is_refused(self):
+    def test_storage_request_has_no_credentials_and_changed_origin_is_refused(self):
         client = Mock(base=BASE)
         client._request.return_value = ({"upload_url": BASE + "/upload", "upload_params": {"key": "test-upload-key"}}, None)
         client.session.request.return_value = response({"id": 42})
