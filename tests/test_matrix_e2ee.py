@@ -257,6 +257,78 @@ class EncryptedChatTests(unittest.TestCase):
         texts = [ev.body for ev in resp.rooms.join[room].timeline.events if isinstance(ev, RoomMessageText)]
         self.assertIn("hi **back**".replace("**", ""), [t.replace("**", "") for t in texts])
 
+    def test_home_room_is_created_once_encrypted_and_invites_the_owner(self):
+        bot = self.bot()
+        room = bot.home()
+        self.assertEqual(bot.home(), room)
+        creates = [b for m, p, b in self.hs.requests if p == "/_matrix/client/v3/createRoom"]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0]["invite"], [OWNER])
+        self.assertIn({"type": "m.room.encryption", "state_key": "",
+                       "content": {"algorithm": "m.megolm.v1.aes-sha2"}}, creates[0]["initial_state"])
+        topic = bot.create_thread("Taxes")
+        body = [b for m, p, b in self.hs.requests if p == "/_matrix/client/v3/createRoom"][-1]
+        self.assertEqual((body["name"], body["invite"]), ("Taxes", [OWNER]))
+        self.assertTrue(topic.startswith("!"))
+
+    def test_only_rooms_with_just_the_owner_are_topics(self):
+        bot, room = self.start_bot_room()
+        self.assertTrue(bot.eligible(room))
+        self.hs.add_user("@eve:example.org", "x")
+        self.hs._emit(room, {"type": "m.room.member", "state_key": "@eve:example.org",
+                             "sender": OWNER, "content": {"membership": "invite"}})
+        self.receive_until(bot, lambda ev: False, timeout=2)
+        self.assertFalse(bot.eligible(room))
+        self.assertFalse(bot.eligible("not-a-room"))
+
+    def test_first_sync_starts_from_now_and_edits_are_replacements(self):
+        bot, room = self.start_bot_room()
+        self.assertTrue(getattr(self, "cursor", None))      # history was skipped
+        first = bot.send(room, "draft")
+        edited = bot.edit(room, first.message_ids[0], "final")
+        self.assertTrue(edited.ok, edited.error)
+        self.assertEqual(edited.message_ids, first.message_ids)
+        resp = self.owner_loop.run(self.owner.sync(timeout=100, full_state=True))
+        from nio import RoomMessageText
+        bodies = [ev.source["content"] for ev in resp.rooms.join[room].timeline.events
+                  if isinstance(ev, RoomMessageText)]
+        replace = [c for c in bodies if (c.get("m.relates_to") or {}).get("rel_type") == "m.replace"]
+        self.assertEqual(replace[0]["m.new_content"]["body"], "final")
+        self.assertEqual(replace[0]["m.relates_to"]["event_id"], first.message_ids[0])
+
+    def test_a_retried_send_reuses_its_transaction_id(self):
+        bot, room = self.start_bot_room()
+        bot.send(room, "once", txn="tx-fixed")
+        bot.send(room, "once", txn="tx-fixed")
+        paths = [p for m, p, b in self.hs.requests if "/send/m.room.encrypted/" in p]
+        self.assertTrue(paths)
+        self.assertTrue(all(p.endswith("/tx-fixed") for p in paths))
+
+    def test_received_encrypted_files_download_and_decrypt(self):
+        bot, room = self.start_bot_room()
+        from nio import UploadResponse
+        import io as _io
+        blob = b"owner's scan"
+
+        async def send():
+            await self.owner.sync(timeout=100, full_state=True)
+            if self.owner.should_query_keys:
+                await self.owner.keys_query()
+            for dev in self.owner.device_store.active_user_devices(BOT):
+                self.owner.verify_device(dev)
+            up, keys = await self.owner.upload(_io.BytesIO(blob), content_type="application/octet-stream",
+                                               filename="scan.txt", encrypt=True, filesize=len(blob))
+            assert isinstance(up, UploadResponse)
+            return await self.owner.room_send(room, "m.room.message", {
+                "msgtype": "m.file", "body": "scan.txt", "filename": "scan.txt",
+                "file": {"url": up.content_uri, **keys}, "info": {"mimetype": "text/plain", "size": len(blob)}})
+        self.owner_loop.run(send())
+        got = self.receive_until(bot, lambda ev: ev.kind == "message")
+        msg = next(ev for ev in got if ev.kind == "message")
+        self.assertTrue(msg.attachments[0].ref.startswith("enc:"))
+        path = bot.fetch(msg.attachments[0], self.home / "in")
+        self.assertEqual(path.read_bytes(), blob)
+
     def test_files_are_encrypted_at_rest_on_the_server(self):
         bot, room = self.start_bot_room()
         path = self.home / "secret-note.txt"

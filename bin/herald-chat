@@ -103,6 +103,7 @@ HELP_COMMANDS = ("/help", "/start")
 SESSION_COMMANDS = ("/new", "/clear", "/reset", "/stop", "/private", "/resume")
 TOPIC_COMMANDS = ("/topic", "/topics")
 PAIR_COMMANDS = ("/pair",)
+MATRIX_COMMANDS = ("/matrix",)
 PROMPT_COMMANDS = {
     "/update": """The user requests updating this Herald install to the latest tagged release.
 Load the herald-self skill, then run `herald mode` and `herald update --check`.
@@ -125,7 +126,7 @@ and tell the user whether the deferred restart is still pending.
 """,
 }
 COMMANDS = (*SESSION_COMMANDS, *EFFORT_COMMANDS, *DEBUG_COMMANDS, *OBLIGATION_COMMANDS,
-            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, *PAIR_COMMANDS, "/models", "/usage",
+            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, *PAIR_COMMANDS, *MATRIX_COMMANDS, "/models", "/usage",
             "/engine")
 # Commands the engine itself answers, which the bridge passes through.
 ENGINE_COMMANDS_PASSED = ("/compact",)
@@ -1958,6 +1959,46 @@ def _handle_obligations(update: dict) -> None:
     send(key, text)
 
 
+MATRIX_HELP = ("/matrix status: Herald's Matrix device, your trusted devices, cross-signing.\n"
+               "/matrix trust: accept your new Matrix identity after you reset your keys.\n"
+               "/matrix yes | /matrix no: answer an emoji verification from Element.\n"
+               "/matrix crosssign: try setting up the bot's cross-signing again.")
+
+
+def _handle_matrix(update: dict) -> None:
+    """Matrix E2EE housekeeping, answered here (never by a model), from any
+    network: a changed identity is confirmed over Signal, where it can be."""
+    event = event_of(update)
+    key = event.key
+    arg = command_arg(event.text or "").strip().lower()
+    if "matrix" not in chat.configured():
+        send(key, "Matrix is not configured.")
+        return
+    try:
+        mx = chat.get("matrix")
+        if arg in ("", "status"):
+            s = mx.status()
+            devices = "\n".join(f"  {d['id']} {d['name'] or ''}: "
+                                 f"{'trusted' if d['verified'] else 'NOT trusted' if d['blacklisted'] else 'unknown'}"
+                                 for d in s["owner_devices"]) or "  none seen yet"
+            cs = s.get("cross_signing") or {}
+            text = (f"Matrix: {s['user']}, device {s['device']}, end-to-end encrypted.\n"
+                    f"Cross-signing: {cs.get('did') if cs.get('ok') else cs.get('error') or 'not run yet'}.\n"
+                    f"Your devices:\n{devices}\n"
+                    + (f"PAUSED: {s['hold']}\n" if s["hold"] else "") + "\n" + MATRIX_HELP)
+            send(key, text, as_markdown=False)
+        elif arg == "trust":
+            send(key, mx.confirm_identity())
+        elif arg in ("yes", "no"):
+            send(key, mx.answer_verification(arg == "yes"))
+        elif arg == "crosssign":
+            send(key, mx.retry_cross_signing())
+        else:
+            send(key, MATRIX_HELP, as_markdown=False)
+    except Exception as exc:  # noqa: BLE001
+        send(key, f"Matrix: {type(exc).__name__}: {exc}")
+
+
 def _handle_pair(update: dict) -> None:
     """A one-time code for the browser extension or the /push/ page
     (lib/herald/browserbridge.py). Answered here, never by a model."""
@@ -2147,8 +2188,8 @@ def _dispatch(update: dict, state: dict) -> None:
         if event.kind == "encrypted":
             if key not in _greeted:
                 _greeted.add(key)
-                send(key, "This room is end-to-end encrypted, and Herald can't read encrypted "
-                          "messages. Use an unencrypted room (create one with /topic <name>).")
+                send(key, "Herald could not decrypt a message here: the key for it never arrived "
+                          "(it asked your other sessions for it). Send it again.")
             return
         if event.kind == "reaction":
             _handle_reaction(update, state)
@@ -2183,6 +2224,8 @@ def _dispatch(update: dict, state: dict) -> None:
             _handle_topic(update, state)
         elif word in PAIR_COMMANDS:
             _handle_pair(update)
+        elif word in MATRIX_COMMANDS:
+            _handle_matrix(update)
         elif _handle_extension_command(update):
             pass
         elif unknown_command(event.text or ""):

@@ -82,12 +82,16 @@ is accepted when it holds nobody else (checked every five minutes). Received
 attachments are read from `<data_dir>/attachments/` and archived under
 `ledger/documents/inbox/`.
 
-**Matrix.** Create the bot user on the homeserver, log in once to get an
-access token, and store it with `herald setup --step chat` (it is checked with
-`/account/whoami`). The bot joins rooms the owner invites it to; rooms with
-anyone else in them are ignored. Rooms must be unencrypted: Herald does not
-implement Matrix end-to-end encryption, and says so once in a room where it
-receives an encrypted message.
+**Matrix.** Create the bot user on the homeserver and give Herald its
+password (`matrix.password`; Herald logs in once, keeps that device in
+`$HERALD_HOME/matrix/session.json` and never makes another), or an access
+token with its device id. Everything is end-to-end encrypted: rooms Herald
+creates are encrypted, a room the owner invites it to is switched to
+encryption, and plaintext is never sent or read. `/matrix status` shows the
+device, cross-signing and which of your devices are trusted; `/matrix trust`
+accepts your new identity after you reset your keys; `/matrix yes|no` answers
+an emoji verification started from Element. Keep `$HERALD_HOME/matrix` (the
+crypto store): losing it means a new device and history Herald cannot read.
 
 **Answering cards.** Approvals, questions and pickers carry a code. `yes A7`,
 `no A7`, `Q3 2`, a quote of the card with yes/no/a number, or a 👍 / 👎 / 1️⃣

@@ -31,11 +31,13 @@
     "manage_daemon": true
   },
   "matrix": {
-    "_comment": "Matrix over the client-server API, the fallback network. homeserver: base URL (https://matrix.example.org). user_id: the bot's MXID. owner: the owner's MXID; only they can drive Herald. The access token is the secret matrix.access_token (env HERALD_MATRIX_ACCESS_TOKEN overrides). home_room: where unsolicited messages go (null: a direct room created on first use). Rooms must be unencrypted.",
+    "_comment": "Matrix, end-to-end encrypted (matrix-nio on vodozemac), the fallback network. homeserver: base URL (https://matrix-client.matrix.org for matrix.org). user_id: the bot's MXID. owner: the owner's MXID; only they can drive Herald. Login: the secret matrix.password (env HERALD_MATRIX_PASSWORD; logs in once, then the device is kept), or the secret matrix.access_token (env HERALD_MATRIX_ACCESS_TOKEN) with device_id. data_dir: the crypto store, session and cross-signing keys (null: $HERALD_HOME/matrix); keep it on the volume, losing it means a new device and unreadable history. home_room: where unsolicited messages go (null: an encrypted direct room created on first use). Every room is encrypted; Herald never sends plaintext.",
     "homeserver": null,
     "user_id": null,
     "owner": null,
-    "home_room": null
+    "home_room": null,
+    "device_id": null,
+    "data_dir": null
   },
   "engines": {
     "worker_memory_high": "2G",
