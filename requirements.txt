@@ -10,3 +10,5 @@ lxml>=5.0
 gtfs-realtime-bindings>=1.0
 # The browser bridge's login pings (lib/herald/browserbridge.py): Web Push with VAPID.
 pywebpush>=2.0
+# End-to-end encrypted Matrix (lib/herald/chat/matrix.py): Olm/Megolm on vodozemac.
+matrix-nio[e2e]>=0.26,<0.27

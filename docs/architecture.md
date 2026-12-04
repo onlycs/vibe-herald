@@ -322,8 +322,10 @@ process that asked performs the action.
 
 Unsolicited messages (digests, alerts) go to `chat.primary` (Signal by default)
 and fall back to the other configured transport when it is absent or a send
-fails. Signal is end-to-end encrypted; Herald does not implement Matrix
-encryption, so its Matrix rooms must be unencrypted.
+fails. Both are end-to-end encrypted: Matrix through matrix-nio on vodozemac
+(Olm/Megolm), with the bot cross-signed and the owner's devices trusted by
+their pinned cross-signing identity; Herald never sends plaintext on Matrix
+(lib/herald/chat/matrix.py, matrix_crypto.py).
 
 The Telegram bridge this replaced, and the root bot (`herald-rootd`, which
 showed root commands on a second Telegram bot), were removed: Herald runs as an

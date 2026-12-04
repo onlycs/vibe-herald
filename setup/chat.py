@@ -33,8 +33,9 @@ Signal identity: your account's ACI (a UUID) or your phone number. Only
 messages from you are answered; everyone else is ignored.
 
 **Matrix** is the fallback, used when Signal is not set up or a Signal send
-fails, and as a second place to talk. It needs the bot's user id and an access
-token for it, and your own user id. Rooms must be unencrypted.
+fails, and as a second place to talk. It is end-to-end encrypted. It needs the
+bot's user id and its password (Herald logs in once and keeps that device), or
+an access token plus its device id, and your own user id.
 
 Fill in either or both. A blank field leaves the current value alone.
 """
@@ -81,8 +82,14 @@ def prompt(state: State) -> Prompt:
             Field(key="matrix_owner", label="Matrix: you",
                   default=config.get("matrix.owner") or "",
                   placeholder="@you:example.org"),
-            Field(key="matrix_token", label="Matrix: the bot's access token", type="secret",
+            Field(key="matrix_password", label="Matrix: the bot's password", type="secret",
+                  placeholder="(kept)" if config.secret("matrix.password") else "",
+                  help="Used to log in once (the device is then kept) and to set up "
+                       "cross-signing. Or give a token and its device id instead."),
+            Field(key="matrix_token", label="Matrix: or an access token", type="secret",
                   placeholder="syt_..." if not config.secret("matrix.access_token") else "(kept)"),
+            Field(key="matrix_device", label="Matrix: that token's device id",
+                  default=config.get("matrix.device_id") or "", placeholder="ABCDEFGHIJ"),
             Field(key="primary", label="Send digests and alerts to", type="choice",
                   choices=["signal", "matrix"], default=config.get("chat.primary") or "signal"),
         ],
@@ -107,7 +114,7 @@ def _check_matrix(homeserver: str, token: str, user_id: str) -> str | None:
 def apply(state: State, answers: dict) -> Outcome:
     values = {k: (answers.get(k) or "").strip() for k in
               ("signal_account", "signal_owner", "matrix_homeserver", "matrix_user_id",
-               "matrix_owner", "matrix_token", "primary")}
+               "matrix_owner", "matrix_token", "matrix_password", "matrix_device", "primary")}
     settings: dict = {}
     if values["signal_account"]:
         acct = values["signal_account"]
@@ -147,6 +154,10 @@ def apply(state: State, answers: dict) -> Outcome:
         config.set_users(settings)
     if values["matrix_token"]:
         config.set_secret("matrix.access_token", values["matrix_token"])
+    if values["matrix_password"]:
+        config.set_secret("matrix.password", values["matrix_password"])
+    if values["matrix_device"]:
+        config.set_user("matrix.device_id", values["matrix_device"])
     config.set_user("capabilities.chat", True)
     config.reload()
     from herald import chat  # noqa: PLC0415

@@ -242,6 +242,7 @@ def guide() -> str:
         "/stop  Stop what it is doing.",
         "/private  A conversation that saves nothing, until /private off.",
         "/pair  A one-time code for the browser extension or the login-ping page.",
+        "/matrix  Matrix encryption: status, trust a new identity, answer an emoji verification.",
         "/help  This guide again.",
         "",
         "When it asks for approval or a choice, the message has a code like A7: "
