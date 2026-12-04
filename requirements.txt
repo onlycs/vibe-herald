@@ -4,3 +4,10 @@ google-auth-oauthlib>=1.4
 icalendar>=6.0
 requests>=2.32
 python-dateutil>=2.9
+# extensions/umd: the campus event scrapers (HTML school sites; icalendar and
+# python-dateutil above are also theirs)
+beautifulsoup4>=4.12
+lxml>=5.0
+# extensions/transit: WMATA's GTFS-realtime feeds (protobuf; despite the
+# package's google.transit namespace it talks to nothing of Google's)
+gtfs-realtime-bindings>=1.0
