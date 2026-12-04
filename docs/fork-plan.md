@@ -92,8 +92,8 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       `extensions/umd/lib/umd_pim.py` and `collectors/campus_calendar.py`
       (done on wip/pim: the assumed API is the real one; `REQUIRES` adds
       `calendar`)
-- [ ] container entrypoint runs `python setup/container_defaults.py` before
-      `bin/herald-supervisor` (coordinator owns `docker/`)
+- [x] container entrypoint runs `python setup/container_defaults.py` before
+      `bin/herald-supervisor` (docker/entrypoint.sh)
 
 ### 5. Container image and CI (branch: main)
 - [x] `docker/Dockerfile`: debian:trixie-slim, checkout at /opt/herald + venv,
@@ -110,26 +110,42 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [ ] image never built locally (no docker here): first CI run is the test
 
 ### 6. Tests and checks
-- [ ] `python -m pytest` green
-- [ ] `tools/check.py` green
+- [x] `python -m pytest` green on main after all merges (1099 passed, 28
+      skipped; lower than 1204 because Telegram/Google tests were deleted and
+      replaced), plus each bundled extension's own tests
+- [x] `tools/check.py`: "architecture holds" (with HOME not /data: in this pod
+      HOME=/data and the personal-path scan counts every /data path; CI and the
+      container are unaffected)
 
-## Branch state (updated 2026-12-04)
+## Branch state (updated 2026-12-04, evening)
 
-- `wip/opencode`: engine done, full suite green (1204 + 20 new). Merged to main.
-- `wip/ext`: done by its subagent (b6a44a9): canvas/umd/transit vendored,
-  manifest `jobs`, enable-by-default, `setup/container_defaults.py` (entrypoint
-  must run it before the supervisor; `~/.local/bin` on PATH). umd's calendar
-  writes wait on wip/pim (`TODO(pim-merge)` in `extensions/umd/lib/umd_pim.py`).
-  Suite green on its branch (1297 passed).
-- `wip/chat`: subagent hit the usage limit before committing; its worktree
-  was saved as WIP commit 8be1a90. Has `lib/herald/chat/` (base, signal,
-  matrix, sessions, outbox, turns, cards, commands, markdown...), `bin/herald-chat`,
-  Telegram and root bot deleted. Tests NOT adapted yet (old Telegram tests fail
-  to import). Subagent session `ses_dc21ff0f8ffeCBQAUA9FM5uL36` resumed.
-- `wip/pim`: same, saved as WIP a217141. Has `lib/herald/pim.py`, `dav.py`,
-  `pimwrite.py`, `pimcli.py`, collectors `mail.py`, `calendars.py`, `tasks.py`;
-  Google modules deleted. Tests NOT adapted yet. Subagent session
-  `ses_dc2208b5fffeqPwMHvv7w30FcR` resumed.
+All four branches are merged into `main` (wip/opencode c51c24e, wip/ext
+b6a44a9, wip/chat 5db6b7e, wip/pim 63191a6; merge commits cec691b, then
+"Merge wip/chat", eccc0b2). The wip/* branches and /data/work/wt-* worktrees
+are finished and can be deleted. After the merges on main:
+- 92ae15f: OpenCode tool calls get the turn's chat topic
+  (`$HERALD_HOME/run/opencode-sessions/<sid>.json`, read by herald-mcp from
+  `_meta["ai.opencode/sessionID"]`).
+- dc90368 / e15e5b7: deploy/README.md and docs/docker.md match the merged code.
+
+Remaining, none blocking: live tests against real Signal, Matrix and
+Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
+
+## Known gaps
+
+- Matrix has no E2EE (rooms must be unencrypted).
+- signal-cli `--receive-mode on-start`: messages received while the bridge was
+  down are lost if signal-cli also restarts before the bridge reads them.
+- Chat commands and card answers are not journaled; one arriving in the instant
+  before a crash is lost.
+- OpenCode's own `webfetch`/`websearch` are not seen by the egress rule.
+- Private sessions: no bubblewrap in an unprivileged pod, so the private shell
+  is restricted to read-only programs; transcripts live on the OpenCode server
+  until the private conversation ends.
+- Extension hooks (`hooks/hooks.json`) do not run on the opencode engine.
+- Quota readings (`/usage`) are not implemented for the opencode engine.
+- `herald attach` has no terminal for opencode; use OpenCode's own UI.
+- IMAP change detection rescans recent UIDs/flags each pass (no CONDSTORE).
 
 ### Chat: progress (branch wip/chat)
 - Complete and pushed; suite green (1086 passed, 28 skipped), check.py holds
@@ -348,7 +364,10 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 
 ## Needs from Angad
 
-- (filled in as work proceeds)
+- `OPENCODE_SERVER_PASSWORD` in the Herald pod's environment (Secret), and a
+  ClusterIP Service `herald` exposing port 8790 that the OpenCode pod can reach
+  (NetworkPolicy recommended). Image pull secret if the ghcr package is private.
+- The k8s manifests themselves (another repo): see deploy/README.md.
 - Signal: register `theangadbot.01` with signal-cli into `$HERALD_HOME/signal-cli`
   at deploy; set `signal.account` (the number or ACI it is registered under; or
   env `HERALD_SIGNAL_ACCOUNT`) and `signal.owner` (Angad's ACI or number).
