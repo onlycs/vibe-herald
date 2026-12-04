@@ -56,7 +56,7 @@ from datetime import datetime
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
 from herald import activity, approvals, chat, config, db, obligations, questions, sessioninfo, study, think  # noqa: E402
-from herald import handoff, limitchoice, limitresume, private as private_mod, routing, topicstatus, usage  # noqa: E402
+from herald import handoff, limitchoice, limitresume, private as private_mod, routing, secretintake, topicstatus, usage  # noqa: E402
 from herald.chat import cards, commands as chatcommands, log as chatlog, markdown, outbox, sessions, state as chatstate, turns  # noqa: E402
 from herald.chat.base import Event, key_for, split_key  # noqa: E402
 
@@ -102,6 +102,7 @@ OBLIGATION_COMMANDS = ("/obligations",)
 HELP_COMMANDS = ("/help", "/start")
 SESSION_COMMANDS = ("/new", "/clear", "/reset", "/stop", "/private", "/resume")
 TOPIC_COMMANDS = ("/topic", "/topics")
+PAIR_COMMANDS = ("/pair",)
 PROMPT_COMMANDS = {
     "/update": """The user requests updating this Herald install to the latest tagged release.
 Load the herald-self skill, then run `herald mode` and `herald update --check`.
@@ -124,7 +125,8 @@ and tell the user whether the deferred restart is still pending.
 """,
 }
 COMMANDS = (*SESSION_COMMANDS, *EFFORT_COMMANDS, *DEBUG_COMMANDS, *OBLIGATION_COMMANDS,
-            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, "/models", "/usage", "/engine")
+            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, *PAIR_COMMANDS, "/models", "/usage",
+            "/engine")
 # Commands the engine itself answers, which the bridge passes through.
 ENGINE_COMMANDS_PASSED = ("/compact",)
 
@@ -1956,6 +1958,27 @@ def _handle_obligations(update: dict) -> None:
     send(key, text)
 
 
+def _handle_pair(update: dict) -> None:
+    """A one-time code for the browser extension or the /push/ page
+    (lib/herald/browserbridge.py). Answered here, never by a model."""
+    key = event_of(update).key
+    if key in _private:
+        send(key, "Pairing changes Herald's settings, so it is not available in a private conversation.")
+        return
+    try:
+        from herald import browserbridge  # noqa: PLC0415
+        code, expires = browserbridge.new_pairing_code()
+        url = browserbridge.public_url()
+    except Exception as exc:  # noqa: BLE001
+        send(key, f"Could not make a pairing code ({type(exc).__name__}).")
+        return
+    until = datetime.fromtimestamp(expires).strftime("%H:%M")
+    where = (f"Bridge URL: {url}\nPush page: {url}/push/" if url else
+             "The bridge has no public URL yet (bridge.url); use the address your ingress gives it.")
+    send(key, f"Pairing code `{code}`: works once, until {until}. Enter it in the Herald "
+              f"extension's options, or on the push page to get login notifications.\n\n{where}")
+
+
 def _handle_topic(update: dict, state: dict) -> None:
     """`/topic <name>` opens a new conversation (a Signal group with just the
     owner and the bot, a Matrix room the owner is invited to); `/topics`
@@ -2158,6 +2181,8 @@ def _dispatch(update: dict, state: dict) -> None:
             _handle_models(update, state)
         elif word in TOPIC_COMMANDS:
             _handle_topic(update, state)
+        elif word in PAIR_COMMANDS:
+            _handle_pair(update)
         elif _handle_extension_command(update):
             pass
         elif unknown_command(event.text or ""):
@@ -2375,11 +2400,64 @@ def _receiver(name: str, state: dict, inbox: queue.Queue, stop: threading.Event)
         stop.wait(5)
 
 
+# Message ids of pasted secrets, so an edit of one is dropped too.
+_secret_messages: set[str] = set()
+
+
+def _claim_secret(event: Event) -> bool:
+    """Consume an owner message that answers a pending chat secret request
+    (lib/herald/secretintake.py). Runs before the message is journaled or
+    logged: a claimed message never becomes a turn, a log row or model input."""
+    if event.kind != "message" or not from_owner(event):
+        return False
+    if event.edited:
+        return bool(event.message_id) and event.message_id in _secret_messages
+    try:
+        if not chat.get(event.transport).eligible(event.conversation):
+            return False
+        claim = secretintake.claim_chat(event.key, event.text or "", reply_to=event.reply_to)
+    except Exception as exc:  # noqa: BLE001 -- never let this block ordinary messages
+        print(f"secret intake check failed ({type(exc).__name__})", file=sys.stderr)
+        return False
+    if claim is None:
+        return False
+    if event.message_id:
+        _secret_messages.add(event.message_id)
+    redacted = Event(**{**event.__dict__, "text": "[a secret for Herald; not recorded]",
+                        "attachments": []})
+    chatlog.received(redacted)
+    threading.Thread(target=_fulfil_secret, args=(event.key, claim), daemon=True).start()
+    return True
+
+
+def _fulfil_secret(key: str, claim: dict) -> None:
+    req = claim["request"]
+    try:
+        if claim.get("cancel"):
+            secretintake.cancel_chat(req)
+            send(key, f"Request {req['code']} for `{req['path']}` withdrawn.")
+            return
+        ok, line = secretintake.fulfil_chat(req, claim["value"])
+    except Exception as exc:  # noqa: BLE001
+        ok, line = False, f"It could not be stored ({type(exc).__name__})."
+    if ok:
+        send(key, f"{req['code']}: {line} Your message with it was not passed on; delete it "
+                  f"from this chat too.")
+    else:
+        send(key, f"{req['code']}: {line} The request for `{req['path']}` is still open: send "
+                  f"it again, or `cancel`.")
+
+
 def accept(event: Event, state: dict) -> threading.Thread | None:
     """Journal one incoming event, save the transport's cursor, and start
     handling it. Returns the worker thread (None if nothing to do)."""
     if event.kind == "cursor":
         state.setdefault("cursors", {})[event.transport] = event.cursor
+        _checkpoint(state)
+        return None
+    if _claim_secret(event):
+        if event.cursor is not None:
+            state.setdefault("cursors", {})[event.transport] = event.cursor
         _checkpoint(state)
         return None
     update = make_update(event)

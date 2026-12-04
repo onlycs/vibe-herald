@@ -1,5 +1,11 @@
 #!/usr/bin/env python
-"""Read Canvas and request approved actions, without ever printing the access token."""
+"""Read Canvas and request approved actions over your browser session, never printing a cookie.
+
+    herald-canvas connect            read a canvas_session cookie on stdin, check it, keep it
+    herald-canvas connect --cookies-json   the same for cookies from the browser bridge
+    herald-canvas keepalive          check the session; on a lapse ask your browser, then chat
+    herald-canvas status [--live]
+"""
 import argparse, json, os, pathlib, shutil, sys
 _EXT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_EXT / "lib"))
@@ -11,14 +17,19 @@ if _root:
 from herald import config, db, red
 from canvas_access.auth import AuthRequired, CanvasError, base_url
 from canvas_access.client import Client
+from canvas_access.session import SessionStore
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    connect = sub.add_parser("connect", help="Check a canvas_session cookie read on stdin and keep it")
+    connect.add_argument("--cookies-json", action="store_true",
+                         help="stdin is the JSON cookie list the browser bridge delivers")
+    sub.add_parser("keepalive", help="Keep the session alive; on a lapse ask your browser, then chat")
     status = sub.add_parser("status", help="Connection state without displaying credentials")
     status.add_argument("--live", action="store_true",
-                        help="also ask Canvas who the token belongs to")
+                        help="also ask Canvas who the session belongs to")
     sub.add_parser("courses")
     get = sub.add_parser("get")
     get.add_argument("path")
@@ -40,16 +51,22 @@ def main():
     submit.add_argument("--show", action="store_true")
     args = parser.parse_args()
     try:
+        if args.command == "connect":
+            return cmd_connect(args)
+        if args.command == "keepalive":
+            print(json.dumps(keepalive()))
+            return 0
         if args.command == "status":
             with db.session() as con:
                 row = con.execute("SELECT data FROM facts WHERE source='canvas' AND kind='status' AND external_id='api'").fetchone()
-            saved = bool(config.secret("canvas.token"))
             value = json.loads(row[0]) if row else {"connected": False, "awaiting_first_sync": True}
-            value["token_stored"] = saved
+            value["session_saved"] = SessionStore().exists()
             value["base_url"] = base_url()
+            from canvas_access.relogin import browser_available
+            value["browser_pings"] = browser_available()
             if args.live:
-                me = Client().get("/api/v1/users/self")
-                value["token_user"] = me.get("name")
+                me = Client(recover=False).get("/api/v1/users/self")
+                value["session_user"] = me.get("name")
         elif args.command == "courses":
             value = Client().catalog()
         elif args.command == "get":
@@ -86,6 +103,77 @@ def main():
     except (AuthRequired, CanvasError, PermissionError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+
+def cmd_connect(args):
+    """Never echoes what it read: the chat bridge and the browser bridge both
+    pass the first line of its output back to the user."""
+    raw = sys.stdin.read()
+    if not raw.strip():
+        print("Nothing was sent.", file=sys.stderr)
+        return 1
+    store = SessionStore()
+    try:
+        if args.cookies_json:
+            try:
+                cookies = json.loads(raw)
+            except ValueError:
+                print("The browser bridge sent something that is not JSON.", file=sys.stderr)
+                return 1
+            user = store.connect_cookies(cookies if isinstance(cookies, list) else [])
+        else:
+            user = store.connect(raw)
+    except ValueError as exc:
+        print(f"That is not a Canvas cookie: {exc}.", file=sys.stderr)
+        return 1
+    except (AuthRequired, CanvasError) as exc:
+        print(str(exc) + ".", file=sys.stderr)
+        return 1
+    _now_connected(user)
+    print(f"Connected to Canvas as {user['name'] or 'you'}.")
+    return 0
+
+
+def _now_connected(user=None):
+    from canvas_access import relogin
+    from canvas_access.sync import connected
+    with db.session() as con:
+        connected(con, user)
+        con.commit()
+    relogin.reset()
+    try:
+        from herald import browserbridge
+        browserbridge.fulfil("canvas")  # wakes anyone waiting, however it arrived
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def keepalive():
+    """Every ten minutes: a request on the session keeps it from idling out
+    (and saves any rotated cookie). On a lapse, ask the user's browser (with
+    backoff); if no browser answers, ask for a cookie in chat, once."""
+    from canvas_access import relogin
+    from canvas_access.sync import require_login
+    store = SessionStore()
+    if store.exists():
+        try:
+            response = store.request("GET", "/api/v1/users/self")
+            if response.status_code == 200:
+                from canvas_access.auth import checked_json
+                _now_connected(checked_json(response))
+                return {"connected": True}
+            return {"connected": None, "http": response.status_code}
+        except AuthRequired:
+            pass
+    if relogin.browser_available() and relogin.ping_due():
+        answered = relogin.ask_browser(wait=True)
+        relogin.note_ping(answered)
+        if answered:
+            return {"connected": True, "via": "browser"}
+    with db.session() as con:
+        result = require_login(con, ask=True)
+        con.commit()
+    return {"connected": False, **result}
 
 
 if __name__ == "__main__":

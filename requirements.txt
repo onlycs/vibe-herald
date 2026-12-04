@@ -8,3 +8,5 @@ lxml>=5.0
 # extensions/transit: WMATA's GTFS-realtime feeds (protobuf; despite the
 # package's google.transit namespace it talks to nothing of Google's)
 gtfs-realtime-bindings>=1.0
+# The browser bridge's login pings (lib/herald/browserbridge.py): Web Push with VAPID.
+pywebpush>=2.0

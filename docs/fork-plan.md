@@ -85,7 +85,10 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       README's header names the upstream commit, author and licence status)
 - [x] no Google, no Telegram, no systemd; supervisor jobs (manifest `jobs`,
       89ecb8d; umd 0c8a479; transit 4c50e88)
-- [x] Canvas headless login (API token `canvas.token`, a4bca68)
+- [x] ~~Canvas headless login (API token `canvas.token`, a4bca68)~~ replaced
+      (wip/canvas-session): browser session cookie, kept fresh by the
+      canvas-bridge extension, Web Push login pings and a chat cookie paste;
+      see Decisions "Canvas session"
 - [x] enabled by default for this install; keys documented (88c6e60,
       04f829a; each extension README has a "Deploy: what it needs" table)
 - [x] after wip/pim merges: resolve every `TODO(pim-merge)` in
@@ -225,10 +228,7 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
     needed one (the campus review at 01:45/07:45/13:45/19:45); canvas's
     keepalive/login units died with the browser login, and transit's schedule
     rebuild was already a collector on the shared timer.
-12. **Canvas: personal access token only.** Upstream's noVNC-over-Tailscale
-    browser login with a ten-minute cookie keepalive, and its mobile-OAuth QR
-    path, cannot work headless; both were removed rather than kept dormant.
-    `canvas.base_url` defaults to `https://umd.instructure.com`.
+12. **Canvas: personal access token** (superseded; see "Canvas session" below).
 13. **umd: one adapter, `extensions/umd/lib/umd_pim.py`.** Mail is read from
     mail-role `message` facts by IMAP folder (`umd.event_mail_folders`,
     falling back to upstream's `umd.event_mail_labels`); calendar reads and
@@ -367,6 +367,64 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
     `google-workspace` skill, `{{GOOGLE}}` unit placeholders,
     `google.credentials_dir`.
 
+### Canvas session (branch wip/canvas-session)
+
+C1. **No API token.** UMD students cannot count on being allowed one, so
+    Canvas is reached with the browser session cookie (`canvas_session`),
+    replayed against /api/v1 by `extensions/canvas/lib/canvas_access/session.py`
+    (upstream's SessionStore, tightened): no Authorization header and
+    `trust_env=False` (an empty bearer makes Canvas reject; ~/.netrc would add
+    Basic); CSRF from `_csrf_token`, fetched with a GET of the Canvas root if
+    missing, refreshed once on a 422; `while(1);` stripped only when present;
+    401, a redirect to login or off-host, any redirect from users/self, or HTML
+    means expired. Cookies in `canvas.auth_dir` ($HERALD_HOME/canvas, 0700).
+C2. **No browser on the server.** The first plan (headless Chromium doing
+    the UMD SSO/Duo round trip) was dropped by Angad before it was built;
+    nothing browser-related is in the image.
+C3. **The canvas-bridge extension** (`browser/canvas-bridge/`, MV2 with a
+    non-persistent background page, gecko id `canvas-bridge@vibe-herald.onlycs`,
+    min 140.0) is passive: on every `canvas_session` change, at startup and
+    every 30 minutes it checks users/self and posts the Canvas host's cookies
+    to `/v1/cookies/canvas`. It reads cookies for one configured origin only
+    (with `firstPartyDomain: null` and `partitionKey: {}` for LibreWolf's FPI
+    and dFPI), never opens a tab, sends nothing until paired. Herald keeps any
+    fresh verified cookie, asked for or not.
+C4. **Login pings are Web Push, from a page, not the extension.** Firefox
+    ships `extensions.serviceWorkerRegister.allowed=false` and
+    `extensions.backgroundServiceWorker.enabled=false`, so an extension cannot
+    have the service worker the Push API needs. The bridge serves `/push/`
+    (page + `sw.js`); Angad opens it once per browser, pairs, allows
+    notifications; the subscription is POSTed to `/v1/push/subscribe`.
+    Pushes (pywebpush, VAPID key pair generated into secrets) carry only
+    `{id, integration}`; the worker opens the login URL from its own
+    Herald-served table, never from the push. 404/410 from a push service
+    deletes that subscription; endpoints must be known push-service hosts.
+C5. **The browser bridge** (`lib/herald/browserbridge.py`, `bin/herald-bridge`,
+    port 8791, supervisor job `com.herald.bridge`) is the one port published
+    through an ingress: `/v1/pair`, `/v1/cookies/<integration>`,
+    `/v1/push/subscribe`, `/push/`, `/healthz`. No SSE and no polling (Angad's
+    amendment). Pairing codes from `/pair` in chat or `herald bridge pair`
+    (one use, 10 minutes, hash spooled); device tokens stored as SHA-256 in
+    secrets; `herald bridge revoke`. Generic per integration
+    (`bridge.integrations.<name>`: cookie domains, handler program in an
+    extension's bin/, login URL, title); only canvas exists. Deliveries are
+    rate limited (6 per device per 10 minutes) and audited without values.
+C6. **Login requests** are spooled ($HERALD_HOME/run/bridge/requests), one
+    open per integration (concurrent callers join it: one push, one chat
+    message). `herald-canvas` on AuthRequired: request + push + chat message,
+    wait up to 3 minutes, retry once; no subscription or no answer -> chat
+    cookie-paste card (once per lapse). The keepalive job (10 minutes) does the
+    same with backoff (30 min doubling to 12 h). Collectors only record the
+    lapse (they hold the ledger's write transaction).
+C7. **Chat secret intake** (`secretintake.request_chat`, `herald secret
+    request --chat [--handler ...]`): the chat bridge consumes the answering
+    message in `accept()` before journaling or logging it (logged as
+    "[a secret for Herald; not recorded]"), then stores it in secrets.json or
+    hands it on stdin to a handler, which must be a program in an enabled
+    extension's bin/. Answer by code (`K4F2 <value>`), by quoting the card,
+    or, for handler requests, as the next message; `cancel` withdraws. The
+    message itself stays on the chat network; the reply asks Angad to delete it.
+
 ## Needs from Angad
 
 - `OPENCODE_SERVER_PASSWORD` in the Herald pod's environment (Secret), and a
@@ -386,8 +444,18 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
   `mail.folders` to add folders beyond INBOX and Sent (e.g. the umd campus
   folder). Create "UMD Campus Events" with
   `herald calendar create 'UMD Campus Events' --said '...'`.
-- Canvas personal access token -> secret `canvas.token`
-  (ELMS: Account > Settings > Approved Integrations > New Access Token).
+- Canvas, no token: an **ingress hostname** for the browser bridge (port
+  8791, TLS) and `HERALD_BRIDGE_URL` set to it; then **install and pair the
+  canvas-bridge extension** in Zen/LibreWolf (`/pair` in chat, enter the URL
+  and code in its options) and **open `<bridge>/push/`** once to allow login
+  notifications (LibreWolf: `dom.push.enabled` and
+  `dom.push.connection.enabled` true first). Without the extension, paste the
+  `canvas_session` cookie when Herald asks in chat.
+- An **AMO API key** (addons.mozilla.org > Developer Hub > Manage API Keys)
+  as repository secrets `AMO_JWT_ISSUER` and `AMO_JWT_SECRET`, so CI signs the
+  extension (unlisted) and attaches the .xpi to a `canvas-bridge-v*` release.
+  Zen needs a signed build; LibreWolf can use the unsigned artifact with
+  `xpinstall.signatures.required=false`.
 - WMATA API key (developer.wmata.com, Default Tier) -> secret
   `transit.wmata_api_key`.
 - `umd.contact_email` (UMD address for the scrapers' User-Agent) and

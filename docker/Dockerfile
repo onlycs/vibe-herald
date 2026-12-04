@@ -65,9 +65,11 @@ ENV HOME=/home/herald \
     HERALD_COMMIT=${HERALD_COMMIT}
 
 VOLUME /home/herald
-# 8790 Herald's MCP server, which the OpenCode server calls. 8799 the setup
-# page (`herald setup --web`), reach it with a port-forward only.
-EXPOSE 8790 8799
+# 8790 Herald's MCP server, which the OpenCode server calls: cluster-internal
+# only, it is a shell. 8791 the browser bridge (lib/herald/browserbridge.py):
+# the one port meant to be published through an ingress. 8799 the setup page
+# (`herald setup --web`), reach it with a port-forward only.
+EXPOSE 8790 8791 8799
 
 HEALTHCHECK --interval=60s --timeout=30s --start-period=5m --retries=3 \
   CMD /opt/herald/venv/bin/python /opt/herald/bin/herald-supervisor --healthy
