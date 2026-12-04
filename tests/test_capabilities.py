@@ -46,22 +46,23 @@ class Gating(unittest.TestCase):
     def test_a_capability_nobody_enabled_is_off(self):
         with tempfile.TemporaryDirectory() as td:
             caps = _fresh(pathlib.Path(td), {"capabilities": {}})
-            self.assertFalse(caps.available("telegram"))
-            self.assertEqual(caps.missing("telegram"), "not enabled")
+            self.assertFalse(caps.available("github"))
+            self.assertEqual(caps.missing("github"), "not enabled")
 
     def test_enabled_but_uncredentialled_says_which_credential(self):
-        """The reason is the whole value of this. 'telegram is off' sends
-        someone looking in the wrong place; naming the missing key does not."""
+        """The reason is the whole value of this. 'chat is off' sends
+        someone looking in the wrong place; naming what is missing does not."""
         with tempfile.TemporaryDirectory() as td:
-            caps = _fresh(pathlib.Path(td), {"capabilities": {"telegram": True}}, {})
-            self.assertIn("telegram.bot_token", caps.missing("telegram"))
+            caps = _fresh(pathlib.Path(td), {"capabilities": {"chat": True}}, {})
+            self.assertIn("signal.account", caps.missing("chat"))
 
     def test_enabled_and_credentialled_is_available(self):
         with tempfile.TemporaryDirectory() as td:
-            caps = _fresh(pathlib.Path(td), {"capabilities": {"telegram": True}},
-                          {"telegram": {"bot_token": "123:abc"}})
-            self.assertIsNone(caps.missing("telegram"))
-            self.assertTrue(caps.available("telegram"))
+            caps = _fresh(pathlib.Path(td), {"capabilities": {"chat": True},
+                                             "signal": {"account": "+15550001", "owner": "+15550002"}},
+                          {})
+            self.assertIsNone(caps.missing("chat"))
+            self.assertTrue(caps.available("chat"))
 
     def test_an_unknown_capability_is_a_typo_not_a_feature(self):
         with tempfile.TemporaryDirectory() as td:

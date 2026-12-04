@@ -52,7 +52,15 @@ def result(question_id: int) -> dict:
                 # Another reader may have claimed the same receipt.
                 if (approvals.get(row["approval_id"]) or {}).get("state") != approvals.DONE:
                     raise
-        receipt = db.query("SELECT id FROM def asked_from(own: str | None, topic: str | None) -> bool:
+        receipt = db.query("SELECT id FROM actions WHERE approval_id=? AND kind='consent'",
+                           (row["approval_id"],))
+        row["approved"] = bool(receipt)
+    else:
+        row["approved"] = False
+    return row
+
+
+def asked_from(own: str | None, topic: str | None) -> bool:
     """Whether the question lands in the asking process's own chat topic.
 
     Only then may an answer re-enter that topic as a message. A terminal,
@@ -174,11 +182,6 @@ def reply(topic: str, quoted: str, text: str, *, sender: str) -> dict | None:
     if not rows:
         return None
     return answer(rows[0]["id"], text or "", sender=sender, topic=topic, message_id=quoted)
-
-
-           "message_thread_id": msg.get("message_thread_id")}
-    return answer(rows[0]["id"], msg.get("text") or "",
-                  sender=(msg.get("from") or {}).get("id"), message=original)
 
 
 def wait(question_id: int) -> dict:

@@ -16,53 +16,8 @@ sys.path.insert(0, str(ROOT / "lib"))
 from herald import handoff, routing, transcripts  # noqa: E402
 
 
-def _bridge():
-    loader = importlib.machinery.SourceFileLoader("tg_continuity", str(ROOT / "bin" / "herald-telegram"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
-class Renewal(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.tg = _bridge()
-
-    def test_context_share_renews_and_missing_telemetry_keeps_the_ceiling(self):
-        ts = {"session_id": "a", "turns": 3, "last_ts": time.time(),
-              "context_tokens": 800_000, "context_window": 1_000_000}
-        self.assertIn("context", self.tg.should_rotate(ts))
-        ts.update(context_tokens=100_000)
-        self.assertIsNone(self.tg.should_rotate(ts))
-        ts.update(context_tokens=None, context_window=None, turns=self.tg.MAX_TURNS)
-        self.assertIn("turns", self.tg.should_rotate(ts))
-
-    def test_a_handoff_clears_the_old_sessions_size_and_keeps_its_work(self):
-        ts = {"session_id": "a", "turns": 9, "context_tokens": 9, "context_window": 10,
-              "work": {"request": "build it"}}
-        self.tg._hand_off(ts, "a")
-        self.assertEqual((ts["handoff_from"], ts["session_id"], ts["turns"]), ("a", None, 0))
-        self.assertIsNone(ts.get("context_window"))
-        self.assertEqual(ts["work"]["request"], "build it")
-
-    def test_the_session_after_new_reads_the_old_turns_but_not_its_work(self):
-        ts = {"handoff_from": "a", "handoff_after_new": True, "scratch": "x"}
-        with mock.patch.object(self.tg._snapshot, "orientation", return_value="card"), \
-                mock.patch.object(self.tg.handoff, "absorb") as absorb, \
-                mock.patch.object(self.tg.handoff, "brief", return_value="") as brief, \
-                mock.patch.object(self.tg.db, "session", return_value=contextlib.nullcontext()):
-            self.tg.orientation_for(ts, True)
-        absorb.assert_not_called()
-        self.assertEqual(brief.call_args.args[1], "a")
-        self.assertTrue(brief.call_args.kwargs["after_new"])
-
-    def test_a_switch_right_after_new_keeps_the_pre_new_label(self):
-        ts = {"handoff_from": "a", "handoff_after_new": True, "session_id": None}
-        self.tg._hand_off(ts, None)
-        self.assertTrue(ts["handoff_after_new"])
-        self.tg._hand_off(ts, "b")
-        self.assertNotIn("handoff_after_new", ts)
 
 
 class Work(unittest.TestCase):

@@ -296,55 +296,55 @@ class Issues(RedTier):
     def test_issue_request_uses_literal_display(self):
         with mock.patch.object(red.approvals, "request", return_value=1) as request, \
                 mock.patch.object(red.notify, "ask", return_value=True) as ask:
-            red.request("github.issue", self.PAYLOAD, actor="test", thread_id=9)
+            red.request("github.issue", self.PAYLOAD, actor="test", topic="signal:g.x")
         self.assertTrue(ask.call_args.kwargs["plain"])
-        self.assertEqual(ask.call_args.kwargs["thread_id"], 9)
+        self.assertEqual(ask.call_args.kwargs["topic"], "signal:g.x")
         self.assertEqual(request.call_args.kwargs["target"], "org/proj")
 
     def test_plain_display_neither_formats_nor_truncates_the_issue(self):
+        from chatfake import FakeTransport, install, uninstall
         from herald import notify
+        self.con.executescript(db.SCHEMA)   # the card table, beside this test's own
+        signal = FakeTransport("signal")
+        install(signal)
+        self.addCleanup(uninstall)
         text = red.render("github.issue", self.PAYLOAD)
-        with mock.patch.object(notify, "_telegram_chat_id", return_value=1), \
-                mock.patch.object(notify, "_telegram_api", return_value={"ok": True}) as api:
-            self.assertTrue(notify.ask(1, text, plain=True, thread_id=9))
-            self.assertEqual(api.call_args.kwargs["text"], text)
-            self.assertNotIn("parse_mode", api.call_args.kwargs)
+        with mock.patch.object(signal, "send", wraps=signal.send) as send:
+            self.assertTrue(notify.ask(1, text, plain=True, topic="signal:dm"))
+            self.assertTrue(send.call_args.args[1].startswith(text))
+            self.assertFalse(send.call_args.kwargs["markdown"])
             with self.assertRaises(ValueError):
                 notify.ask(1, "x" * 4000, plain=True)
 
 
 class ApprovalTopic(unittest.TestCase):
-    """An approval asked from a Telegram turn lands in that turn's topic."""
+    """An approval asked from a chat turn lands in that turn's topic, as a card."""
 
-    def ask(self, env: dict) -> dict:
+    def ask(self, env: dict) -> tuple[str, str]:
+        import os
+        from chatfake import FakeTransport, install, uninstall
         from herald import notify
-        sent = {}
-
-        def api(method, **kw):
-            sent.update(kw)
-            return {"ok": True}
-
-        with mock.patch.dict("os.environ", env, clear=False), \
-                mock.patch.object(notify, "_telegram_chat_id", lambda: -100), \
-                mock.patch.object(notify, "_updates_thread_id", lambda: 5), \
-                mock.patch.object(notify, "_telegram_api", api):
+        self.con.executescript(db.SCHEMA)   # the card table, beside this test's own
+        signal = FakeTransport("signal")
+        install(signal)
+        self.addCleanup(uninstall)
+        clean = {k: v for k, v in os.environ.items() if k not in ("HERALD_TELEGRAM_TOPIC", "HERALD_CHAT_TOPIC")}
+        with mock.patch.dict("os.environ", {**clean, **env}, clear=True):
             self.assertTrue(notify.ask(1, "Open this pull request?"))
-        return sent
+        conversation, text, _ = signal.last()
+        return conversation, text
 
     def test_own_topic(self):
-        self.assertEqual(self.ask({"HERALD_TELEGRAM_TOPIC": "-100:1356"})
-                         ["message_thread_id"], 1356)
+        conversation, text = self.ask({"HERALD_TELEGRAM_TOPIC": "signal:g.work"})
+        self.assertEqual(conversation, "g.work")
+        self.assertIn("Open this pull request?", text)
+        self.assertRegex(text, r"yes A\d+")
 
-    def test_no_turn_goes_to_updates(self):
-        import os
-        env = dict(os.environ)
-        env.pop("HERALD_TELEGRAM_TOPIC", None)
-        with mock.patch.dict("os.environ", env, clear=True):
-            self.assertEqual(self.ask({})["message_thread_id"], 5)
+    def test_no_turn_goes_to_the_direct_chat(self):
+        self.assertEqual(self.ask({})[0], "dm")
 
-    def test_topic_in_another_chat_is_ignored(self):
-        self.assertEqual(self.ask({"HERALD_TELEGRAM_TOPIC": "-999:1356"})
-                         ["message_thread_id"], 5)
+    def test_topic_of_an_unknown_transport_is_ignored(self):
+        self.assertEqual(self.ask({"HERALD_TELEGRAM_TOPIC": "-999:1356"})[0], "dm")
 
 
 if __name__ == "__main__":

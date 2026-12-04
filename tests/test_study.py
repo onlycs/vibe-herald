@@ -26,9 +26,9 @@ class FakeApi:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, method, **params):
-        self.calls.append((method, params))
-        return {"ok": True}
+    def __call__(self, topic, text, options=None):
+        self.calls.append((topic, text, options))
+        return True
 
 
 def fresh():

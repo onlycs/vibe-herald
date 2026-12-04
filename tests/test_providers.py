@@ -131,10 +131,11 @@ class Providers(unittest.TestCase):
     def test_optional_surface_not_scheduled_on_any_platform_for_codex_only(self):
         self.choose('Codex only')
         for platform in ('systemd', 'launchd', 'container'):
-            with mock.patch.object(services, 'platform_name', return_value=platform):
+            with mock.patch.object(services, 'platform_name', return_value=platform), \
+                    mock.patch.object(services, 'chat_wanted', return_value=True):
                 units = services.wanted_units(True)
                 self.assertFalse(any('brain' in u for u in units), units)
-                self.assertTrue(any('telegram' in u for u in units))
+                self.assertTrue(any('chat' in u for u in units))
         self.assertNotIn('com.herald.brain', services.launchd_jobs())
         self.choose('Claude only', remote_control=True)
         with mock.patch.object(services, 'platform_name', return_value='systemd'):
@@ -169,47 +170,7 @@ class Providers(unittest.TestCase):
                              append_system_prompt=None, json_schema=None, permission_mode='plan', add_dirs=None)
         self.assertNotIn('--model', run.call_args.args[1])
 
-    def test_telegram_catalog_only_asks_enabled_provider(self):
-        tg = load(ROOT / 'bin' / 'herald-telegram', 'tg_providers_catalog')
-        for provider in config.ENGINE_NAMES:
-            self.choose({'opencode':'OpenCode server','claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
-            with mock.patch.object(think, 'available_models', return_value=[]) as catalog:
-                rows, errors = tg._model_catalog()
-            self.assertEqual(errors, [])
-            catalog.assert_called_once_with(provider)
 
-    def test_telegram_new_topics_use_the_user_default_for_either_provider(self):
-        tg = load(ROOT / 'bin' / 'herald-telegram', 'tg_providers_default')
-        from contextlib import nullcontext
-        from types import SimpleNamespace
-        msg = {'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 42},
-               'message_id': 1, 'text': 'hello'}
-        working = mock.MagicMock()
-        working.__enter__.return_value.elapsed = 0
-        for provider in config.ENGINE_NAMES:
-            self.choose({'opencode':'OpenCode server','claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
-            with mock.patch.object(tg.config, 'secret', return_value=42), \
-                    mock.patch.object(tg, 'send', return_value=[]), \
-                    mock.patch.object(tg, 'delta_for', return_value=''), \
-                    mock.patch.object(tg, 'orientation_for', return_value='card'), \
-                    mock.patch.object(tg, '_reply_target', return_value=None), \
-                    mock.patch.object(tg, '_remember_turn'), \
-                    mock.patch.object(tg.activity, 'Turn', return_value=nullcontext()), \
-                    mock.patch.object(tg, 'Working', return_value=working), \
-                    mock.patch.object(tg.think, 'think', return_value=SimpleNamespace(
-                        ok=True, cancelled=False, text='answer', session_id='session', cost_usd=None)) as call, \
-                    mock.patch('builtins.print'):
-                state = {'threads': {}}
-                tg.handle({'message': msg}, state)
-                self.assertEqual(call.call_args.kwargs['engine'], provider)
-                self.assertIsNone(call.call_args.kwargs['model'])
-                self.assertEqual(state['threads']['7:main']['engine'], provider)
-                # A disabled provider command must leave the pointer intact.
-                msg['text'] = '/codex' if provider == 'claude' else '/claude'
-                tg.handle({'message': msg}, state)
-                self.assertEqual(state['threads']['7:main']['engine'], provider)
-                self.assertEqual(call.call_count, 1)
-                msg['text'] = 'hello'
 
     def test_unattended_installer_never_installs_an_unselected_cli(self):
         # Run the real choice function with installation stubbed. No network,
