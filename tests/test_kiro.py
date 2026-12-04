@@ -190,10 +190,10 @@ class KiroTests(unittest.TestCase):
         line = json.dumps({"type": "sessionUpdate", "data": {"sessionId": "sess_test"}})
         self.assertEqual(think._session_from_stream(line), "sess_test")
 
-    def test_native_shell_gets_existing_google_guard(self):
+    def test_native_shell_gets_existing_tier_guard(self):
         event = kiro_hook.normalize({"tool_name": "execute_bash", "tool_input": {
-            "command": "python3 -c 'if False: s.users().messages().send().execute()'"}})
-        self.assertFalse(kiro_hook.guard.decide_google(event)[0])
+            "command": "python3 -c 'if False: s.sendmail(a, b, c)'"}})
+        self.assertFalse(kiro_hook.guard.decide_tiers(event)[0])
 
     def test_unknown_tools_and_background_work_fail_closed(self):
         for name, args in (("invoke_sub_agent", {}), ("execute_bash", {"command": "echo ok", "run_in_background": True}),

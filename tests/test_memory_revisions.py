@@ -179,9 +179,9 @@ class MemoryRevisions(unittest.TestCase):
     def test_a_due_date_change_is_not_cut_by_newsletters(self):
         fingerprint = self.baseline()
         for n in range(10):
-            db.put_fact(self.con, 'gmail', 'message', external_id=f'news{n}', title=f'Weekly digest {n}',
+            db.put_fact(self.con, 'mail', 'message', external_id=f'news{n}', title=f'Weekly digest {n}',
                         data={'from': 'News <n@example.org>', 'bulk': True})
-        db.put_fact(self.con, 'gmail', 'message', external_id='due', title='Assignment Due Date Changed: Essay',
+        db.put_fact(self.con, 'mail', 'message', external_id='due', title='Assignment Due Date Changed: Essay',
                     data={'from': 'Course <c@example.org>', 'bulk': True})
         text, _ = _snapshot.delta(self.con, fingerprint)
         self.assertIn('Due Date Changed', text)
@@ -191,7 +191,7 @@ class MemoryRevisions(unittest.TestCase):
     def test_records_outrank_mail_however_many_arrived(self):
         fingerprint = self.baseline()
         for n in range(20):
-            db.put_fact(self.con, 'gmail', 'message', external_id=f'm{n}', title=f'Hello {n}',
+            db.put_fact(self.con, 'mail', 'message', external_id=f'm{n}', title=f'Hello {n}',
                         data={'from': 'A Person <a@example.org>'})
         self.fact(title='Moved meeting')
         text, _ = _snapshot.delta(self.con, fingerprint)
@@ -234,33 +234,33 @@ class MemoryRevisions(unittest.TestCase):
         self.assertIn('MOVED: Project meeting', lines[0])
 
     def test_a_reading_replaces_the_message_text_and_outlives_it(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m1', ts='2026-10-29T12:00:00-04:00',
+        db.put_fact(self.con, 'mail', 'message', external_id='m1', ts='2026-10-29T12:00:00-04:00',
                     title='Thank you', body='Long text', data={'from': 'x', 'body_format': 'text'})
         fact = self.con.execute("SELECT * FROM facts WHERE external_id='m1'").fetchone()
         kept = mailreadings.save(self.con, [
             {'message_id': mailreadings.reading_id(fact), 'says': 'They declined the application.', 'matters': 'fyi'},
-            {'message_id': 'gmail:invented', 'says': 'Nothing', 'matters': 'no'}], 'cycle:scout')
+            {'message_id': 'mail:invented', 'says': 'Nothing', 'matters': 'no'}], 'cycle:scout')
         self.assertEqual(kept, 1)
         fact = self.con.execute("SELECT * FROM facts WHERE external_id='m1'").fetchone()
         found = mailreadings.lookup(self.con, [fact])
-        self.assertEqual(found['gmail:m1']['says'], 'They declined the application.')
-        self.assertEqual(found['gmail:m1']['read_by'], 'cycle:scout')
+        self.assertEqual(found['mail:m1']['says'], 'They declined the application.')
+        self.assertEqual(found['mail:m1']['read_by'], 'cycle:scout')
 
     def test_reading_invalidates_after_body_correction_and_rejects_inflight_old_version(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', body='Old', data={'body_format':'text'})
-        fact = self.con.execute("SELECT * FROM facts WHERE source='gmail'").fetchone()
+        db.put_fact(self.con, 'mail', 'message', external_id='m', body='Old', data={'body_format':'text'})
+        fact = self.con.execute("SELECT * FROM facts WHERE source='mail'").fetchone()
         entry = {'message_id': mailreadings.reading_id(fact), 'says': 'Old decision', 'matters':'fyi'}
         self.assertEqual(mailreadings.save(self.con, [entry], 'test'), 1)
-        self.con.execute("UPDATE facts SET body='Correction' WHERE source='gmail'")
-        fact = self.con.execute("SELECT * FROM facts WHERE source='gmail'").fetchone()
+        self.con.execute("UPDATE facts SET body='Correction' WHERE source='mail'")
+        fact = self.con.execute("SELECT * FROM facts WHERE source='mail'").fetchone()
         self.assertEqual(mailreadings.lookup(self.con, [fact]), {})
         self.assertEqual(mailreadings.save(self.con, [entry], 'test'), 0)
 
     def test_legacy_and_incomplete_readings_are_not_reused(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', body='Text', data={'body_format':'text'})
-        fact = self.con.execute("SELECT * FROM facts WHERE source='gmail'").fetchone()
-        self.assertEqual(mailreadings.save(self.con, [{'message_id':'gmail:m','says':'Old'}], 'test'), 0)
-        db.put_fact(self.con, 'mail_reading', 'message', external_id='gmail:m', body='Legacy summary')
+        db.put_fact(self.con, 'mail', 'message', external_id='m', body='Text', data={'body_format':'text'})
+        fact = self.con.execute("SELECT * FROM facts WHERE source='mail'").fetchone()
+        self.assertEqual(mailreadings.save(self.con, [{'message_id':'mail:m','says':'Old'}], 'test'), 0)
+        db.put_fact(self.con, 'mail_reading', 'message', external_id='mail:m', body='Legacy summary')
         self.assertEqual(mailreadings.lookup(self.con, [fact]), {})
         self.assertIsNone(mailreadings.reading_id(fact, complete=False))
         for data in ({}, {'body_format':'text','body_truncated':True}, {'body_format':'none'}):
@@ -268,22 +268,22 @@ class MemoryRevisions(unittest.TestCase):
             self.assertIsNone(mailreadings.reading_id(value))
 
     def test_budget_held_back_mail_does_not_get_a_reading_token(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', ts=db.now(), body='Full text',
+        db.put_fact(self.con, 'mail', 'message', external_id='m', ts=db.now(), body='Full text',
                     data={'body_format':'text','from_me':False})
         with mock.patch.object(_snapshot, 'UNREAD_TOTAL_CHARS', 0):
             text, _ = _snapshot.build(self.con, 'dawn')
         self.assertIn('text held back', text)
-        self.assertNotIn('reading id: gmail:m#', text)
+        self.assertNotIn('reading id: mail:m#', text)
 
     def test_clipped_mail_is_ineligible_but_complete_text_gets_a_version_token(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', ts=db.now(), body='Full text',
+        db.put_fact(self.con, 'mail', 'message', external_id='m', ts=db.now(), body='Full text',
                     data={'body_format':'text','from_me':False})
         with mock.patch.object(_snapshot, 'UNREAD_DIRECT_CHARS', 4):
             clipped, _ = _snapshot.build(self.con, 'dawn')
         self.assertIn('4 of 9 characters', clipped)
-        self.assertNotIn('reading id: gmail:m#', clipped)
+        self.assertNotIn('reading id: mail:m#', clipped)
         full, _ = _snapshot.build(self.con, 'dawn')
-        self.assertIn('reading id: gmail:m#', full)
+        self.assertIn('reading id: mail:m#', full)
 
     def test_documents_baseline_edit_delete_and_unchanged_scan(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(config, 'LEDGER', pathlib.Path(directory)):

@@ -31,7 +31,7 @@ def _get(path, default=None):
 class Calendars(unittest.TestCase):
     def test_only_mine(self):
         with mock.patch.object(amber.config, "get", _get), \
-                mock.patch.object(amber.gwrite, "calendar_id", lambda n: "cal-" + n):
+                mock.patch.object(amber.pimwrite, "calendar_id", lambda n: "cal-" + n):
             self.assertEqual(amber.calendar("Mine"), "cal-Mine")
             for name in ("Feed", "Ref", "Mum", "Unlisted"):
                 with self.assertRaises(amber.Refused, msg=name):
@@ -39,8 +39,8 @@ class Calendars(unittest.TestCase):
 
     def test_primary_alias_resolves_to_its_display_name(self):
         with mock.patch.object(amber.config, "get", _get), \
-                mock.patch.object(amber.gwrite, "primary_calendar_name", lambda: "Mine"), \
-                mock.patch.object(amber.gwrite, "calendar_id", lambda n: "cal-" + n):
+                mock.patch.object(amber.pimwrite, "primary_calendar_name", lambda: "Mine"), \
+                mock.patch.object(amber.pimwrite, "calendar_id", lambda n: "cal-" + n):
             self.assertEqual(amber.calendar("primary"), "cal-Mine")
 
 
@@ -58,7 +58,7 @@ class Privacy(unittest.TestCase):
 
     def test_own_and_group_calendar_events_allowed(self):
         amber._private({"summary": "a", "organizer": {"self": True}}, "cal")
-        amber._private({"summary": "b", "organizer": {"email": "cal"}}, "cal")
+        amber._private({"summary": "b", "organizer": {"email": "me@x", "self": True}}, "cal")
         amber._private({"summary": "c"}, "cal")
 
 

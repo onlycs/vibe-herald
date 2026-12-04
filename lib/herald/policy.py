@@ -171,6 +171,14 @@ def _keyword(node: ast.Call, name: str):
     return next((k.value for k in node.keywords if k.arg == name), None)
 
 
+def _http_client(node) -> bool:
+    """Whether `node.put(...)` is an HTTP client: `requests`, or a session.
+
+    `mock.patch(...)`, `queue.put(...)` and `cache.delete(...)` are not."""
+    text = ast.unparse(node).lower()
+    return text == "requests" or "session" in text or text in ("s", "http", "client")
+
+
 def _from_ast(tree: ast.AST, src: str) -> list[Call]:
     imap, smtp, dav = (bool(g.search(src)) for g in (_IMAP_GATE, _SMTP_GATE, _DAV_GATE))
     found = []
@@ -210,7 +218,7 @@ def _from_ast(tree: ast.AST, src: str) -> list[Call]:
             if verb and verb.upper() in DAV_WRITES:
                 found.append(Call("dav", verb.upper(), classify("dav", verb), line))
             continue
-        if dav and method in _HTTP_VERBS and nargs >= 1:
+        if dav and method in _HTTP_VERBS and nargs >= 1 and _http_client(func.value):
             verb = _HTTP_VERBS[method]
             found.append(Call("dav", verb, classify("dav", verb), line))
     return found
