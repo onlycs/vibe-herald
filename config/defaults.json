@@ -113,13 +113,13 @@
     }
   },
   "calendars": {
-    "_comment": "Which calendar each kind of event is written to, and -- more importantly -- what each existing calendar is evidence OF. Google's accessRole says 'owner' for a calendar the user's own scraper writes into, which is true and completely misleading.",
+    "_comment": "Which calendar each kind of event is written to, and -- more importantly -- what each existing calendar is evidence OF. Owning a calendar says nothing about what it is: the user owns the calendar their own scraper writes into, which is true and completely misleading.",
     "write": {
       "default": "primary"
     },
     "roles": {},
     "ignore": [],
-    "_already_shown_comment": "Calendars the user keeps displayed (an official fixture feed, say) whose events Herald should never copy onto a calendar it writes. Events found in mail and synced event lists both skip anything already on one of these. Names as Google shows them.",
+    "_already_shown_comment": "Calendars the user keeps displayed (an official fixture feed, say) whose events Herald should never copy onto a calendar it writes. Events found in mail and synced event lists both skip anything already on one of these. Names as the calendar server shows them.",
     "already_shown": [],
     "role_meanings": {
       "mine": "The user's own commitments. Evidence about them.",
@@ -132,6 +132,10 @@
   "capabilities": {
     "chat": true,
     "_comment": "vibe-herald is one person's install, so the bundled extensions' capabilities start on. A capability still reports itself off until its secrets and settings exist (`herald status`); set one to false in config.json to switch it off.",
+    "_pim_comment": "mail, calendar and contacts are the core account (herald setup --step mail). collectors/mail.py replaces the purelymail extension's mailbox reader, whose capability also needs the setting purelymail.address: leave that unset so mail is read once.",
+    "mail": true,
+    "calendar": true,
+    "contacts": true,
     "canvas_api": true,
     "campus_events": true,
     "mail_events": true,
@@ -145,15 +149,31 @@
     "transit": {"enabled": true},
     "purelymail": {"enabled": true}
   },
-  "google": {
-    "credentials_dir": "~/.config/google-agent"
+  "mail": {
+    "_comment": "The mailbox, over IMAP (reading, drafts, labels as keywords, folders) and SMTP (sending, red only). Purelymail's documented servers by default; the login is secrets purelymail.username (the full address) and purelymail.password (an app password). smtp_security is ssl (port 465) or starttls (587); empty picks by port. folders: the folders the mail collector reads, by name or special use (\\Sent, \\Archive), or \"*\" for every folder but Trash, Junk and Drafts. addresses: other addresses that are you.",
+    "imap_host": "imap.purelymail.com",
+    "imap_port": 993,
+    "smtp_host": "smtp.purelymail.com",
+    "smtp_port": 465,
+    "smtp_security": "",
+    "folders": ["INBOX", "\\Sent"],
+    "addresses": [],
+    "initial_days": 21,
+    "batch_per_folder": 200,
+    "cache_days": 45
+  },
+  "dav": {
+    "_comment": "CalDAV (calendars, VTODO tasks) and CardDAV (contacts) on the same login. Discovery starts at url (/.well-known/caldav, then the principal's home sets). caldav_url / carddav_url skip discovery with a principal or home URL, e.g. the ones Purelymail shows at purelymail.com/manage/calDavUrl.",
+    "url": "https://purelymail.com",
+    "caldav_url": "",
+    "carddav_url": ""
   },
   "memory": {
     "_comment": "Revisions in ledger_changes older than this many days are forgotten by the daily memory collector. Current records are unaffected. A conversation idle for longer is told that the interval is incomplete.",
     "change_retention_days": 30
   },
   "deadlines": {
-    "_comment": "Quizzes, tests and due dates, kept on a calendar by lib/herald/deadlines.py. Off until `calendar` names one. A quiz or test on a day its course meets retitles that class meeting (`<prefix>: <title>`) and recolours it; everything else is its own event. `feeds` copies calendar_feeds facts in: {source, kind, course_field, skip_titles (regex)}. Colours are Google colorIds.",
+    "_comment": "Quizzes, tests and due dates, kept on a calendar by lib/herald/deadlines.py. Off until `calendar` names one. A quiz or test on a day its course meets retitles that class meeting (`<prefix>: <title>`) and recolours it; everything else is its own event. `feeds` copies calendar_feeds facts in: {source, kind, course_field, skip_titles (regex)}. Colours are palette ids 1-11 (lib/herald/ical.py COLORS, written as iCalendar COLOR).",
     "calendar": "",
     "class_calendar": "",
     "window_days": 120,
@@ -273,7 +293,6 @@
       "~/.claude-swap-backup",
       "~/.codex/auth.json",
       "~/.local/share/kiro-cli",
-      "~/.config/google-agent",
       "$HERALD_HOME/secrets.json",
       "$HERALD_HOME/browser/profile"
     ],

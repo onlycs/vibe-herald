@@ -2,44 +2,59 @@
 
 The constitution's three tiers used to live in three places that each encoded
 them separately and disagreed at the edges: prose in the constitution, a regex
-in tools/check.py that knew about Calendar and Gmail but not Drive, and a
-`tier="amber"` default on every gwrite function that nothing ever validated.
-An audit on 12 Sep 2026 found the gap the disagreement left: a conversation
-uploaded a file to Drive through a runtime script, which is amber by the
-constitution's own words, and it never touched gwrite, never hit the regex, and
-was logged only because the session happened to remember to.
+in tools/check.py that knew about some writes and not others, and a
+`tier="amber"` default on every write-door function that nothing ever
+validated. An audit on 12 Sep 2026 found the gap the disagreement left: a
+conversation uploaded a file through a runtime script, which is amber by the
+constitution's own words, and it never touched the door, never hit the regex,
+and was logged only because the session happened to remember to.
 
 So this module is the one place the classification lives, as data, and every
 enforcement point reads it:
 
-    tools/check.py        which tracked files may call which Google methods
-    tools/guard.py        the Claude Code hook that stops a session's runtime
-                          script from doing the same thing outside the door
-    lib/herald/gwrite.py  validates the tier it records
-    lib/herald/red.py     the only module that carries out a red action
+    tools/check.py          which tracked files may make which writes
+    tools/guard.py          the hook that stops a session's runtime script
+                            from doing the same thing outside the door
+    lib/herald/pimwrite.py  validates the tier it records (through db)
+    lib/herald/red.py       the only module that carries out a red action
 
 The tiers, restated as what they mean for code:
 
     green   read-only, or a draft nobody sees. No gate, no log required.
-    amber   a reversible write only the user sees. Must go through gwrite,
+    amber   a reversible write only the user sees. Must go through pimwrite,
             which logs it before returning, so the digest can report it.
     red     another person sees it, it is irreversible, or it spends money.
             Must go through red.py, which refuses to act without an approval
             the user tapped on their phone.
 
+The writes it knows are the protocols Herald's account speaks (this replaced a
+classifier of Google API client calls when Google was removed):
+
+    SMTP    sendmail / send_message                          red: it reaches a person
+    IMAP    STORE, COPY, MOVE, APPEND, CREATE, RENAME,       amber
+            SUBSCRIBE, UID EXPUNGE <one uid>
+            EXPUNGE (every \\Deleted message), DELETE        red: irreversible
+            (a whole mailbox), SETACL / DELETEACL (sharing)
+    DAV     PUT, DELETE, MKCALENDAR, MKCOL, PROPPATCH,       amber
+            MOVE, COPY, PATCH, LOCK
+            POST (a CalDAV scheduling outbox sends iTIP      red: it reaches a person
+            invitations), ACL (sharing)
+
 **A classifier for a safety control has to be conservative in one direction
-only.** Anything this does not recognise as a read is treated as a write, and
-anything ambiguous between amber and red is red. `reply` and `forward` are red
-even though a connector might in principle stage them, because the cost of
-being wrong the other way is a message to a real person.
+only.** Anything it cannot read as a known harmless IMAP command on a mailbox
+is treated as a write, and anything ambiguous between amber and red is red.
 
 Detection is AST-based on purpose. The first detector was a regex over text,
 and the very audit that motivated this matched its own journal entry -- a
-heredoc of prose *describing* `permissions().create()` -- as a real sharing
-call. A string literal or a comment that names a method is a Constant node, not
-a Call, so parsing tells code from prose where a regex cannot. The regex remains
-only as a fallback for fragments that do not parse, with strings and comments
-stripped first.
+heredoc of prose *describing* a sharing call -- as a real one. A string literal
+or a comment that names a method is a Constant node, not a Call, so parsing
+tells code from prose where a regex cannot. The regex remains only as a
+fallback for fragments that do not parse, with strings and comments stripped.
+
+Method names like `append`, `store` and `delete` are everywhere in Python, so
+each family is only looked for in code that mentions its protocol (`imap`,
+`smtplib`, a DAV word), and IMAP's `append`/`copy`/`move` only with the
+argument counts imaplib's take. A list's `append(x)` is never a mailbox write.
 
 What this is not: a sandbox. A session determined to evade it can build a
 method name at runtime. It is a tripwire against the accidental bypass that
@@ -59,65 +74,48 @@ GREEN, AMBER, RED = "green", "amber", "red"
 TIERS = (GREEN, AMBER, RED)
 
 # --------------------------------------------------------------------------
-# Google API client calls: `<resource>().<method>(`
+# Protocol writes
 # --------------------------------------------------------------------------
 
-# Methods that never change anything. Everything else on a known resource is a
-# write, which is the conservative default.
-READ_METHODS = frozenset({
-    "get", "list", "list_next", "export", "export_media", "get_media", "watch",
-    "query", "search", "batchGet", "getByDataFilter", "batchGetByDataFilter",
-    "searchContacts", "listDirectoryPeople", "searchDirectoryPeople",
-    "getBatchGet", "instances", "quickAdd_preview", "freebusy",
-})
+_IMAP_GATE = re.compile(r"(?i)imap")
+_SMTP_GATE = re.compile(r"smtplib|SMTP")
+_DAV_GATE = re.compile(r"(?i)caldav|carddav|webdav|\bdav\b|mkcalendar|text/calendar|"
+                       r"text/vcard|pimwrite|\.ics\b")
 
-# (resource, method) pairs that are red regardless of which service they are on.
-# Sending reaches another person. Permissions share with another person.
-# `delete` on mail and files bypasses the trash, and the constitution says trash,
-# never delete. `emptyTrash` makes every prior trash irreversible at once.
-_RED_PAIRS = {
-    ("messages", "send"), ("drafts", "send"), ("messages", "import_"),
-    ("messages", "insert"),
-    ("messages", "delete"), ("threads", "delete"), ("messages", "batchDelete"),
-    ("permissions", "create"), ("permissions", "update"), ("permissions", "patch"),
-    ("permissions", "delete"),
-    ("files", "delete"), ("files", "emptyTrash"),
-    ("drives", "create"), ("drives", "delete"),
+#: IMAP UID sub-commands that change something, by tier.
+IMAP_UID_WRITES = {"STORE": AMBER, "COPY": AMBER, "MOVE": AMBER, "EXPUNGE": AMBER}
+
+#: IMAP client methods that change something: name -> (tier, argument counts).
+#: An argument count of None means any.
+IMAP_METHODS = {
+    "store": (AMBER, (3,)), "copy": (AMBER, (2,)), "move": (AMBER, (2,)),
+    "append": (AMBER, (4,)), "create": (AMBER, (1,)), "rename": (AMBER, (2,)),
+    "subscribe": (AMBER, (1,)), "unsubscribe": (AMBER, (1,)),
+    "setannotation": (AMBER, None), "setquota": (AMBER, None),
+    "expunge": (RED, (0,)), "delete": (RED, (1,)),
+    "setacl": (RED, None), "deleteacl": (RED, None),
 }
 
-# Drafts are green: the constitution says so, because nobody sees a draft until
-# the user sends it themselves.
-_GREEN_PAIRS = {("drafts", "create"), ("drafts", "update")}
+#: HTTP methods that change something on a DAV server, by tier.
+DAV_WRITES = {"PUT": AMBER, "DELETE": AMBER, "MKCALENDAR": AMBER, "MKCOL": AMBER,
+              "PROPPATCH": AMBER, "MOVE": AMBER, "COPY": AMBER, "PATCH": AMBER,
+              "LOCK": AMBER, "POST": RED, "ACL": RED}
+_HTTP_VERBS = {"put": "PUT", "delete": "DELETE", "post": "POST", "patch": "PATCH"}
 
-# Resources whose writes are amber unless listed above. A resource not here is
-# still classified -- as amber if the method is a write -- so a new Google API
-# cannot slip through for want of being named.
-GOOGLE_RESOURCES = frozenset({
-    "events", "calendars", "calendarList", "acl", "settings",
-    "tasks", "tasklists",
-    "labels", "messages", "drafts", "threads", "history", "filters",
-    "forwardingAddresses", "sendAs", "delegates",
-    "files", "permissions", "revisions", "comments", "replies", "drives",
-    "spreadsheets", "values", "sheets", "documents",
-    "people", "contactGroups", "otherContacts",
-})
-
-# Resources where a *write* reaches other people by construction, so it is red
-# even though the method name looks harmless: an ACL entry on a calendar shares
-# it, a filter or forwarding address silently redirects future mail, and a
-# delegate can read and send as the user.
-_RED_RESOURCES = frozenset({"acl", "filters", "forwardingAddresses", "sendAs",
-                            "delegates"})
+SMTP_SENDS = ("sendmail", "send_message")
 
 
-def classify_google(resource: str, method: str) -> str:
-    """Tier for one `resource().method()` call."""
-    if method in READ_METHODS:
-        return GREEN
-    if (resource, method) in _RED_PAIRS or resource in _RED_RESOURCES:
+def classify(resource: str, method: str) -> str:
+    """Tier for one write, by protocol and command. Unknown is amber."""
+    method_u = method.upper()
+    if resource == "smtp":
         return RED
-    if (resource, method) in _GREEN_PAIRS:
-        return GREEN
+    if resource == "imap":
+        if method.lower() in IMAP_METHODS:
+            return IMAP_METHODS[method.lower()][0]
+        return IMAP_UID_WRITES.get(method_u, AMBER)
+    if resource == "dav":
+        return DAV_WRITES.get(method_u, AMBER)
     return AMBER
 
 
@@ -156,93 +154,100 @@ def classify_mcp(tool_name: str) -> str | None:
 
 @dataclass(frozen=True)
 class Call:
-    resource: str
+    resource: str           # smtp, imap or dav
     method: str
     tier: str
     line: int
 
     def __str__(self) -> str:
-        return f"{self.resource}().{self.method}() [{self.tier}] line {self.line}"
+        return f"{self.resource} {self.method} [{self.tier}] line {self.line}"
 
 
-# Names that google-api-python-client uses as resource accessors rather than as
-# API methods. A zero-argument call to one of these navigates to a sub-resource,
-# as in svc.users().messages() or svc.people().connections().
-ACCESSOR_NAMES = GOOGLE_RESOURCES | frozenset({
-    "users", "connections", "members", "developerMetadata", "calendarList",
-    "colors", "about", "changes", "channels", "teamdrives", "apps", "history",
-    "settings",
-})
+def _literal(node) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _is_execute(name: str) -> bool:
-    return name == "execute" or name.startswith("execute_")
+def _keyword(node: ast.Call, name: str):
+    return next((k.value for k in node.keywords if k.arg == name), None)
 
 
-def _chain(call: ast.Call) -> list[str]:
-    """The accessor names leading up to a call, outermost first.
-
-    For svc.users().settings().filters().create(...) that is
-    [users, settings, filters].
-    """
-    names = []
-    v = call.func.value
-    while isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute):
-        names.append(v.func.attr)
-        v = v.func.value
-    names.reverse()
-    return names
+#: IMAP method names common enough elsewhere (`d.copy()`, `coll.delete(x)`,
+#: `fs.move(a, b)`) that they count only on something that looks like a client.
+_GENERIC = {"create", "delete", "rename", "copy", "move", "store",
+            "subscribe", "unsubscribe"}
 
 
-def _from_ast(tree: ast.AST) -> list[Call]:
-    """Every Google API method call in parsed code, classified.
+def _imap_client(node) -> bool:
+    text = ast.unparse(node).lower()
+    return ("imap" in text or "client" in text or "mail" in text or "box" in text
+            or text in ("c", "m", "conn", "server", "srv", "i"))
 
-    The client library nests resources, so a call chain is navigation followed
-    by one method: svc.people().connections().list(...) navigates to people,
-    then connections, and calls list. The first version of this read each
-    adjacent pair as (resource, method), so the accessor in the middle came out
-    as a method, and people().connections() was classified as an amber write.
-    A read-only contacts collector failed `herald check` on a clean checkout
-    because of it (found by the bare-checkout test, 12 Sep 2026).
 
-    So a call is only a method if it is not navigation. It is navigation when
-    its result is immediately called into by something other than execute(),
-    or when it is a zero-argument call to a known accessor name, which also
-    covers an accessor saved to a variable and used on a later line. Zero
-    arguments alone does not make a call an accessor: files().emptyTrash() takes
-    none and is red.
-    """
-    navigated = set()
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Call)
-                and not _is_execute(node.func.attr)):
-            navigated.add(id(node.func.value))
+def _http_client(node) -> bool:
+    """Whether `node.put(...)` is an HTTP client: `requests`, or a session.
 
+    `mock.patch(...)`, `queue.put(...)` and `cache.delete(...)` are not."""
+    text = ast.unparse(node).lower()
+    return text == "requests" or "session" in text or text in ("s", "http", "client")
+
+
+def _from_ast(tree: ast.AST, src: str) -> list[Call]:
+    imap, smtp, dav = (bool(g.search(src)) for g in (_IMAP_GATE, _SMTP_GATE, _DAV_GATE))
     found = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if not isinstance(node, ast.Call):
             continue
-        method = node.func.attr
-        if _is_execute(method):
+        line = getattr(node, "lineno", 0)
+        func = node.func
+        # urllib.request.Request(url, data, method="PUT")
+        if dav and isinstance(func, (ast.Attribute, ast.Name)) and \
+                (func.attr if isinstance(func, ast.Attribute) else func.id) == "Request":
+            verb = _literal(_keyword(node, "method"))
+            if verb and verb.upper() in DAV_WRITES:
+                found.append(Call("dav", verb.upper(), classify("dav", verb), line))
             continue
-        chain = _chain(node)
-        if not chain or not any(n in GOOGLE_RESOURCES for n in chain):
+        if not isinstance(func, ast.Attribute):
             continue
-        zero_arg = not node.args and not node.keywords
-        if id(node) in navigated or (zero_arg and method in ACCESSOR_NAMES):
+        method = func.attr
+        nargs = len(node.args) + len(node.keywords)
+        if method == "sendmail" or (method == "send_message" and smtp):
+            found.append(Call("smtp", method, RED, line))
             continue
-        resource = chain[-1]
-        found.append(Call(resource, method, classify_google(resource, method),
-                          getattr(node, "lineno", 0)))
+        if imap and method == "uid" and node.args:
+            sub = _literal(node.args[0])
+            if sub is None:
+                found.append(Call("imap", "UID ?", AMBER, line))
+            elif sub.upper() in IMAP_UID_WRITES:
+                found.append(Call("imap", f"UID {sub.upper()}", IMAP_UID_WRITES[sub.upper()], line))
+            continue
+        if imap and method.lower() in IMAP_METHODS:
+            tier, counts = IMAP_METHODS[method.lower()]
+            if method.lower() in _GENERIC and not _imap_client(func.value):
+                continue
+            if counts is None or len(node.args) in counts and not node.keywords:
+                found.append(Call("imap", method.upper(), tier, line))
+                continue
+        if dav and method == "request" and node.args:
+            verb = _literal(node.args[0])
+            if verb and verb.upper() in DAV_WRITES:
+                found.append(Call("dav", verb.upper(), classify("dav", verb), line))
+            continue
+        if dav and method in _HTTP_VERBS and nargs >= 1 and _http_client(func.value):
+            verb = _HTTP_VERBS[method]
+            found.append(Call("dav", verb, classify("dav", verb), line))
     return found
 
-# Whitespace-tolerant, because a fragment that tokenizes is rejoined with spaces
-# between tokens; the first version required .name() with none and so matched
-# nothing at all on that path, silently missing a red call. And the method sits
-# in a lookahead so nested pairs overlap: without it, matching people().connections(
-# consumed connections( and the following connections().list( could never match.
-_CALL_RE = re.compile(r"\.\s*(\w+)\s*\(\s*\)\s*(?=\.\s*(\w+)\s*\()")
+
+# For fragments that do not parse. Strings are stripped first, so only the
+# names that cannot be anything else are looked for.
+_FALLBACK = (
+    (re.compile(r"\.\s*sendmail\s*\("), None, "smtp", "sendmail"),
+    (re.compile(r"\.\s*send_message\s*\("), _SMTP_GATE, "smtp", "send_message"),
+    (re.compile(r"\.\s*expunge\s*\(\s*\)"), _IMAP_GATE, "imap", "expunge"),
+    (re.compile(r"\.\s*uid\s*\("), _IMAP_GATE, "imap", "UID ?"),
+    (re.compile(r"\brequests\s*\.\s*(put|delete|patch)\s*\("), _DAV_GATE, "dav", "PUT"),
+    (re.compile(r"\brequests\s*\.\s*post\s*\("), _DAV_GATE, "dav", "POST"),
+)
 
 
 def _strip_strings_and_comments(src: str) -> str:
@@ -262,28 +267,24 @@ def _strip_strings_and_comments(src: str) -> str:
     except (tokenize.TokenError, IndentationError, SyntaxError):
         # Unterminated input. Drop anything inside quotes crudely rather than
         # scanning prose as code.
-        return re.sub(r"(\"\"\"|''')[\s\S]*?(\1|$)|\"[^\"\n]*\"|'[^'\n]*'|#.*",
+        return re.sub(r"(\"\"\"|\'\'\')[\s\S]*?(\1|$)|\"[^\"\n]*\"|'[^'\n]*'|#.*",
                       " ", src)
     return " ".join(out)
 
 
 def find_calls(src: str) -> list[Call]:
-    """Google API calls in a piece of Python source, classified."""
+    """Mailbox, mail-sending and DAV writes in a piece of Python source, classified."""
     try:
-        return _from_ast(ast.parse(src))
+        return _from_ast(ast.parse(src), src)
     except (SyntaxError, ValueError):
         pass
     code = _strip_strings_and_comments(src)
     found = []
-    for m in _CALL_RE.finditer(code):
-        resource, method = m.group(1), m.group(2)
-        # A regex cannot see arguments or what follows, so it leans on names:
-        # skip a pair whose "method" is really an accessor, and accept any
-        # accessor as the resource so nested writes are still caught.
-        if _is_execute(method) or method in ACCESSOR_NAMES:
+    for pattern, gate, resource, method in _FALLBACK:
+        if gate is not None and not gate.search(src):
             continue
-        if resource in ACCESSOR_NAMES:
-            found.append(Call(resource, method, classify_google(resource, method), 0))
+        for _ in pattern.finditer(code):
+            found.append(Call(resource, method, classify(resource, method), 0))
     return found
 
 

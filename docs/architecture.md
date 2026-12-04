@@ -118,7 +118,7 @@ run where nothing happened should be nearly free.
 
 | Mechanism | What it prevents |
 |---|---|
-| Gmail history API, Calendar `updatedMin` | re-reading three weeks of mail every half hour |
+| IMAP UIDVALIDITY/UID cursors, CalDAV sync tokens and ctags | re-reading three weeks of mail every half hour |
 | `collector_state.cursor` | a collector re-reading its whole window |
 | `CADENCE_MINUTES` per collector | scraping nine event sites 48 times a day |
 | scout's `seen` set | re-judging candidates it already rejected |
@@ -156,9 +156,9 @@ service one particular person happened to use.
 A collector declares what it needs:
 
 ```python
-NAME = "gcal"
+NAME = "calendars"
 CADENCE_MINUTES = 30
-REQUIRES = ("google",)
+REQUIRES = ("calendar",)
 ```
 
 A capability is available when the user enabled it *and* the credential it names
@@ -171,18 +171,39 @@ Extensions declare their own capabilities in their manifest, which is read and
 never imported, because asking an extension what it provides must not mean
 running its code.
 
-## Writing back to Google
+## Writing back to the account: one door
 
-Reading Google is spread across the collectors. Writing is in one place:
-`lib/herald/gwrite.py` is the only module that mutates anything on the user's
-Google account (calendar events, tasks, Gmail labels, drafts), and every call
-records a row in the `actions` table. The dawn snapshot reads the unreported rows
-and the digest reports them, which is the mechanism that enforces the amber
-tier's "never silent" rule. `tools/check.py` enforces the single door.
+The user's mail, calendars, tasks and contacts live on one standards account
+(Purelymail by default: IMAP and SMTP for mail, CalDAV for events and VTODO
+tasks, CardDAV for contacts; `lib/herald/pim.py` holds the connections and
+`lib/herald/dav.py` the read-only DAV client). Reading is spread across the
+collectors. Writing is in one place: `lib/herald/pimwrite.py` is the only module
+that changes anything on the account (an IMAP STORE, APPEND, MOVE or CREATE; a
+DAV PUT, DELETE or MKCALENDAR), and every call records a row in the `actions`
+table before it returns. The dawn snapshot reads the unreported rows and the
+digest reports them, which is the mechanism that enforces the amber tier's
+"never silent" rule. `tools/check.py` enforces the single door.
 
-There is no send in gwrite. Sending mail or messages is red: it needs the user to
-have asked in the conversation, and a conversation already has the
-`google-workspace` skill for it.
+There is no send in pimwrite. Sending mail is red: the only SMTP `sendmail` in
+the program is `red.py`'s `mail.send`, which runs on the user's tap, builds the
+message from exactly the approved payload and files the copy in Sent. Sessions
+use `herald mail`, `herald task`, `herald calendar` and `herald amber` (the
+`mail-calendar` skill) for the rest.
+
+A calendar write never invites anyone. Google had one switch for that,
+`sendUpdates="none"`; CalDAV spreads it across three, and the door holds all
+three: it never adds an ATTENDEE or ORGANIZER, marks any already there
+`SCHEDULE-AGENT=CLIENT` so a scheduling server (RFC 6638) sends nothing, sends
+`Schedule-Reply: F` on every PUT and DELETE, and never POSTs to a scheduling
+outbox (policy.py classifies a DAV POST as red). Every update is `If-Match` on
+the etag just read, so a hand edit made in between is refused rather than
+overwritten.
+
+This replaced Google (and `gwrite.py`, its door) in December 2026. The lessons
+below were learned on Google and carried over unchanged: identity is stamped on
+events (`syncKey`/`syncHash`, now in an `X-HERALD-PRIVATE` property), cancel
+means retitle and grey, deletes are limited to Herald's own provable creations.
+Drive, Docs and Sheets writes had no equivalent and were removed.
 
 ### Cycles act, through `herald amber`
 
@@ -199,7 +220,7 @@ that door and `herald amber` its command: update, cancel (retitle and grey) or
 create an event, and create a task. It refuses any calendar whose role is not
 `mine`, any event another person can see or that someone else organised, and
 any action without a `why`, which is written into the audit row. It writes only
-through gwrite, so every action is logged and reported like any other amber
+through pimwrite, so every action is logged and reported like any other amber
 write.
 
 It is a separate command from `herald act` on purpose. `act` carries red kinds
@@ -316,8 +337,8 @@ section, a lib, a bin, systemd units, skills, hooks for both CLIs and tests.
 They are discovered automatically and need no registration, and they run on the
 same timer under the same contract and the same invariants.
 `herald check` holds them to those invariants because a personal
-collector is as able to launch an engine directly or write to Google
-outside `gwrite` as a built-in one, and those failures are silent.
+collector is as able to launch an engine directly or write to the mailbox
+outside `pimwrite` as a built-in one, and those failures are silent.
 
 Herald ships a few of its own under `extensions/`, off until enabled, for things
 that are common but not universal. Enablement lives in the user's config rather
@@ -400,8 +421,8 @@ is the whole of it and its docstring is the reference. In short:
   pointer in a dict that is never part of the state it saves, so the topic's
   ordinary conversation is untouched and resumes when the private one ends.
 - What a mount cannot stop is refused at the doors, each of which reads
-  `HERALD_PRIVATE`: `db.connect` opens read-only, `gwrite` and `red` raise
-  before reaching Google or the phone, `herald` runs only its reading
+  `HERALD_PRIVATE`: `db.connect` opens read-only, `pimwrite` and `red` raise
+  before reaching the mail server or the phone, `herald` runs only its reading
   subcommands, and the guard blocks the file tools, any connector that is not
   a known read, and shell commands that write to another machine (`ssh`,
   `git push`, a `curl` with a body).
@@ -495,7 +516,7 @@ The guard and the prose check were Claude Code hooks. Neither runs on the
 OpenCode server, so each moved into Herald:
 
 - **The guard runs inside the MCP server.** Every tool call arrives at
-  `herald-mcp`, which calls `tools/guard.py`'s `decide_google` (the PIM
+  `herald-mcp`, which calls `tools/guard.py`'s `decide_tiers` (the PIM
   tiers) and `decide_safety` (lib/herald/safety.py) in-process before running
   it, file tools included. This is stronger than the hook: a session cannot
   unregister it. It still fails open on an internal error and logs blocks to
@@ -758,13 +779,14 @@ It is "time spent in tools", not "time the run was blocked on tools".
 
 An audit on 12 September 2026, asked for by the user, found that green, amber
 and red were three colours over three mechanisms of very different strength.
-Structural absence (gwrite had no send function) and audit (every gwrite call
-logs before returning) were real. Everything else was prose: the `tier` gwrite
-recorded was a default argument nothing validated, `approvals.py` had never
-fired, check.py's regex knew Calendar and Gmail but not Drive, and a
-conversation's runtime script was invisible to all of it. The one amber action a
-conversation had ever taken, a Drive upload, bypassed gwrite and was logged only
-because the session remembered to.
+Structural absence (the write door, then `gwrite.py`, had no send function)
+and audit (every door call logs before returning) were real. Everything else
+was prose: the `tier` the door recorded was a default argument nothing
+validated, `approvals.py` had never fired, check.py's regex knew Calendar and
+Gmail but not Drive, and a conversation's runtime script was invisible to all
+of it. The one amber action a conversation had ever taken, a Drive upload,
+bypassed the door and was logged only because the session remembered to. (The
+door is `pimwrite.py` now, over IMAP and DAV; the rules below moved with it.)
 
 So the rewrite moved each rule from a sentence into a place it cannot be skipped:
 
@@ -773,9 +795,9 @@ So the rewrite moved each rule from a sentence into a place it cannot be skipped
 | what counts as green, amber, red | `lib/herald/policy.py`, one classifier, data not prose |
 | program files write only through the doors | `tools/check.py`, using that classifier |
 | a session's own scripts and connectors do too | `tools/guard.py`, a PreToolUse hook |
-| amber is never silent | gwrite logs before returning; `record_action` validates the tier |
+| amber is never silent | pimwrite logs before returning; `record_action` validates the tier |
 | red needs the user, every time | `lib/herald/red.py`: a tap rendered from the payload, consumed once |
-| a calendar write never emails anyone | gwrite forces `sendUpdates="none"` |
+| a calendar write never emails anyone | pimwrite adds no attendee, sets `SCHEDULE-AGENT=CLIENT` and `Schedule-Reply: F`, never POSTs |
 | a cycle can act but never ask for a tap | `herald amber` is its only door; `act` is not on its allowlist |
 
 Four decisions in there are easy to undo by accident, so they are written down.
@@ -787,7 +809,7 @@ off. It uses the AST first, with a string-stripping fallback for fragments.
 
 **The guard inspects only what is about to run.** A heredoc into `cat` is data;
 one into `python` is code. Write and Edit are not hooked at all, because the
-guard, gwrite and the tests all have to name the methods they police. And the
+guard, pimwrite and the tests all have to name the methods they police. And the
 matcher is `Bash|mcp__.*` rather than everything, because it runs before every
 matching call and latency here is round trips.
 
@@ -915,7 +937,7 @@ fails if either was not confirmed. It never retries on Auto or another model.
 Herald generates an install-specific global agent profile with its constitution,
 skills, ordinary file and shell tools, and an inline PreToolUse guard. The
 profile travels across working directories; workspace name collisions fail
-closed. The guard normalizes native tools into Herald's existing Google tiers
+closed. The guard normalizes native tools into Herald's existing write tiers
 and machine safety rules. Unknown tools fail closed. Powers, MCP discovery,
 specs, sub-agents and background shell calls are excluded. Private sessions
 are refused until Kiro's native persistence can be isolated correctly.

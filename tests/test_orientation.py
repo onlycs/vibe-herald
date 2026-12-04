@@ -37,7 +37,7 @@ class Orientation(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def event(self, key, start, end=None, role='mine', **extra):
-        db.put_fact(self.con, 'gcal', 'event', external_id=key, title=key, ts=start,
+        db.put_fact(self.con, 'calendar', 'event', external_id=key, title=key, ts=start,
                     data={'end': end, 'role': role, **extra})
 
     def test_remaining_calendar_uses_local_date_and_keeps_ongoing_events(self):

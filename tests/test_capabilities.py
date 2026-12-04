@@ -78,17 +78,21 @@ class Gating(unittest.TestCase):
                                  "calendar_feeds": [{"source": "x", "url": "y"}]})
             self.assertIsNone(caps.missing("calendar_feeds"))
 
-    def test_a_file_backed_capability_checks_the_file(self):
+    def test_the_mail_account_is_off_until_both_secrets_exist(self):
+        """Mail, calendars and contacts share one login; before setup they are
+        off, naming the missing secret, never broken."""
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)
-            token = home / "token.json"
-            caps = _fresh(home, {"capabilities": {"google": True},
-                                 "google": {"credentials_dir": str(home)}})
-            self.assertIn("token.json", caps.missing("google"))
-            token.write_text("{}")
-            caps = _fresh(home, {"capabilities": {"google": True},
-                                 "google": {"credentials_dir": str(home)}})
-            self.assertIsNone(caps.missing("google"))
+            on = {"capabilities": {"mail": True, "calendar": True, "contacts": True}}
+            caps = _fresh(home, on, {})
+            for key in ("mail", "calendar", "contacts"):
+                self.assertIn("purelymail.username", caps.missing(key))
+            caps = _fresh(home, on, {"purelymail": {"username": "a@example.org"}})
+            self.assertIn("purelymail.password", caps.missing("mail"))
+            caps = _fresh(home, on, {"purelymail": {"username": "a@example.org",
+                                                    "password": "app"}})
+            for key in ("mail", "calendar", "contacts"):
+                self.assertIsNone(caps.missing(key))
 
     def test_extensions_declare_capabilities_without_being_imported(self):
         """Asking an extension what it provides must never mean running its

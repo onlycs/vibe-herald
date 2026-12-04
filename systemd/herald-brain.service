@@ -10,7 +10,6 @@ RemainAfterExit=yes
 WorkingDirectory={{ROOT}}
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=PYTHONPATH={{GOOGLE}}
 ExecStart={{ROOT}}/bin/herald-brain start
 ExecStop={{ROOT}}/bin/herald-brain stop
 TimeoutStartSec=180

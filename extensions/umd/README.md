@@ -97,12 +97,12 @@ calendar plan and writes nothing.
   - mail is read from Herald's `facts` table (`message` facts of every
     mail-role source, matched by IMAP folder in `data.folder` or by label),
     never from IMAP directly and never from Gmail;
-  - calendar writes go through Herald's single write door (assumed to be
-    `lib/herald/pimwrite.py`, with the calendar API `gwrite.py` has) and core
-    `calsync`, never direct HTTP. Until that door exists the calendar pass
-    reports "unavailable" and writes nothing; the review still judges.
-  - Each assumption is marked `TODO(pim-merge)`.
-  - `REQUIRES` no longer names `google`; `umd.event_mail_labels` became
+  - calendar writes go through Herald's single write door,
+    `lib/herald/pimwrite.py` (CalDAV), and core `calsync`, never direct HTTP.
+    The calendar must exist (`herald calendar create 'UMD Campus Events'`);
+    a campus mail folder must also be listed in `mail.folders` for core's
+    IMAP collector to read it.
+  - `REQUIRES` names core's `calendar` capability instead of `google`; `umd.event_mail_labels` became
     `umd.event_mail_folders` (the old key is read as a fallback).
 - **No systemd.** The review timer became a manifest `jobs` entry, run by
   whatever scheduler the platform has.

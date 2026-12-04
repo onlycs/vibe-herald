@@ -87,7 +87,7 @@ heterogeneous and a table per source would mean a migration per source.
 
 | column | meaning |
 |---|---|
-| `source` | which collector wrote it: `gmail`, `gcal`, and whatever the extensions add |
+| `source` | which collector wrote it: `mail`, `calendar`, `tasks`, `contacts`, and whatever the extensions add |
 | `kind` | what it is within that source (below) |
 | `external_id` | the source's own id, stable across runs |
 | `ts` | ISO8601, when the thing happens or happened |
@@ -104,12 +104,13 @@ midnight.
 
 | source/kind | notes |
 |---|---|
-| `gmail/message` | recent mail, full text + `data.snippet`, `data.attachments` | `data.from`, `data.bulk`, `data.unread`, `data.labels` |
-| `gmail/thread` | derived; `data.awaiting_reply` is the one that matters |
-| `gmail/label` | label id → name; join on `data.labels` in messages |
-| `gcal/event` | a window around today, recurrence expanded. **`data.role` first**, then `data.calendar`, `data.location`, `data.attendees` |
-| `gcal/calendar` | the calendar list; `data.role`, and `data.writable` for where Herald may write |
-| `gtasks/task` | all lists; `data.status` is `needsAction` or `completed` |
+| `mail/message` | recent mail (IMAP), full text + `data.snippet`, `data.attachments`; `data.from`, `data.bulk`, `data.unread`, `data.folder`, `data.labels` (keywords and folder names), `data.message_id` |
+| `mail/thread` | derived; `data.awaiting_reply` is the one that matters |
+| `mail/label` | the mailbox's folders, with `data.special_use` |
+| `calendar/event` | a window around today (CalDAV), recurrence expanded. **`data.role` first**, then `data.calendar`, `data.location`, `data.attendees` |
+| `calendar/calendar` | the calendar list; `data.role`, and `data.writable` for where Herald may write |
+| `tasks/task` | all lists (VTODO); `data.status` is `needsAction`, `completed` or `deleted` |
+| `tasks/list` | the task lists |
 | `contacts/person` | address book; join on `data.emails` to put names on senders |
 | `github/event`, `github/repo` | what they have been building |
 | `<feed>/assignment` | anything with a due date, from a calendar feed. `data.tag` is the feed's own grouping (a course code, a project) |
@@ -144,13 +145,13 @@ is `select * from actions order by ts desc`.
 
 **Bodies are whole.** A mail's `body` is its full text (HTML converted, links
 kept), with `data.snippet`, `data.body_format` and `data.attachments` (name,
-type, size, and the Gmail attachment id that fetches it). Event descriptions,
+type, size; `herald mail show <id> --save-attachments DIR` saves them). Event descriptions,
 task notes and texts are stored as written. To read records completely, in one
 call:
 
 ```bash
 herald fact 2497611 2497640          # every column whole, data pretty-printed
-herald fact gmail <message id>       # by the source's own id
+herald fact mail <external id>       # by the source's own id
 ```
 
 **`herald db` never shortens a value without saying so.** Narrow results print
@@ -160,9 +161,8 @@ big for that is written under `ledger/raw/view/` and its path printed, so Read
 can page the original. One value prints bare, so `id=$(herald db "select
 max(id) from runs")` works.
 
-Mail ingested before 14 Sep 2026 held only Gmail's snippet. The collector fills
-those in a slice per run; `json_extract(data,'$.body_format') is null` finds any
-still waiting, and for one of those the `google-workspace` skill fetches it live.
+To act on mail, a calendar, a task or a contact, load the `mail-calendar`
+skill: every change goes through its commands, which log it.
 
 ## Recipes
 
@@ -177,7 +177,7 @@ herald db "select substr(ts,1,16) due, json_extract(data,'\$.tag') tag, title, s
 **Calendar provenance. Read this before answering anything about their schedule
 or what they are involved in.**
 
-Every `gcal` event carries `data.role`, and it matters more than any other
+Every `calendar` event carries `data.role`, and it matters more than any other
 field:
 
 | role | what it means |
@@ -187,17 +187,16 @@ field:
 | `other-person` | someone else's calendar. Their commitments, not the user's. |
 | `reference` | holidays, institutional dates. Context. |
 
-Google reports a calendar the user's own scraper fills as `accessRole: owner`,
-which is true (they do own it) and completely misleading. A session once
+The user owns a calendar their own scraper fills, which is true and completely
+misleading. A session once
 concluded someone was in a scholars programme from a single event on such a
-calendar. Filter on `role`, from `calendars.roles` in the config, not on
-`accessRole`.
+calendar. Filter on `role`, from `calendars.roles` in the config, not on ownership.
 
 **Today's schedule**, their own commitments only
 
 ```bash
 herald db "select substr(ts,12,5) at, title, json_extract(data,'\$.location') where_
-           from facts where source='gcal' and kind='event'
+           from facts where source='calendar' and kind='event'
              and json_extract(data,'\$.role')='mine'
              and substr(ts,1,10)=date('now') order by ts"
 ```
@@ -208,7 +207,7 @@ judgment on top.
 
 ```bash
 herald db "select substr(ts,1,10) last, json_extract(data,'\$.last_from') who, title
-           from facts where source='gmail' and kind='thread'
+           from facts where source='mail' and kind='thread'
              and json_extract(data,'\$.awaiting_reply')=1 order by ts desc"
 ```
 
@@ -216,7 +215,7 @@ herald db "select substr(ts,1,10) last, json_extract(data,'\$.last_from') who, t
 
 ```bash
 herald db "select source, title, substr(ts,1,10) last, body
-           from facts where kind='thread' and source<>'gmail'
+           from facts where kind='thread' and source<>'mail'
              and json_extract(data,'\$.awaiting_reply')=1 order by ts desc"
 ```
 

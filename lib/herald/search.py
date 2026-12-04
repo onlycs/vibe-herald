@@ -46,10 +46,10 @@ CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, stamp TEXT NOT NULL);
 # and scored candidates are left out: a keyword match in those is noise.
 # Extension sources add theirs through their manifest (`facts_labels()`).
 FACTS = {
-    ("gmail", "message"): "mail",
+    ("mail", "message"): "mail",
     ("mail_reading", "message"): "reading",
-    ("contacts", "person"): "person", ("gtasks", "task"): "task",
-    ("gcal", "event"): "event",
+    ("contacts", "person"): "person", ("tasks", "task"): "task",
+    ("calendar", "event"): "event",
 }
 
 

@@ -36,17 +36,17 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # Re-exec into the project venv if we are not already in it. Anything that
-# touches Google needs googleapiclient, and the system interpreter does not
-# have it; the failure mode otherwise is an ImportError out of a systemd timer
-# at 06:30.
+# reads a calendar needs icalendar and requests, and the system interpreter
+# does not have them; the failure mode otherwise is an ImportError out of a
+# systemd timer at 06:30.
 #
 # The test is sys.prefix, not the interpreter path. `venv/bin/python` is a
 # symlink chain ending at /usr/bin/python3, so resolving it and comparing to
 # sys.executable said "already in the venv" while running under the system
 # interpreter with none of the venv's packages -- silently, because everything
 # that needed them ran as a subprocess through config.python() rather than
-# in-process. The first in-process import of googleapiclient (the setup
-# wizard's Google step) is what finally surfaced it.
+# in-process. The first in-process import of a venv-only package (the setup
+# wizard's account step) is what finally surfaced it.
 _VENV_PY = ROOT / "venv" / "bin" / "python"
 if _VENV_PY.exists() and pathlib.Path(sys.prefix).resolve() != (ROOT / "venv").resolve():
     _self = str(pathlib.Path(__file__).resolve())
@@ -236,9 +236,9 @@ def cmd_doctor(args) -> int:
     from setup.preflight import provider_checks  # noqa: PLC0415
     for row in provider_checks():
         check(row["name"], row["ok"], row["detail"] if row["ok"] else row["fix"])
-    from herald import google as google_mod  # noqa: PLC0415
-    check("google token", google_mod.available(),
-          f"expected in {google_mod.credentials_dir()}. Run `herald setup --step google`")
+    from herald import pim  # noqa: PLC0415
+    check("mail account", pim.available(),
+          "no purelymail.username / purelymail.password. Run `herald setup --step mail`")
 
     from herald import chat  # noqa: PLC0415
     _hdr("chat")
@@ -630,10 +630,8 @@ def cmd_notify(args) -> int:
 
 def _child_env() -> dict:
     env = config.agent_env()
-    google = pathlib.Path(
-        str(config.get("google.credentials_dir", "~/.config/google-agent"))).expanduser()
     env["PYTHONPATH"] = os.pathsep.join(
-        [str(config.ROOT / "lib"), str(google), *extensions.lib_paths(),
+        [str(config.ROOT / "lib"), *extensions.lib_paths(),
          env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
     env["HERALD_HOME"] = str(config.HOME)
     # Extensions live outside the program and need to find it. Passing the
@@ -722,8 +720,8 @@ def cmd_collect(args) -> int:
     explicit = bool(args.names)
     names = args.names or list(available)
     reconcile = getattr(args, 'reconcile', False)
-    if reconcile and (not explicit or any(n not in ('gmail', 'gcal') for n in names)):
-        print('--reconcile requires explicit gmail and/or gcal collectors', file=sys.stderr)
+    if reconcile and (not explicit or any(n not in ('mail', 'calendars') for n in names)):
+        print('--reconcile requires explicit mail and/or calendars collectors', file=sys.stderr)
         return 2
     rc, skipped, off = 0, [], []
 
@@ -1597,31 +1595,17 @@ def cmd_ask(args) -> int:
 def cmd_act(args) -> int:
     """Carry out an outward action through the right door.
 
-    The guard hook blocks a session's own script from writing to Google
-    directly, because such a write never reaches the actions table. This is
-    where the blocked session is pointed instead, for the two cases that are
-    awkward to do from a script: red actions, which have to wait on a tap, and
-    the everyday "put this file in my Drive".
+    The guard hook blocks a session's own script from writing to the mailbox,
+    calendars or contacts directly, because such a write never reaches the
+    actions table. Red actions have to wait on a tap, and this is where a
+    session is pointed for them. (Amber writes are `herald mail`, `herald task`
+    and `herald amber`.)
 
     Red kinds block until the user answers on their phone or the request
     expires. That is intended: the answer to "did it send" should be the real
     answer, not "I asked".
     """
-    from herald import gwrite, red  # noqa: PLC0415
-
-    if args.kind == "drive-upload":
-        import mimetypes  # noqa: PLC0415
-        path = pathlib.Path(args.path).expanduser()
-        if not path.is_file():
-            print(f"no such file: {path}", file=sys.stderr)
-            return 1
-        with db.session() as con:
-            f = gwrite.drive_create(
-                con, actor=args.actor, name=args.name or path.name, path=str(path),
-                mime_type=mimetypes.guess_type(path.name)[0], folder=args.folder)
-        print(json.dumps({"name": f.get("name"), "id": f.get("id"),
-                          "link": f.get("webViewLink")}))
-        return 0
+    from herald import red  # noqa: PLC0415
 
     if args.kind == "mail-send":
         body = (pathlib.Path(args.body_file).expanduser().read_text()
@@ -1630,7 +1614,7 @@ def cmd_act(args) -> int:
             print("mail-send needs --body or --body-file", file=sys.stderr)
             return 1
         payload = {"to": args.to, "subject": args.subject, "body": body}
-        for key in ("cc", "thread_id", "in_reply_to"):
+        for key in ("cc", "in_reply_to", "references"):
             if getattr(args, key):
                 payload[key] = getattr(args, key)
         result = red.run("mail.send", payload, actor=args.actor,
@@ -2667,11 +2651,6 @@ def main() -> int:
                         help="seconds to wait for a tap (red kinds)")
     common.add_argument("--topic", default=None,
                         help="chat topic to ask in (default: the topic of the chat turn asking, else updates)")
-    up = act_sub.add_parser("drive-upload", parents=[common],
-                            help="amber: put a file in Drive, private, logged")
-    up.add_argument("path")
-    up.add_argument("--name")
-    up.add_argument("--folder", help="top-level folder name, created if missing")
     ms = act_sub.add_parser("mail-send", parents=[common],
                             help="red: send an email, only after the user taps yes")
     ms.add_argument("--to", required=True)
@@ -2679,8 +2658,8 @@ def main() -> int:
     ms.add_argument("--body")
     ms.add_argument("--body-file")
     ms.add_argument("--cc")
-    ms.add_argument("--thread-id", help="Gmail thread to reply within")
     ms.add_argument("--in-reply-to", help="Message-ID header being replied to")
+    ms.add_argument("--references", help="the References header of the message replied to")
     issue = act_sub.add_parser("issue-open", parents=[common],
                                help="red: file a GitHub issue after a tap on its exact text")
     issue.add_argument("--repo", required=True, help="GitHub owner/repo")
@@ -2865,7 +2844,7 @@ def main() -> int:
         k = am_sub.add_parser(kind, parents=[amc], help=text)
         k.add_argument("--calendar", required=True)
         k.add_argument("--event", required=True,
-                       help="Google event id, or a gcal fact's external_id")
+                       help="event id, or a calendar event fact's external_id")
         k.add_argument("--why", required=True, help="the source, with its fact id")
         if kind == "update":
             for opt in ("--summary", "--location", "--start", "--end", "--description"):
@@ -2878,12 +2857,15 @@ def main() -> int:
     c.add_argument("--location")
     c.add_argument("--description")
     c.add_argument("--why", required=True)
-    t = am_sub.add_parser("task", parents=[amc], help="add a Google Task")
+    t = am_sub.add_parser("task", parents=[amc], help="add a task (VTODO) to a list")
     t.add_argument("--title", required=True)
     t.add_argument("--due")
     t.add_argument("--list")
     t.add_argument("--why", required=True)
     am.set_defaults(fn=cmd_amber)
+
+    from herald import pimcli  # noqa: PLC0415
+    pimcli.register(sub)
 
     ori = sub.add_parser("orient",
                          help="rebuild state/orientation.md, the session card")
@@ -3162,7 +3144,7 @@ def main() -> int:
     c.add_argument("--force", action="store_true",
                    help="run everything, ignoring cadence")
     c.add_argument("--reconcile", action="store_true",
-                   help="audit and recover historical gaps for explicit gmail/gcal sources")
+                   help="re-read the whole window for explicit mail/calendars collectors")
     c.set_defaults(fn=cmd_collect)
 
     md = sub.add_parser("mode", help="tracking, fork, or maintainer")

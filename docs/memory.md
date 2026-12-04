@@ -17,7 +17,7 @@ that are reverted produce no notice. Changed body text still counts even when
 the title is unchanged. Overflow points to the complete revision interval.
 
 `db.replace_facts()` reconciles complete derived snapshots while retaining
-unchanged rows. Gmail threads and labels and the Calendar list use it so quiet
+unchanged rows. Mail threads and folders and the calendar list use it so quiet
 refreshes do not produce thousands of redundant history entries. Existing
 collectors using clear/rebuild remain supported; their net-identical records
 are suppressed in notices. The change history is currently retained locally;
@@ -118,24 +118,23 @@ entire history of an account.
 ## Explicit reconciliation
 
 ```bash
-herald collect gmail --reconcile
-herald collect gcal --reconcile
+herald collect mail --reconcile
+herald collect calendars --reconcile
 ```
 
 These read the remote source and repair the local ledger. They do not change
-mail or calendars on Google. Normal scheduled runs remain incremental.
+the mailbox or calendars. Normal scheduled runs remain incremental.
 
-Gmail lists messages from one day before the earliest retained message, or the
-normal window on an empty ledger. It fetches missing messages and messages
-changed in valid incremental history. If incremental history is unavailable,
-it refreshes all messages in the explicit scope. It includes spam and trash.
-Permanently deleted source content cannot be recovered.
+Mail ignores its UID cursors and re-reads each configured folder over the
+initial window (`mail.initial_days`), `mail.batch_per_folder` messages a pass,
+then refreshes folder membership and flags over the thread window. Facts are
+keyed by Message-ID, so a re-read updates rather than duplicates. Trash, Junk
+and Drafts are never read. Permanently deleted content cannot be recovered.
 
-Calendar lists every subscribed calendar across the normal window: 30 days
-back and 500 days ahead. It refreshes records and removes stale local events
-only within the scope of a successfully completed calendar listing. A failed
-calendar or later page preserves absent local events and keeps the shared
-cursor for retry. Older local history is preserved, not certified as current.
+Calendars re-reads every event calendar whole and re-expands recurrence across
+the normal window: 30 days back and 500 days ahead, replacing that calendar's
+local events. The same full read happens once a day anyway, so that instances
+drift into the window.
 
 Network reads finish before either source takes the database writer lock.
 Large reconciliation reads therefore do not lock conversations out of SQLite
@@ -144,7 +143,7 @@ while they download.
 ## Verification
 
 `tests/test_memory_revisions.py`, `tests/test_delta.py` and
-`tests/test_google_collector_cursors.py` contain incident-derived regressions
+`tests/test_pim.py` contain incident-derived regressions
 for in-place changes, deletion evidence, sparse IDs, unchanged rebuilds, document
 edits, private mode, partial coverage, cursor recovery, and historical repair.
 They use temporary or in-memory ledgers and fake services, with no model calls

@@ -29,7 +29,7 @@ and a mount cannot stop it. Those are closed at Herald's own doors, all of
 which read `HERALD_PRIVATE` from the environment the sandbox sets:
 
 - `db.connect` opens `facts.db` read-only.
-- `gwrite` and `red` refuse before they reach Google or the user's phone.
+- `pimwrite` and `red` refuse before they reach the mailbox, the calendar or the user's phone.
 - `herald` runs only its reading subcommands.
 - `tools/guard.py` blocks the file-writing tools, every connector tool that is
   not a known read, and shell commands that reach another machine to change it.

@@ -41,7 +41,7 @@ from herald import changes, config, db, deadlines, extensions, mailreadings, mai
 
 
 def _mail_in() -> str:
-    """The IN list of mail sources: Gmail plus any extension declaring role mail."""
+    """The IN list of mail sources: the core mailbox plus any extension declaring role mail."""
     return extensions.sql_list(extensions.mail_sources())
 
 
@@ -58,7 +58,7 @@ NEW_MAIL_LIMIT = 40
 UNREAD_DIRECT_CHARS = 6_000
 UNREAD_BULK_CHARS = 1_500
 UNREAD_TOTAL_CHARS = 40_000
-# Google's replies to an invitation. They report one guest's answer and say
+# Calendar replies to an invitation. They report one guest's answer and say
 # nothing about whether the event is still on.
 CALENDAR_REPLY = re.compile(r"^(Accepted|Declined|Tentative|Tentatively accepted|Maybe)\s*:", re.I)
 
@@ -300,7 +300,7 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
         out.append(line)
 
     # --- what Herald itself did since the last digest ------------------------
-    # The amber tier is "never silent". gwrite logs every write; this is where
+    # The amber tier is "never silent". pimwrite logs every write; this is where
     # they get read out. Grouped, because one calendar pass can legitimately
     # write two hundred events and nobody wants two hundred lines.
     acts = db.unreported_actions(con)
@@ -370,7 +370,7 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
         head(f"{label} — {day:%A %-d %B %Y}")
         evs = _rows(con, """
             SELECT * FROM facts
-            WHERE source='gcal' AND kind='event' AND substr(ts,1,10) = ?
+            WHERE source='calendar' AND kind='event' AND substr(ts,1,10) = ?
             ORDER BY ts
         """, (day.isoformat(),))
         evs = [e for e in evs if _j(e, "calendar") not in ignored
@@ -391,7 +391,7 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
             return (f"- {when}  {e['title']}"
                     + (f" — {where}" if where else "")
                     + (f"  [{cal}]" if cal else "")
-                    + flag(f"gcal:{e['external_id']}"))
+                    + flag(f"calendar:{e['external_id']}"))
 
         if not buckets["mine"]:
             out.append(f"**{their.capitalize()} own commitments:** nothing scheduled")
@@ -471,7 +471,7 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
     head(f"Waiting on a reply from {them} (mail)")
     waiting = _rows(con, """
         SELECT * FROM facts
-        WHERE source='gmail' AND kind='thread'
+        WHERE source='mail' AND kind='thread'
           AND json_extract(data,'$.awaiting_reply') = 1
         ORDER BY ts DESC LIMIT ?
     """, (AWAITING_LIMIT,))
@@ -495,7 +495,7 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
     else:
         texts = _rows(con, """
             SELECT * FROM facts
-            WHERE kind='thread' AND source <> 'gmail'
+            WHERE kind='thread' AND source <> 'mail'
               AND json_extract(data,'$.awaiting_reply') = 1
             ORDER BY ts DESC LIMIT 12
         """)
@@ -533,7 +533,7 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
                    + flag(f"commitment:{c['id']}"))
 
     tasks = _rows(con, """
-        SELECT * FROM facts WHERE source='gtasks' AND kind='task'
+        SELECT * FROM facts WHERE source='tasks' AND kind='task'
           AND json_extract(data,'$.status') = 'needsAction'
         ORDER BY COALESCE(ts, '9999') LIMIT 20
     """)

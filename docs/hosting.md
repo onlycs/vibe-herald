@@ -119,10 +119,9 @@ It works for model calls, but a token from it cannot establish Remote Control
 sessions, which is how Herald's brain serves the Claude app and
 claude.ai/code. You would lose a surface without being told why.
 
-**The Google consent screen.** `herald setup --web` prints an `ssh -N -L …`
-line; run it on the computer you are sitting at, then open the printed link.
-The OAuth redirect comes back to your own browser through the tunnel. The
-terminal wizard prints the same tunnel command.
+**The setup page.** `herald setup --web` prints an `ssh -N -L …` line; run it
+on the computer you are sitting at, then open the printed link. The terminal
+wizard needs no tunnel.
 
 **Keeping the services running when you log out.** On Linux, once:
 
@@ -141,7 +140,7 @@ for several people out of one account is a shared subscription, which the terms
 do not allow. Everyone who wants one needs their own machine and their own
 subscription.
 
-It also means the machine holds your selected provider logins, your Google token, and your
+It also means the machine holds your selected provider logins, your mail app password, and your
 whole ledger. On a cloud host, that is your data on somebody else's disk, which
 is a good reason to prefer the old laptop in the cupboard, and a better reason to
 keep the ledger repository private if you give it one.

@@ -78,7 +78,7 @@ class RealChangesAreReported(unittest.TestCase):
         con = _db()
         _, fp = _snapshot.delta(con, None)
         con.execute("INSERT INTO facts (source, kind, ts, title, data) VALUES "
-                    "('gmail','message','now','Exam moved',"
+                    "('mail','message','now','Exam moved',"
                     "'{\"from\": \"A Lecturer <lecturer@example.edu>\"}')")
         text, _ = _snapshot.delta(con, fp)
         self.assertIn("Exam moved", text)
@@ -130,7 +130,7 @@ class RealChangesAreReported(unittest.TestCase):
         con = _db()
         _, fp = _snapshot.delta(con, None)
         con.execute("INSERT INTO facts (source, kind, ts, title, data) VALUES "
-                    "('gmail','message','now',?,'{\"from\": \"x\"}')",
+                    "('mail','message','now',?,'{\"from\": \"x\"}')",
                     ("word " * 200,))
         text, _ = _snapshot.delta(con, fp)
         self.assertTrue(all(len(line) < 140 for line in text.splitlines()),

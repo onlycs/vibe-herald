@@ -14,8 +14,8 @@ Three things about it are load-bearing rather than incidental:
 
 **It binds to 127.0.0.1 only**, with one exception: inside the Docker image
 it binds every interface of the container, and compose publishes the port to
-the host's 127.0.0.1 (see `engine.listen_host`). This page can read the machine's Google
-credentials and write its config; it has no business being reachable from the
+the host's 127.0.0.1 (see `engine.listen_host`). This page can write the mail app password
+and the config; it has no business being reachable from the
 network. Someone setting Herald up on a server gets an SSH port-forward
 instruction rather than a bind address.
 
@@ -23,8 +23,8 @@ instruction rather than a bind address.
 other machines out; the token keeps *other users on this machine* out, which is
 the case a bind address does not cover.
 
-**Long steps run in a worker thread** and are polled. The Google consent flow
-waits for a human to click through a sign-in on another device, and the
+**Long steps run in a worker thread** and are polled. The mail step logs in to
+four protocols in turn, and the
 interview's write-up is a model pass that takes minutes -- neither can be an
 HTTP request that either blocks a single-threaded server or times out.
 """
@@ -90,9 +90,6 @@ def _run_step(job_id: str, step_key: str, answers: dict) -> None:
             "detail": "", "warnings": [], "more": False,
             "next": later[0] if later else step_key})
         return
-    if step_key == "google":
-        answers = dict(answers)
-        answers["_on_url"] = lambda url: _set_job(job_id, url=url)
     try:
         outcome = step.apply(state, answers)
         _set_job(job_id, state="done", outcome={
@@ -217,13 +214,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _forward_command(port: int) -> str:
-    # Two ports, one command: the wizard's own, and the one Google redirects to
-    # at the end of the sign-in. Forwarding only the first means the Google
-    # step fails forty minutes in with "connection refused" in a browser tab.
-    from setup.google import DEFAULT_PORT as google_port  # noqa: PLC0415
     host = socket.gethostname()
-    return (f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} "
-            f"-L 127.0.0.1:{google_port}:127.0.0.1:{google_port} $USER@{host}")
+    return f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} $USER@{host}"
 
 
 def serve(port: int = 8799, preview: bool = False) -> int:

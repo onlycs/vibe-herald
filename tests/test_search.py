@@ -70,27 +70,27 @@ class Search(unittest.TestCase):
         self.assertEqual(read.call_count, 1)
 
     def test_recreated_fact_and_timestamp_change_refresh_expansion(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='invoice', ts='2026-10-01',
+        db.put_fact(self.con, 'mail', 'message', external_id='invoice', ts='2026-10-01',
                     title='Invoice', body='Same text')
         self.index()
         self.con.execute("DELETE FROM facts WHERE external_id='invoice'")
-        db.put_fact(self.con, 'gmail', 'message', external_id='spacer', title='Spacer')
-        db.put_fact(self.con, 'gmail', 'message', external_id='invoice', ts='2026-10-02',
+        db.put_fact(self.con, 'mail', 'message', external_id='spacer', title='Spacer')
+        db.put_fact(self.con, 'mail', 'message', external_id='invoice', ts='2026-10-02',
                     title='Invoice', body='Same text')
         self.index()
         result = search.find('invoice')['results'][0]
         self.assertEqual(result['ts'], '2026-10-02')
-        self.assertEqual(result['ref'], 'herald fact gmail invoice')
+        self.assertEqual(result['ref'], 'herald fact mail invoice')
 
     def test_invalidated_mail_interpretations_leave_search_results(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', body='Original body',
+        db.put_fact(self.con, 'mail', 'message', external_id='m', body='Original body',
                     data={'body_format':'text'})
-        fact = self.con.execute("SELECT * FROM facts WHERE source='gmail'").fetchone()
+        fact = self.con.execute("SELECT * FROM facts WHERE source='mail'").fetchone()
         mailreadings.save(self.con, [{'message_id':mailreadings.reading_id(fact),
                                      'says':'Accepted offer', 'matters':'fyi'}], 'test')
         self.index()
         self.assertTrue(search.find('accepted')['results'])
-        self.con.execute("UPDATE facts SET body='Correction' WHERE source='gmail'")
+        self.con.execute("UPDATE facts SET body='Correction' WHERE source='mail'")
         self.index()
         self.assertFalse(search.find('accepted')['results'])
 
@@ -118,13 +118,13 @@ class Search(unittest.TestCase):
         self.assertIn('[redacted]', clean('password: correcthorse'))
 
     def test_feed_events_are_not_indexed_and_quiet_runs_write_nothing(self):
-        db.put_fact(self.con, 'gcal', 'event', external_id='a', title='Boiler fair', data={'role': 'feed'})
-        db.put_fact(self.con, 'gcal', 'event', external_id='b', title='Boiler visit', data={'role': 'mine'})
+        db.put_fact(self.con, 'calendar', 'event', external_id='a', title='Boiler fair', data={'role': 'feed'})
+        db.put_fact(self.con, 'calendar', 'event', external_id='b', title='Boiler visit', data={'role': 'mine'})
         self.assertEqual(self.index()['facts'], 1)
         self.assertEqual(self.index(), {'notes': 0, 'facts': 0, 'conversation turns': 0})
 
     def test_a_removed_source_and_edited_note_leave_the_index(self):
-        db.put_fact(self.con, 'gmail', 'message', external_id='m', title='Plumber quote', body='Boiler quote')
+        db.put_fact(self.con, 'mail', 'message', external_id='m', title='Plumber quote', body='Boiler quote')
         self.index()
         self.con.execute("DELETE FROM facts WHERE external_id='m'")
         (self.root / 'state/areas/HOUSE.md').write_text('# House\nNo heating here.\n')
@@ -136,7 +136,7 @@ class Search(unittest.TestCase):
         for folder in ('documents/development', 'state/reference/history', 'state/reference/topics'):
             (self.root/folder).mkdir(parents=True, exist_ok=True)
             (self.root/folder/'old.md').write_text('# Boiler record\nThe boiler used gas.\n')
-        db.put_fact(self.con, 'gmail', 'message', external_id='notice', title='Boiler notice', body='Appointment moved.')
+        db.put_fact(self.con, 'mail', 'message', external_id='notice', title='Boiler notice', body='Appointment moved.')
         self.index()
         current = search.find('boiler')
         self.assertEqual(current['scope'], 'current')

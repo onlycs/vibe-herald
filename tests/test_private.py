@@ -26,7 +26,7 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from herald import config, db, gwrite, private, red, think  # noqa: E402
+from herald import config, db, pimwrite, private, red, think  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("guard", ROOT / "tools" / "guard.py")
 guard = importlib.util.module_from_spec(_spec)
@@ -70,14 +70,14 @@ class TheGuard(unittest.TestCase):
                             "true && rsync -a a/ somehost:b/"):
                 self.assertFalse(decide("Bash", command=command), command)
 
-    def test_a_google_write_from_a_script_is_refused_without_pointing_at_gwrite(self):
+    def test_a_mailbox_write_from_a_script_is_refused_without_pointing_at_the_door(self):
         with mock.patch.dict(os.environ, PRIVATE):
             ok, reason = guard.decide({
                 "tool_name": "Bash", "cwd": str(ROOT), "tool_input": {"command":
-                    "python3 - <<'PY'\nsvc.events().insert(calendarId=c, body=b).execute()\nPY"}})
+                    "python3 - <<'PY'\nimport imaplib\nc.uid('STORE', '1', '+FLAGS', '(x)')\nPY"}})
         self.assertFalse(ok)
         self.assertIn("private session", reason)
-        self.assertNotIn("gwrite", reason)
+        self.assertNotIn("pimwrite", reason)
 
     def test_a_connector_that_is_not_a_known_read_is_refused(self):
         with mock.patch.dict(os.environ, PRIVATE):
@@ -85,22 +85,27 @@ class TheGuard(unittest.TestCase):
 
 
 class TheDoors(unittest.TestCase):
-    def test_gwrite_refuses_before_it_reaches_google(self):
+    def test_pimwrite_refuses_before_it_connects(self):
         with mock.patch.dict(os.environ, PRIVATE), \
-                mock.patch.object(gwrite.google, "service") as service:
+                mock.patch.object(pimwrite, "_client") as client, \
+                mock.patch.object(pimwrite, "_imap") as imap:
             with self.assertRaises(private.Refused):
-                gwrite.task_create(None, actor="t", list_name="a", title="b")
-            service.assert_not_called()
+                pimwrite.task_create(None, actor="t", list_name="a", title="b")
+            with self.assertRaises(private.Refused):
+                pimwrite.mail_label(None, actor="t", message="m", label="x")
+            client.assert_not_called()
+            imap.assert_not_called()
 
-    def test_every_gwrite_write_is_wrapped_and_no_read_is(self):
+    def test_every_pimwrite_write_is_wrapped_and_no_read_is(self):
         """`actor` is what marks a write. A function added without it would be
-        an unlogged write, which the other gwrite tests already refuse."""
+        an unlogged write, which the other pimwrite tests already refuse."""
         with mock.patch.dict(os.environ, PRIVATE):
-            for name in ("calendar_insert", "gmail_trash", "drive_create",
-                         "sheet_batch_update", "contact_set_address"):
+            for name in ("calendar_insert", "calendar_patch", "mail_trash", "mail_draft",
+                         "mail_move", "task_complete", "tasklist_create",
+                         "contact_set_address"):
                 with self.assertRaises(private.Refused, msg=name):
-                    getattr(gwrite, name)(None, actor="t")
-            self.assertEqual(gwrite.norm_title("A b"), "ab")
+                    getattr(pimwrite, name)(None, actor="t")
+            self.assertEqual(pimwrite.norm_title("A b"), "ab")
 
     def test_red_refuses(self):
         with mock.patch.dict(os.environ, PRIVATE):

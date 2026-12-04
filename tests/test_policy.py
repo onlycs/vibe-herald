@@ -4,7 +4,7 @@ Two failures shaped this file.
 
 The first detector was a regex over text, and on the day it was written it
 flagged its own documentation: a heredoc of prose explaining why
-`permissions().create()` is dangerous matched as a real sharing call. A guard
+a sharing call is dangerous matched as a real one. A guard
 that fires on descriptions of the danger blocks every session that writes about
 it, which is how a safety control gets switched off. So the prose cases below
 are as important as the code cases.
@@ -32,82 +32,76 @@ def _tiers(src: str) -> list[tuple[str, str, str]]:
 
 class CodeNotProse(unittest.TestCase):
     def test_a_real_call_is_found(self):
-        src = "svc.permissions().create(fileId=f, body={'role': 'reader'}).execute()"
-        self.assertEqual(_tiers(src), [("permissions", "create", "red")])
+        self.assertEqual(_tiers("import smtplib\ns.sendmail(a, b, m)"),
+                         [("smtp", "sendmail", "red")])
 
     def test_the_call_named_in_a_string_is_not(self):
-        """The exact false positive that motivated AST detection."""
-        src = ('note = """Sharing is the unguarded red action: '
-               'permissions().create() makes a file visible."""\nprint(note)')
-        self.assertEqual(policy.find_calls(src), [])
+        self.assertEqual(_tiers("import smtplib\nprint('s.sendmail(a, b, m)')"), [])
+        self.assertEqual(_tiers('import imaplib\nDOC = """c.uid(\'STORE\', 1)"""'), [])
 
     def test_the_call_named_in_a_comment_is_not(self):
-        src = "# never call messages().send() from here\nx = 1"
-        self.assertEqual(policy.find_calls(src), [])
+        self.assertEqual(_tiers("import imaplib\n# c.expunge() is permanent\nx = 1"), [])
 
     def test_an_fstring_mentioning_it_is_not(self):
-        src = 'msg = f"blocked {name}: files().delete() is permanent"'
-        self.assertEqual(policy.find_calls(src), [])
+        self.assertEqual(_tiers("import smtplib\nmsg = f'never {x}.sendmail()'"), [])
 
     def test_a_fragment_that_does_not_parse_still_ignores_strings(self):
-        src = ('if ok:\n    svc.messages().send(userId="me", body=b)\n'
-               '    note = "and files().delete() would be worse"\n  broken indent')
-        tiers = _tiers(src)
-        self.assertIn(("messages", "send", "red"), tiers)
-        self.assertNotIn(("files", "delete", "red"), tiers)
+        self.assertEqual(_tiers("import smtplib\nprint('s.sendmail(a)'\nif"), [])
 
     def test_a_fragment_that_tokenizes_but_does_not_parse_still_catches_red(self):
-        """The dangerous direction. When tokenizing succeeds the fallback used
-        to rejoin tokens with spaces, which its regex could not match, so a red
-        call in a fragment like this one was silently missed."""
-        src = "svc.users().messages().send(userId=me, body=b).execute()\nelse:\n    pass"
-        self.assertIn(("messages", "send", "red"), _tiers(src))
+        self.assertIn(("smtp", "sendmail", "red"), _tiers("s.sendmail(a, b, m)\nif"))
 
-    def test_chained_calls_across_lines_are_found(self):
-        src = ("svc = get_service('gmail', 'v1')\n"
-               "(svc.users()\n    .messages()\n    .send(userId='me', body=b)\n    .execute())")
-        self.assertEqual(_tiers(src), [("messages", "send", "red")])
+    def test_calls_across_lines_are_found(self):
+        src = "import imaplib\nc.uid(\n    'MOVE',\n    '1',\n    'Archive')\n"
+        self.assertEqual(_tiers(src), [("imap", "UID MOVE", "amber")])
 
     def test_unrelated_apis_are_ignored(self):
-        src = "requests.session().get(url)\nfoo.bar().send(x)"
-        self.assertEqual(policy.find_calls(src), [])
+        self.assertEqual(_tiers("x = []\nx.append(1)\nd = {}\nd.copy()\nq.put(3)"), [])
+
+    def test_a_list_append_in_imap_code_is_not_an_imap_append(self):
+        self.assertEqual(_tiers("import imaplib\nout = []\nout.append(c.fetch(1, 'x'))"), [])
 
 
 class Classification(unittest.TestCase):
     def test_reading_is_green(self):
-        for res, meth in (("events", "list"), ("files", "get"), ("messages", "get"),
-                          ("files", "export_media")):
-            self.assertEqual(policy.classify_google(res, meth), "green", (res, meth))
+        src = ("import imaplib\nc.select('INBOX', readonly=True)\n"
+               "c.uid('SEARCH', None, 'ALL')\nc.uid('FETCH', '1:*', '(FLAGS)')\n"
+               "import requests  # caldav\ns.request('PROPFIND', u)\ns.request('REPORT', u)\n"
+               "requests.get(u)\n")
+        self.assertEqual(policy.writes(src), [])
 
     def test_reaching_a_person_is_red(self):
-        for res, meth in (("messages", "send"), ("drafts", "send"),
-                          ("permissions", "create"), ("permissions", "update")):
-            self.assertEqual(policy.classify_google(res, meth), "red", (res, meth))
+        self.assertEqual(policy.worst(policy.writes("import smtplib\ns.send_message(m)")), "red")
+        self.assertEqual(policy.worst(policy.writes(
+            "import requests  # caldav\nrequests.post(outbox, data=itip)")), "red")
 
     def test_bypassing_the_trash_is_red(self):
-        for res, meth in (("files", "delete"), ("messages", "delete"),
-                          ("threads", "delete"), ("messages", "batchDelete"),
-                          ("files", "emptyTrash")):
-            self.assertEqual(policy.classify_google(res, meth), "red", (res, meth))
+        self.assertEqual(_tiers("import imaplib\nc.expunge()"), [("imap", "EXPUNGE", "red")])
+        self.assertEqual(_tiers("import imaplib\nc.delete('Archive')"), [("imap", "DELETE", "red")])
 
-    def test_writes_that_redirect_or_share_by_construction_are_red(self):
-        """An ACL entry shares a calendar; a filter or forwarding address quietly
-        sends future mail elsewhere. Harmless-looking method names, red effects."""
-        for res, meth in (("acl", "insert"), ("filters", "create"),
-                          ("forwardingAddresses", "create"), ("delegates", "create")):
-            self.assertEqual(policy.classify_google(res, meth), "red", (res, meth))
+    def test_one_uid_expunge_is_amber(self):
+        """Removing one message by UID (UIDPLUS) is how a move works without
+        MOVE, and how a replaced draft goes. EXPUNGE of everything is red."""
+        self.assertEqual(_tiers("import imaplib\nc.uid('EXPUNGE', '4')"),
+                         [("imap", "UID EXPUNGE", "amber")])
 
-    def test_drafts_are_green_because_nobody_sees_them(self):
-        self.assertEqual(policy.classify_google("drafts", "create"), "green")
+    def test_sharing_is_red(self):
+        self.assertEqual(policy.worst(policy.writes("import imaplib\nc.setacl('INBOX', 'x', 'lr')")), "red")
+        self.assertEqual(policy.worst(policy.writes(
+            "import requests  # webdav\ns.request('ACL', u, data=x)")), "red")
 
     def test_ordinary_writes_are_amber(self):
-        for res, meth in (("events", "insert"), ("files", "create"),
-                          ("documents", "batchUpdate"), ("messages", "trash"),
-                          ("messages", "modify")):
-            self.assertEqual(policy.classify_google(res, meth), "amber", (res, meth))
+        for src in ("import imaplib\nc.uid('STORE', '1', '+FLAGS', '(x)')",
+                    "import imaplib\nc.append('Drafts', '(\\\\Draft)', None, raw)",
+                    "import imaplib\nc.create('Receipts')",
+                    "import requests  # caldav\ns.request('PUT', u, data=ics)",
+                    "import requests  # caldav\ns.request('DELETE', u)",
+                    "import urllib.request  # carddav\nurllib.request.Request(u, data=v, method='PUT')"):
+            self.assertEqual(policy.worst(policy.writes(src)), "amber", src)
 
-    def test_an_unknown_method_on_a_known_resource_is_never_green(self):
-        self.assertEqual(policy.classify_google("files", "someNewMethod"), "amber")
+    def test_an_unknown_uid_command_is_never_green(self):
+        self.assertEqual(_tiers("import imaplib\nc.uid(cmd, '1')"), [("imap", "UID ?", "amber")])
+        self.assertEqual(policy.classify("dav", "FROBNICATE"), "amber")
 
 
 class Connectors(unittest.TestCase):
@@ -139,53 +133,22 @@ class Connectors(unittest.TestCase):
         self.assertIsNone(policy.classify_mcp("Bash"))
 
 
-class NestedResources(unittest.TestCase):
-    """The client library nests resources: svc.users().messages().send(),
-    svc.people().connections().list(). The first classifier read the accessor
-    in the middle of a chain as if it were the method, so people().connections()
-    came out as an amber write, and a read-only contacts collector failed
-    `herald check` on a clean checkout. Found by the bare-checkout test on
-    12 Sep 2026."""
+class TheDoorsThemselves(unittest.TestCase):
+    """What check.py relies on: the doors make the calls and nothing else does."""
 
-    def test_a_nested_read_is_not_a_write(self):
-        src = ("svc.people().connections().list(resourceName='people/me', "
-               "pageSize=100).execute()")
-        self.assertEqual(policy.writes(src), [])
+    def test_the_readers_make_no_writes(self):
+        for rel in ("lib/herald/pim.py", "lib/herald/dav.py", "collectors/mail.py",
+                    "collectors/calendars.py", "collectors/tasks.py", "collectors/contacts.py"):
+            self.assertEqual(policy.writes((ROOT / rel).read_text()), [], rel)
 
-    def test_an_accessor_saved_to_a_variable_is_not_a_write(self):
-        src = ("c = svc.people().connections()\n"
-               "rows = c.list(resourceName='people/me').execute()")
-        self.assertEqual(policy.writes(src), [])
+    def test_pimwrite_has_no_red_call(self):
+        calls = policy.writes((ROOT / "lib/herald/pimwrite.py").read_text())
+        self.assertTrue(calls)
+        self.assertEqual(policy.worst(calls), "amber")
 
-    def test_a_nested_write_is_still_amber(self):
-        self.assertEqual(
-            _tiers("svc.spreadsheets().values().update(spreadsheetId=s, range=r, "
-                   "body=b).execute()"),
-            [("values", "update", "amber")])
-        self.assertEqual(
-            _tiers("svc.contactGroups().members().modify(resourceName=g, "
-                   "body=b).execute()"),
-            [("members", "modify", "amber")])
-
-    def test_a_deeply_nested_redirect_is_red(self):
-        self.assertEqual(
-            _tiers("svc.users().settings().filters().create(userId='me', "
-                   "body=b).execute()"),
-            [("filters", "create", "red")])
-
-    def test_a_zero_argument_red_call_is_not_mistaken_for_an_accessor(self):
-        """emptyTrash takes no arguments and makes every earlier trash
-        permanent. Treating every zero-argument call as navigation would miss
-        exactly this."""
-        self.assertEqual(_tiers("drive.files().emptyTrash().execute()"),
-                         [("files", "emptyTrash", "red")])
-
-    def test_the_fragment_fallback_knows_accessors_too(self):
-        src = ("if x:\n    svc.people().connections().list(resourceName=r)\n"
-               "  bad indent\nsvc.contactGroups().members().modify(resourceName=g, body=b)")
-        writes = [t for t in _tiers(src) if t[2] != "green"]
-        self.assertNotIn(("people", "connections", "amber"), writes)
-        self.assertIn(("members", "modify", "amber"), writes)
+    def test_red_py_holds_the_only_send(self):
+        calls = policy.writes((ROOT / "lib/herald/red.py").read_text())
+        self.assertIn(("smtp", "sendmail", "red"), [(c.resource, c.method, c.tier) for c in calls])
 
 
 class Tiers(unittest.TestCase):

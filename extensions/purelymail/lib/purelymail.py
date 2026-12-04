@@ -1,4 +1,4 @@
-"""Direct Purelymail mailbox access. IMAP reads and logged drafts; no sending.
+"""Direct Purelymail mailbox access. IMAP reads; drafts go through core pimwrite; no sending.
 
 The administration API cannot read messages. Use an app password over TLS,
 readonly SELECT and BODY.PEEK so collecting never marks mail read. Each folder
@@ -179,36 +179,18 @@ def collect(con):
 
 
 def draft(con, *, to, subject, body, cc=None, in_reply_to=None, references=None, attachments=()):
+    """Save a draft, through Herald's one write door (`pimwrite.mail_draft`).
+
+    This used to APPEND here directly; core now owns the mailbox login
+    (`purelymail.username` / `purelymail.password`) and the door logs the
+    draft, so this only forwards to it.
+    """
     if os.environ.get('HERALD_PRIVATE'):
         raise PermissionError('Draft creation requires leaving private mode')
-    msg = EmailMessage()
-    msg['From'] = config.get('purelymail.address')
-    msg['To'], msg['Subject'] = to, subject
-    msg['Date'], msg['Message-ID'] = formatdate(localtime=True), make_msgid()
-    if cc:
-        msg['Cc'] = cc
-    if in_reply_to:
-        msg['In-Reply-To'] = in_reply_to
-    if references:
-        msg['References'] = references
-    msg.set_content(body)
-    for filename in attachments:
-        path = pathlib.Path(filename)
-        msg.add_attachment(path.read_bytes(), maintype='application', subtype='octet-stream', filename=path.name)
-    with mailbox() as client:
-        listed = folders(client)
-        folder = next((name for name, flags in listed if b'\\drafts' in flags), None)
-        if folder is None:
-            configured = config.get('purelymail.drafts_folder', 'Drafts')
-            folder = next((name for name, _ in listed if name.strip('"') == configured), None)
-        if folder is None:
-            raise RuntimeError('No Drafts folder found; set purelymail.drafts_folder to an existing folder')
-        status, _ = client.append(folder, r'(\Draft)', None, msg.as_bytes(policy=policy.SMTP))
-        check(status, 'draft append')
-    db.record_action(con, actor='session', tier='green', kind='purelymail.draft',
-                     target=to, summary=f"drafted '{subject[:60]}' to {to}", ref=msg['Message-ID'])
-    con.commit()
-    return {'message_id': msg['Message-ID'], 'folder': folder}
+    from herald import pimwrite
+    return pimwrite.mail_draft(con, actor='session', to=to, subject=subject, body=body,
+                               cc=cc, in_reply_to=in_reply_to, references=references,
+                               attachments=list(attachments) or None)
 
 
 def routing_rules():

@@ -2,10 +2,9 @@
 
 Upstream read Gmail labels out of `gmail` facts and wrote the campus events
 calendar through `lib/herald/gwrite.py`. This install has no Google: mail and
-calendars are Purelymail over IMAP and CalDAV, being built on the `wip/pim`
-branch at the same time as this. So the two touch points are isolated here,
-and retargeting umd at whatever that branch lands is a change to this file
-only. Every assumption about the new API is marked `TODO(pim-merge)`.
+calendars are Purelymail over IMAP and CalDAV, read by core's `mail` and
+`calendars` collectors and written through `lib/herald/pimwrite.py`. The two
+touch points are still isolated here, so a change in either is one file.
 
 **Mail is read from facts, never from IMAP.** Herald's mail collectors write
 `message` facts under each source whose manifest (or core) role is `mail`
@@ -66,10 +65,11 @@ def campus_mail(con, folders: list[str], since: dt.datetime) -> list[dict]:
     """Mail facts filed under `folders` since `since`, oldest first, as
     {"id", "ts", "subject", "from", "body"}.
 
-    TODO(pim-merge): assumes the IMAP collector stores each message as a
-    `message` fact under a mail-role source with `data.folder` (as the bundled
-    purelymail extension does today) and `data.from`. If the pim branch names
-    the source or the field differently, change it here.
+    Core's IMAP collector (`collectors/mail.py`, source `mail`) stores each
+    message with `data.folder` (its folder, the inbox first), `data.labels`
+    (its IMAP keywords plus the names of every folder it is in) and
+    `data.from`. It reads only the folders in `mail.folders`, so a campus
+    folder named here has to be listed there too.
     """
     if not folders:
         return []
@@ -105,15 +105,15 @@ def campus_mail(con, folders: list[str], since: dt.datetime) -> list[dict]:
 def _door():
     """Herald's single write door for calendars.
 
-    TODO(pim-merge): assumes `lib/herald/pimwrite.py` replaces `gwrite.py`
-    with the same calendar API: `calendar_id(name)`, `calendar_window(cal_id,
-    lo, hi)` returning dicts with id, syncKey, summary, start, end, location,
-    description, colorId, managed and user_modified, and `build_event(...)`
-    taking the keyword arguments used below. If the module or a function is
-    named differently on the pim branch, map it here.
+    `lib/herald/pimwrite.py`, which replaced `gwrite.py` with the same
+    calendar API: `calendar_id(name)` (a CalDAV collection URL),
+    `calendar_window(cal_id, lo, hi)` returning dicts with id, syncKey,
+    summary, start, end, location, description, colorId, managed and
+    user_modified, and `build_event(...)` with the keyword arguments below.
     """
+    import importlib  # noqa: PLC0415
     try:
-        from herald import pimwrite  # noqa: PLC0415
+        pimwrite = importlib.import_module("herald.pimwrite")
     except ImportError:
         raise Unavailable("the calendar write door (lib/herald/pimwrite.py) is not in "
                           "this Herald yet; campus events stay off the calendar") from None
@@ -123,10 +123,9 @@ def _door():
 def _calsync():
     """Core's calendar diff engine, which writes through the door.
 
-    TODO(pim-merge): assumes the pim branch retargets `lib/herald/calsync.py`
-    from gwrite to the new door (its `plan`, `guard`, `describe`, `apply` and
-    `covered_elsewhere` keep their signatures). Imported lazily so that merely
-    loading this extension never imports a Google client.
+    `lib/herald/calsync.py` writes through pimwrite; `plan`, `guard`,
+    `describe`, `apply` and `covered_elsewhere` kept gwrite-era signatures.
+    Imported lazily so that merely loading this extension connects to nothing.
     """
     from herald import calsync  # noqa: PLC0415
     return calsync
@@ -148,9 +147,10 @@ def available() -> str | None:
 def calendar_id(name: str) -> str:
     cal_id = _door().calendar_id(name)
     if not cal_id:
-        # TODO(pim-merge): if the door can create a calendar, create it here
-        # instead of asking the user to.
-        raise RuntimeError(f"no calendar named {name!r} on this account; create it first")
+        # Not created here: a new calendar is the user's call, and a collector
+        # must not invent one. `herald calendar create` is the interactive door.
+        raise RuntimeError(f"no calendar named {name!r} on this account; create it first "
+                           f"(herald calendar create {name!r} --said '...')")
     return cal_id
 
 

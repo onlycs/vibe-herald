@@ -15,14 +15,14 @@ This module is it, and it is deliberately narrow:
   `calendars.roles`. Feed calendars belong to their deterministic syncs, and
   `other-person` and `reference` calendars are not the user's to edit.
 - Never an event another person can see. An event with attendees besides the
-  user, or one organised by someone else, is refused: `sendUpdates="none"`
-  keeps Google from emailing them, but the change would still appear on their
-  calendar, and that is red.
+  user, or one organised by someone else, is refused. The door never sends an
+  invitation (no ATTENDEE added, `SCHEDULE-AGENT=CLIENT`, `Schedule-Reply: F`),
+  but a shared event is someone else's too, and changing it is red.
 - Cancel means retitle and grey. Nothing here deletes.
 - Every action states `why`, and the `why` is written into the audit row, so the
   digest can say what changed and on whose word.
 
-Everything here writes through `gwrite`, which records the `actions` row. The
+Everything here writes through `pimwrite`, which records the `actions` row. The
 cycles reach this through `herald amber`, which is a separate command from
 `herald act` on purpose: `act` also carries red kinds that wait on a tap, and a
 cycle must never be able to start one. A cycle's tool allowlist names `herald
@@ -34,9 +34,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 
-from . import config, gwrite
+from . import config, pimwrite
 
-TZ = gwrite.TZ
 GREY = "8"
 
 
@@ -57,21 +56,21 @@ def calendar(name: str) -> str:
     if name == "primary":
         # calendars.write.default ships as "primary", but roles are keyed by
         # display name, so the alias was refused as having no role at all.
-        name = gwrite.primary_calendar_name() or name
+        name = pimwrite.primary_calendar_name() or name
     role = (config.get("calendars.roles") or {}).get(name)
     if name in (config.get("calendars.ignore") or []):
-        role = "ignored"          # outranks roles, as it does in the gcal collector
+        role = "ignored"          # outranks roles, as it does in the calendars collector
     if role != "mine":
         raise Refused(f"calendar {name!r} has role {role!r}; amber changes only "
                       f"calendars whose role is 'mine' in calendars.roles")
-    cal_id = gwrite.calendar_id(name)
+    cal_id = pimwrite.calendar_id(name)
     if not cal_id:
         raise Refused(f"no calendar named {name!r}")
     return cal_id
 
 
 def _event_id(event: str) -> str:
-    # facts.external_id for a gcal event is "<calendar id>::<event id>".
+    # facts.external_id for a calendar event is "<calendar url>::<event id>".
     return event.split("::", 1)[-1]
 
 
@@ -83,7 +82,7 @@ def _private(ev: dict, cal_id: str) -> None:
                       f"attendee(s); changing it is visible to them, which is red. "
                       f"Put it in `questions`.")
     org = ev.get("organizer") or {}
-    if not org.get("self") and org.get("email") not in (None, cal_id):
+    if org.get("email") and not org.get("self"):
         raise Refused(f"'{ev.get('summary', '')}' was organised by someone else; "
                       f"it is theirs to change. Put it in `questions`.")
 
@@ -91,8 +90,8 @@ def _private(ev: dict, cal_id: str) -> None:
 def _when(value: str) -> dict:
     if len(value) == 10:
         return {"date": value}
-    dt.datetime.fromisoformat(value)          # refuse garbage before Google does
-    return {"dateTime": value, "timeZone": TZ}
+    dt.datetime.fromisoformat(value)          # refuse garbage before the server does
+    return {"dateTime": value, "timeZone": pimwrite.tz_name()}
 
 
 def find(calendar_name: str, day: str) -> list[dict]:
@@ -100,7 +99,7 @@ def find(calendar_name: str, day: str) -> list[dict]:
     cal_id = calendar(calendar_name)
     tz = config.tz()
     lo = dt.datetime.fromisoformat(day).replace(tzinfo=tz)
-    return gwrite.calendar_window(cal_id, lo, lo + dt.timedelta(days=1))
+    return pimwrite.calendar_window(cal_id, lo, lo + dt.timedelta(days=1))
 
 
 def event_update(con, *, actor: str, calendar_name: str, event: str, why: str,
@@ -110,7 +109,7 @@ def event_update(con, *, actor: str, calendar_name: str, event: str, why: str,
     why = _why(why)
     cal_id = calendar(calendar_name)
     eid = _event_id(event)
-    ev = gwrite.calendar_event(cal_id, eid)
+    ev = pimwrite.calendar_event(cal_id, eid)
     _private(ev, cal_id)
     patch: dict = {}
     if summary is not None:
@@ -127,7 +126,7 @@ def event_update(con, *, actor: str, calendar_name: str, event: str, why: str,
         raise Refused("nothing to change: give at least one of --summary, "
                       "--location, --start, --end, --description")
     changed = ", ".join(sorted(patch))
-    return gwrite.calendar_patch(
+    return pimwrite.calendar_patch(
         con, actor=actor, cal_id=cal_id, cal_name=calendar_name, event_id=eid,
         patch=patch, what=f"'{ev.get('summary', '')}': changed {changed}. Why: {why}")
 
@@ -138,14 +137,14 @@ def event_cancel(con, *, actor: str, calendar_name: str, event: str,
     why = _why(why)
     cal_id = calendar(calendar_name)
     eid = _event_id(event)
-    ev = gwrite.calendar_event(cal_id, eid)
+    ev = pimwrite.calendar_event(cal_id, eid)
     _private(ev, cal_id)
     title = ev.get("summary", "") or ""
-    if title.startswith(gwrite.CANCEL_PREFIX):
+    if title.startswith(pimwrite.CANCEL_PREFIX):
         return None
-    return gwrite.calendar_patch(
+    return pimwrite.calendar_patch(
         con, actor=actor, cal_id=cal_id, cal_name=calendar_name, event_id=eid,
-        patch={"summary": gwrite.CANCEL_PREFIX + title, "colorId": GREY},
+        patch={"summary": pimwrite.CANCEL_PREFIX + title, "colorId": GREY},
         what=f"marked '{title}' cancelled. Why: {why}")
 
 
@@ -162,7 +161,7 @@ def event_create(con, *, actor: str, calendar_name: str, summary: str,
                 (ev["start"] or "")[:16] == start[:16]:
             return None
     key = "amber:" + hashlib.sha1(f"{calendar_name}|{summary}|{start}".encode()).hexdigest()[:16]
-    body = gwrite.build_event(summary=summary, start=start, end=end, all_day=all_day,
+    body = pimwrite.build_event(summary=summary, start=start, end=end, all_day=all_day,
                               location=location,
                               description=(description + "\n\n" if description else "")
                               + f"Added by Herald. Why: {why}",
@@ -170,15 +169,17 @@ def event_create(con, *, actor: str, calendar_name: str, summary: str,
     # build_event defaults to transparent, which suits a firehose of public
     # listings. Something the user actually has to attend should show as busy.
     body["transparency"] = "opaque"
-    return gwrite.calendar_insert(con, actor=actor, cal_id=cal_id,
+    return pimwrite.calendar_insert(con, actor=actor, cal_id=cal_id,
                                   cal_name=calendar_name, body=body)
 
 
 def task_create(con, *, actor: str, title: str, why: str, due: str | None = None,
                 list_name: str | None = None) -> dict:
     why = _why(why)
-    list_name = list_name or config.get("tasks.default_list") or "My Tasks"
-    return gwrite.task_create(con, actor=actor, list_name=list_name, title=title,
+    list_name = list_name or pimwrite.default_tasklist()
+    if not list_name:
+        raise Refused("there is no task list to add to; the user has to make one first")
+    return pimwrite.task_create(con, actor=actor, list_name=list_name, title=title,
                               notes=f"Added by Herald. Why: {why}", due=due)
 
 
@@ -206,7 +207,7 @@ digest. It can:
                          [--location L] [--description D] --why "..."
     herald amber task    --title T [--due YYYY-MM-DD] [--list NAME] --why "..."
 
-`--event` takes the Google event id or a gcal fact's `external_id` as-is.
+`--event` takes an event id or a calendar event fact's `external_id` as-is.
 Calendars are the display names in the config's `calendars.roles`; only ones
 whose role is `mine` can be changed, and anything another person can see is
 refused. Locations follow the constitution: full building name and a
@@ -217,7 +218,7 @@ When to act, and when to ask instead:
 
 - **Never infer task completion.** A passed deadline, silence, a submitted
   file or a likely outcome does not say the user finished. Do not complete or
-  reopen Google Tasks or invent task lists from a cycle. The interactive
+  reopen tasks or invent task lists from a cycle. The interactive
   task doors require the user's explicit statement.
 - **Act when the source is explicit and has standing.** An instructor's
   announcement, an organiser's own confirmation, a registrar's notice. These

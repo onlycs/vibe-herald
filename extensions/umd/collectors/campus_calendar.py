@@ -81,10 +81,9 @@ import umd_pim  # noqa: E402
 import umd_review  # noqa: E402
 
 NAME = "campus_calendar"
-# TODO(pim-merge): add the capability the pim branch defines for calendar
-# writes (upstream required 'google'), once it exists. Until then a missing
-# door is reported by `umd_pim.available()` and the pass is skipped.
-REQUIRES = ('campus_events',)
+# `calendar` is core's CalDAV account (upstream required 'google'); without it
+# the pass is reported off rather than failing.
+REQUIRES = ('campus_events', 'calendar')
 # Four passes a day. The scrape behind it runs once a day; the extra passes
 # pick up anything the user edits by hand. The review runs this itself after
 # judging, so mail events do not wait for a pass.

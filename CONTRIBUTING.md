@@ -31,8 +31,9 @@ If it is genuinely general, it belongs in the program.
 1. **Only `lib/herald/think.py` launches an engine**, and it launches the
    `claude` or `codex` CLI. Never a model HTTP API, never an SDK, never `--bare`, never an
    API key. This is a terms-of-service line, not a preference.
-2. **Only `lib/herald/gwrite.py` writes to Google**, so every outward write is
-   logged and the digest can report it.
+2. **Only `lib/herald/pimwrite.py` writes to the mailbox, calendars, tasks and
+   contacts** (IMAP, CalDAV, CardDAV), and only `lib/herald/red.py` sends mail,
+   so every outward write is logged and the digest can report it.
 3. **Every collector declares `NAME`, `CADENCE_MINUTES`, `REQUIRES` and
    `collect()`**, and calls no model.
 4. **Nothing personal is tracked** in this repository. The check derives its

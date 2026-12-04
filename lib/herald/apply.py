@@ -285,44 +285,34 @@ LINK_RE = re.compile(r"https://[^\s\"'<>]+(?:verif|activat|confirm)[^\s\"'<>]*",
 def verification(since: dt.datetime, hint: str | None = None, wait_s: int = 120):
     """The newest verification code or link mailed since `since`, read live.
 
-    Polls Gmail directly rather than waiting for the collector, because an
-    account form times out long before the next collect. Returns
+    Polls the inbox over IMAP directly rather than waiting for the collector,
+    because an account form times out long before the next collect. Read only:
+    folders are examined, bodies peeked, nothing is marked read. Returns
     {"code": ..., "link": ..., "subject": ...} or None.
     """
-    import base64
     import time
 
-    from . import google
-    svc = google.service("gmail", "v1")
-    q = f"after:{int(since.timestamp())} (verify OR verification OR confirm OR code OR activate)"
-    if hint:
-        q += f" {hint}"
+    from . import pim
+    words = re.compile(r"verif|confirm|code|activat", re.I)
     deadline = time.time() + wait_s
     while time.time() < deadline:
-        msgs = svc.users().messages().list(userId="me", q=q, maxResults=5).execute().get("messages", [])
-        for m in msgs:
-            full = svc.users().messages().get(userId="me", id=m["id"], format="full").execute()
-            subject = next((h["value"] for h in full["payload"].get("headers", [])
-                            if h["name"].lower() == "subject"), "")
-            texts = []
-
-            def walk(part):
-                data = part.get("body", {}).get("data")
-                if data and part.get("mimeType", "").startswith("text/"):
-                    texts.append(base64.urlsafe_b64decode(data + "==").decode("utf-8", "replace"))
-                for p in part.get("parts", []) or []:
-                    walk(p)
-            walk(full["payload"])
-            body = "\n".join(texts)
+        for msg in pim.recent(since, limit=10):
+            subject = msg.get("subject") or ""
+            body = msg.get("text") or ""
+            if not words.search(subject + " " + body[:2000]):
+                continue
+            if hint and hint.lower() not in (subject + " " + (msg.get("from") or "")
+                                             + " " + body).lower():
+                continue
             link = LINK_RE.search(body)
-            plain = re.sub(r"<[^>]+>", " ", body)
             code = None
-            for c in CODE_RE.findall(subject + " " + plain):
+            for c in CODE_RE.findall(subject + " " + body):
                 if any(ch.isdigit() for ch in c):
                     code = c
                     break
             if link or code:
-                return {"code": code, "link": link.group(0) if link else None, "subject": subject}
+                return {"code": code, "link": link.group(0) if link else None,
+                        "subject": subject}
         time.sleep(8)
     return None
 

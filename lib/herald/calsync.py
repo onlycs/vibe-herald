@@ -1,4 +1,4 @@
-"""Keep a Google calendar equal to a set of events, deterministically.
+"""Keep a calendar equal to a set of events, deterministically.
 
 This is a general engine with a specific history. Its first caller scraped nine
 university event sites and paid a model session every day to decide what
@@ -16,7 +16,8 @@ ways.
 The rules, each of which is a bug someone had first:
 
 - **Identity is stamped, not inferred.** Every event Herald writes carries
-  `extendedProperties.private.syncKey` and a `syncHash` of its fields, so the
+  a `syncKey` and a `syncHash` of its fields (in its `X-HERALD-PRIVATE`
+  property; `extendedProperties.private` in Herald's event shape), so the
   next pass recognises its own work rather than creating a second copy of it.
 - **Adopt rather than duplicate.** An event with the right title at the right
   time that nobody owns is stamped and taken over -- because it is almost
@@ -26,7 +27,7 @@ The rules, each of which is a bug someone had first:
   time, the sync refreshes only location and link and keeps everything else.
 - **Nothing is deleted for being over.** An event the source now calls
   cancelled, or that has vanished from a source known to publish its whole
-  list, is retitled and greyed. Google Calendar has no trash.
+  list, is retitled and greyed. CalDAV has no trash.
 - **Only a complete source can say "gone".** A paginated or partial feed omits
   things for reasons that have nothing to do with cancellation, so vanishing
   only counts for the sources the caller names as complete.
@@ -39,7 +40,7 @@ The rules, each of which is a bug someone had first:
   clean, Herald-written, and carries one of the caller's own key prefixes; a
   hand-edited or foreign event is left alone and reported.
 
-`plan()` is pure and tested. `apply()` does the writing, through `gwrite`, so
+`plan()` is pure and tested. `apply()` does the writing, through `pimwrite`, so
 every change lands in the `actions` table and the next digest can report it.
 """
 
@@ -49,7 +50,7 @@ import datetime as dt
 import json
 import re
 
-from . import config, gwrite
+from . import config, pim, pimwrite
 
 #: op names `plan` emits, in the order they are worth reading
 OPS = ("create", "update", "merge", "stamp", "cancel", "purge", "unchanged")
@@ -103,9 +104,9 @@ def covered_elsewhere(con, names: list[str] | None = None):
     tz = config.tz()
     rows = con.execute(f"""
         SELECT ts, title, json_extract(data,'$.calendar') cal FROM facts
-         WHERE source='gcal' AND kind='event' AND ts >= date('now', '-2 days')
+         WHERE source=? AND kind='event' AND ts >= date('now', '-2 days')
            AND json_extract(data,'$.calendar') IN ({','.join('?' * len(names))})
-    """, tuple(names)).fetchall()
+    """, (pim.CALENDAR, *names)).fetchall()
     by_day: dict[dt.date, list] = {}
     for r in rows:
         try:
@@ -138,7 +139,7 @@ def plan(live: list[dict], want: dict, cancelled: set[str],
          ignored: dict | None = None) -> list[tuple]:
     """The list of `(op, key, live_event_or_None, body_or_None, note)`.
 
-    `live` is `gwrite.calendar_window(...)`; `want` maps syncKey -> event body
+    `live` is `pimwrite.calendar_window(...)`; `want` maps syncKey -> event body
     (with `_aliases`, the other keys the caller's de-duplicator considers the
     same event); `cancelled` are keys the source now says are cancelled;
     `complete_sources` are the key prefixes whose feeds publish their whole
@@ -160,12 +161,12 @@ def plan(live: list[dict], want: dict, cancelled: set[str],
                     break
         if not existing:
             start = body["start"].get("dateTime") or body["start"].get("date")
-            nt = gwrite.norm_title(body["summary"])
+            nt = pimwrite.norm_title(body["summary"])
             for e in unowned:
                 if e["id"] in used:
                     continue
-                if (gwrite.norm_title(e["summary"].removeprefix(gwrite.CANCEL_PREFIX)) == nt
-                        and gwrite.same_start(e["start"], start)):
+                if (pimwrite.norm_title(e["summary"].removeprefix(pimwrite.CANCEL_PREFIX)) == nt
+                        and pimwrite.same_start(e["start"], start)):
                     existing, how = e, ("rekey" if e["syncKey"] else "adopt")
                     break
         if not existing:
@@ -178,8 +179,8 @@ def plan(live: list[dict], want: dict, cancelled: set[str],
         bs = body["start"].get("dateTime") or body["start"].get("date")
         be = body["end"].get("dateTime") or body["end"].get("date")
         same = (existing["summary"] == body["summary"]
-                and gwrite.same_start(existing["start"], bs)
-                and gwrite.same_start(existing["end"], be)
+                and pimwrite.same_start(existing["start"], bs)
+                and pimwrite.same_start(existing["end"], be)
                 and existing["location"] == body["location"]
                 and (existing["colorId"] or "") == (body.get("colorId") or "")
                 and existing["description"][:600] == body["description"][:600])
@@ -207,7 +208,7 @@ def plan(live: list[dict], want: dict, cancelled: set[str],
         vanished = (src in complete_sources and key not in want
                     and (e["start"] or "")[:10] > today.isoformat())
         if explicit or vanished:
-            if e["summary"].startswith(gwrite.CANCEL_PREFIX):
+            if e["summary"].startswith(pimwrite.CANCEL_PREFIX):
                 ops.append(("unchanged", key, e, None, "already cancelled"))
             else:
                 ops.append(("cancel", key, e, None,
@@ -248,7 +249,7 @@ def apply(con, ops: list[tuple], *, actor: str, cal_id: str, cal_name: str,
           cancelled_color: str | None = None,
           purgeable_prefixes: tuple[str, ...] = (),
           dry_run: bool = False, report=None) -> dict:
-    """Carry out a plan. Every write goes through gwrite, so every write is
+    """Carry out a plan. Every write goes through pimwrite, so every write is
     logged to the `actions` table and reported by the next digest."""
     counts = {"created": 0, "updated": 0, "merged": 0, "adopted": 0,
               "cancelled": 0, "removed": 0, "kept back": 0, "unchanged": 0}
@@ -262,34 +263,34 @@ def apply(con, ops: list[tuple], *, actor: str, cal_id: str, cal_name: str,
             counts[_COUNT_NAMES[op]] += 1
             continue
         if op == "create":
-            gwrite.calendar_insert(con, actor=actor, cal_id=cal_id,
+            pimwrite.calendar_insert(con, actor=actor, cal_id=cal_id,
                                    cal_name=cal_name, body=body)
             counts["created"] += 1
         elif op == "update":
-            gwrite.calendar_update(con, actor=actor, cal_id=cal_id,
+            pimwrite.calendar_update(con, actor=actor, cal_id=cal_id,
                                    cal_name=cal_name, event_id=ex["id"], body=body)
             counts["updated"] += 1
             if note in ("adopt", "rekey"):
                 counts["adopted"] += 1
         elif op == "merge":
-            patch = gwrite.merge_for_update(ex, body)
-            gwrite.calendar_patch(
+            patch = pimwrite.merge_for_update(ex, body)
+            pimwrite.calendar_patch(
                 con, actor=actor, cal_id=cal_id, cal_name=cal_name,
                 event_id=ex["id"], patch=patch,
                 what=f"refreshed location/link on '{ex['summary']}' (kept your edits)")
             counts["merged"] += 1
         elif op == "stamp":
-            gwrite.calendar_patch(con, actor=actor, cal_id=cal_id, cal_name=cal_name,
+            pimwrite.calendar_patch(con, actor=actor, cal_id=cal_id, cal_name=cal_name,
                                   event_id=ex["id"],
                                   patch={"extendedProperties": body["extendedProperties"]},
                                   what="", quiet=True)
             counts["adopted"] += 1
         elif op == "cancel":
-            gwrite.calendar_cancel(con, actor=actor, cal_id=cal_id, cal_name=cal_name,
+            pimwrite.calendar_cancel(con, actor=actor, cal_id=cal_id, cal_name=cal_name,
                                    existing=ex, sync_key=key, color_id=cancelled_color)
             counts["cancelled"] += 1
         elif op == "purge":
-            gone = gwrite.calendar_delete_synced(
+            gone = pimwrite.calendar_delete_synced(
                 con, actor=actor, cal_id=cal_id, cal_name=cal_name,
                 event=ex, reason=note, key_prefixes=purgeable_prefixes)
             if gone:

@@ -16,10 +16,10 @@ The shape of a step:
     prompt()          what to ask right now: prose plus typed fields
     apply(answers)    do it, verify it, and say what happened
 
-Steps with more than one screen (Google's console walkthrough is five) carry a
+Steps with more than one screen (Telegram's bot setup is two) carry a
 `stage` in the saved state and return the fields for the stage they are on.
 Nothing is ordered by anything except the list at the bottom of this file, and
-every step is re-runnable on its own: `herald setup --step google` after a
+every step is re-runnable on its own: `herald setup --step mail` after a
 credential expires must not mean doing the interview again.
 
 State lives in `$HERALD_HOME/setup-state.json`, so a wizard that is interrupted
@@ -58,7 +58,7 @@ def in_container() -> bool:
 
     Three things follow from it and nothing else does: jobs are run by
     bin/herald-supervisor, since a container has no systemd; the setup page
-    and the Google sign-in listen on every interface *inside* the container,
+    listens on every interface *inside* the container,
     because a published port cannot reach a listener on the container's own
     127.0.0.1; and the WSL checks stand down, because Docker Desktop on
     Windows runs on a WSL kernel and would otherwise look like WSL.
@@ -70,8 +70,8 @@ def in_container() -> bool:
 def listen_host() -> str:
     """The address a setup listener binds.
 
-    127.0.0.1, always, on a real machine: these pages can read the Google
-    token and write the constitution. In the container it is 0.0.0.0, and
+    127.0.0.1, always, on a real machine: these pages can write the mail
+    app password and the constitution. In the container it is 0.0.0.0, and
     what keeps the page off the network is docker/compose.yml publishing both
     ports to the host's 127.0.0.1 only. Someone who rewrites those port lines
     without the address has put the wizard on their network; the per-request
@@ -205,8 +205,8 @@ def steps() -> list[Step]:
     cannot stop `herald setup` from starting up and reporting that it is
     broken.
     """
-    from . import (basics, catalog, done, google, home, install,  # noqa: PLC0415
-                   chat, interview, preflight, providers, rules, sources,
+    from . import (basics, catalog, done, home, install, interview,  # noqa: PLC0415
+                   chat, mail, preflight, providers, rules, sources,
                    tutorial, updates)
     return [
         providers.STEP,
@@ -217,7 +217,7 @@ def steps() -> list[Step]:
         # later "can you make it do X" is answered by editing the program or
         # by reaching for a setting, and that shapes every step after it.
         updates.STEP,
-        google.STEP,
+        mail.STEP,
         chat.STEP,
         sources.STEP,
         interview.STEP,
@@ -241,8 +241,8 @@ def by_key(key: str) -> Step | None:
 def overview(state: State) -> list[dict]:
     """Every step with its live status, for a progress list.
 
-    Statuses are computed concurrently: two of them ask something slow (Google
-    who the token belongs to, the selected CLIs whether they are signed in) and a
+    Statuses are computed concurrently: two of them ask something slow (the
+    mail server whether the login works, the selected CLIs whether they are signed in) and a
     page that waits for each in turn feels broken on a slow connection.
     """
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415

@@ -1,49 +1,52 @@
 # Purelymail
 
-Enable direct mailbox reading and drafts without Gmail forwarding. Purelymail's
-administration API manages users and domains; it does not expose mailbox content.
-This integration uses TLS IMAP at `imap.purelymail.com:993` with an app password.
+Purelymail is the account Herald's core reads and writes: mail, calendars,
+tasks and contacts, over open protocols, with one login.
 
-Reading and drafts are plain IMAP, so another provider's mailbox works too:
-set `purelymail.imap_host` to its IMAP server (port 993, TLS). Catch-all
-routing and Sieve forwarding use Purelymail's own API and stay Purelymail-only.
+| what | protocol | server (Purelymail's documented defaults) | setting |
+|---|---|---|---|
+| reading mail, drafts, labels, folders | IMAP, TLS | `imap.purelymail.com:993` | `mail.imap_host`, `mail.imap_port` |
+| sending (red, a tap every time) | SMTP, implicit TLS | `smtp.purelymail.com:465` (587 STARTTLS also offered) | `mail.smtp_host`, `mail.smtp_port`, `mail.smtp_security` |
+| calendars and VTODO tasks | CalDAV | discovered from `https://purelymail.com` (`/.well-known/caldav`) | `dav.url`, `dav.caldav_url` |
+| contacts | CardDAV | discovered from `https://purelymail.com` (`/.well-known/carddav`) | `dav.url`, `dav.carddav_url` |
 
-Create an app password in the Purelymail account portal under your user, then:
+Sources: <https://purelymail.com/docs/setup/technical> (IMAP, SMTP) and
+<https://purelymail.com/docs/webDav> (CalDAV/CardDAV: "use the server
+https://purelymail.com", or the per-user URLs at
+`purelymail.com/manage/calDavUrl` and `/manage/cardDavUrl`). Purelymail
+documents "only the basic CalDAV RFC 4791", so Herald does not rely on sync
+tokens (it falls back to ctag and etags) or on server-side scheduling (it
+never wants any), and Purelymail has no calendar screen: create calendars with
+`herald calendar create NAME --said '...'` or any CalDAV client.
 
-```sh
-herald config set purelymail.address '"you@example.org"'
-herald secret request purelymail.password --why 'Direct mailbox access and drafts'
-herald config set capabilities.purelymail true
-herald ext enable purelymail
-purelymail status
-herald collect purelymail
-```
+## Setting it up
 
-Enter the app password in the secure form. Do not use an administration API key.
-The credential is stored only in your private secrets file.
-
-The collector reads selectable folders other than Drafts, Trash, Junk and Spam.
-Its first pass covers 21 days and fetches at most 100 messages per folder per run.
-Later passes resume using per-folder UIDVALIDITY and UID checkpoints. The settings
-`purelymail.initial_days` and `purelymail.batch_per_folder` change those defaults.
-A UIDVALIDITY change starts a new recent-window scan. Collection leaves read flags
-unchanged. Complete MIME messages are cached privately for attachments and images.
-Mail is available through `herald fact`, the briefing, and scout.
-
-Create a draft in the account's existing Drafts folder:
+Create an app password in the Purelymail account portal (Account, Security,
+App passwords), then:
 
 ```sh
-purelymail draft --to recipient@example.org --subject 'Subject' --body-file /tmp/body.txt
+herald setup --step mail
 ```
 
-`--cc`, `--in-reply-to`, `--references` and repeatable `--attach` are supported.
-The collector does not ingest drafts. Draft creation is logged in the action audit.
-The IMAP special-use Drafts folder takes priority; `purelymail.drafts_folder`
-(default `Drafts`) supplies a fallback. No folder is created automatically.
-Open your mail client to review and send. This integration has no send operation.
-Existing Gmail forwarding and Gmail access are left as configured.
+It asks for the full address and the app password, proves IMAP, SMTP, CalDAV
+and CardDAV accept them, and stores them as the secrets `purelymail.username`
+and `purelymail.password`. The capabilities `mail`, `calendar` and `contacts`
+are on by default in this fork and report "off" until those secrets exist.
+Then `herald collect mail calendars tasks contacts`.
 
-Protocol reference: <https://purelymail.com/docs/setup/technical>.
+The `mail` collector reads `mail.folders` (default the inbox and Sent; add a
+folder name, or `"*"` for all but Trash, Junk and Drafts) with read-only
+SELECTs and BODY.PEEK, so nothing is marked read. Its cursor is UIDVALIDITY
+plus last UID per folder. See the `mail-calendar` skill for every command.
+
+## The purelymail extension
+
+The bundled `purelymail` extension predates the core integration. It still
+provides the administration-API routing view and the `purelymail.keep-copy`
+and `purelymail.catchall-local` red actions below. Its own mailbox collector is
+superseded by core `collectors/mail.py`: leave its `purelymail.address`
+setting unset so mail is read once. `purelymail draft` now saves through the
+core door (`pimwrite.mail_draft`).
 
 The mailbox must retain incoming mail. A routing rule that redirects to another
 provider can leave no local copy. Inspect routing separately before assuming that

@@ -39,20 +39,20 @@ class Sources(unittest.TestCase):
     def _enabled(self, *exts):
         return mock.patch.object(extensions, "enabled", return_value=list(exts))
 
-    def test_mail_role_joins_gmail_and_nothing_else_does(self):
+    def test_mail_role_joins_core_mail_and_nothing_else_does(self):
         mail = _ext(self.base, "fastmail", {"sources": {"fastmail": {"role": "mail"}}})
         chat = _ext(self.base, "chatty", {"sources": {"chatty": {"search": {"message": "chat"}}}})
         with self._enabled(mail, chat):
-            self.assertEqual(extensions.mail_sources(), ("gmail", "fastmail"))
+            self.assertEqual(extensions.mail_sources(), ("mail", "fastmail"))
             self.assertEqual(extensions.search_labels(), {("chatty", "message"): "chat"})
 
-    def test_without_extensions_only_gmail_is_mail(self):
+    def test_without_extensions_only_core_mail_is_mail(self):
         with self._enabled():
-            self.assertEqual(extensions.mail_sources(), ("gmail",))
-            self.assertEqual(extensions.sql_list(extensions.mail_sources()), "('gmail')")
+            self.assertEqual(extensions.mail_sources(), ("mail",))
+            self.assertEqual(extensions.sql_list(extensions.mail_sources()), "('mail')")
 
     def test_a_source_name_that_could_break_sql_is_dropped(self):
-        self.assertEqual(extensions.sql_list(["gmail", "x'); DROP TABLE facts;--"]), "('gmail')")
+        self.assertEqual(extensions.sql_list(["mail", "x'); DROP TABLE facts;--"]), "('mail')")
         self.assertEqual(extensions.sql_list([]), "('')")
 
     def test_old_manifests_keep_their_search_labels(self):
@@ -66,7 +66,7 @@ class Sources(unittest.TestCase):
                     {"fm_images_test": "def images(*a):\n    return ['saved'], {}\n"})
         with self._enabled(mail), mock.patch.object(extensions, "find", return_value=mail):
             self.assertEqual(extensions.source_function("fastmail", "images")()[0], ["saved"])
-            self.assertIsNone(extensions.source_function("gmail", "images"))
+            self.assertIsNone(extensions.source_function("mail", "images"))
 
 
 class Commands(unittest.TestCase):

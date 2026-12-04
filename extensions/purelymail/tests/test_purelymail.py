@@ -107,17 +107,15 @@ class Purelymail(unittest.TestCase):
         self.assertEqual(first[3].strip(), 'Hello there.')
         self.assertFalse(first[4]['from_me'])
 
-    def test_draft_uses_special_folder_logs_and_preserves_reply_headers(self):
-        client = Client()
-        with patch.object(purelymail, 'mailbox', return_value=contextlib.nullcontext(client)), \
-             patch.object(purelymail.db, 'record_action') as log:
+    def test_draft_goes_through_the_core_door(self):
+        from herald import pimwrite
+        with patch.object(pimwrite, 'mail_draft', return_value={'id': '<x>'}) as door:
             result = purelymail.draft(Connection(), to='person@example.org', subject='Re: Hello',
                                       body='Reply', in_reply_to='<one@example.org>')
-        self.assertEqual(result['folder'], '"My Drafts"')
-        call = client.calls[-1]
-        self.assertEqual(call[0:3], ('append', '"My Drafts"', r'(\Draft)'))
-        self.assertIn(b'In-Reply-To: <one@example.org>', call[3])
-        log.assert_called_once()
+        self.assertEqual(result, {'id': '<x>'})
+        kwargs = door.call_args.kwargs
+        self.assertEqual((kwargs['to'], kwargs['in_reply_to'], kwargs['actor']),
+                         ('person@example.org', '<one@example.org>', 'session'))
 
     def test_private_mode_refuses_before_network(self):
         with patch.dict('os.environ', HERALD_PRIVATE='1'), \

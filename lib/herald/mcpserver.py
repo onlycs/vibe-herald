@@ -189,7 +189,9 @@ def _check(tool: str, tool_input: dict, cwd: str, private: bool) -> None:
         g = guard()
         event = {"tool_name": tool, "tool_input": tool_input, "cwd": cwd,
                  "session_id": "mcp-private" if private else "mcp"}
-        allowed, reason = g.decide_google(event) if hasattr(g, "decide_google") else (True, "")
+        # The write tiers (mailbox, calendar, contacts, sending). Not optional:
+        # a guard without them must block, not wave everything through.
+        allowed, reason = g.decide_tiers(event)
         if allowed:
             allowed, reason = g.decide_safety(event)
         if allowed and private:

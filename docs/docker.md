@@ -7,7 +7,7 @@ window is closed.
 
 [`install.md`](install.md) is the ordinary install, straight onto a Mac or a
 Linux machine. Read "What you need first" there before starting here: the
-Claude or ChatGPT subscription and the Google account requirements are the same.
+Claude or ChatGPT subscription and the mail account requirements are the same.
 
 ## What the container changes, and what it does not
 
@@ -18,9 +18,9 @@ way to gain privileges, and the only files they can see are in one Docker
 volume. A command that goes wrong cannot touch your documents, your SSH keys
 or your browser profile, because none of those exist inside the container.
 
-It does not make your accounts any safer. The container holds the Google
-token and the chat credentials and has the network, because Herald cannot read
-your mail without them. Anything a session could do to your Google account
+It does not make your accounts any safer. The container holds the mail app
+password and the chat tokens and has the network, because Herald cannot read
+your mail without them. Anything a session could do to your mail account
 on an ordinary install, it can do from the container.
 
 Three things do not work in it, because each one reaches the host: reading
@@ -58,9 +58,8 @@ Choose Claude only, Codex only, or both. Setup prints the install and login
 commands for your choices. Run each in the container with
 `docker exec -it herald bash` to open its terminal first, then return to setup
 and check again. No model CLI is installed automatically without your choice.
-The Google sign-in opens in the same browser. Neither needs port
-forwarding: compose publishes both ports to this computer and to nothing
-else.
+None of it needs port forwarding: compose publishes the ports to this
+computer and to nothing else.
 
 Every `herald` command in the other guides works the same with
 `docker exec -it herald` in front of it:
@@ -115,7 +114,7 @@ On a Linux server, Docker starts at boot and nothing more is needed.
 - less than 500 MB of disk is free
 - your provider's subscription login has lapsed (checked every 15 minutes)
 
-A missing Google token or a single failing source is a warning, not a
+A missing mail login or a single failing source is a warning, not a
 failure. Before setup's last step the container is idle and counts as
 healthy. To see why it is unhealthy:
 
@@ -127,7 +126,7 @@ docker inspect --format '{{json .State.Health}}' herald
 ## Where everything is
 
 One volume, `herald-home`, mounted at `/home/herald`. It holds the program
-(`~/herald`), your selected model CLIs and their logins, the Google credentials, and
+(`~/herald`), your selected model CLIs and their logins, and
 `~/.herald`, which is everything Herald knows about you. The image holds an
 operating system and nothing else.
 
@@ -162,7 +161,7 @@ would have caught it, and `docker restart herald` is what clears it.
 Background jobs that an extension ships as systemd units are not run in the
 container.
 
-The setup page and the Google sign-in listen on every interface inside the
+The setup page listens on every interface inside the
 container, because a published port cannot reach a listener on the
 container's own loopback. What keeps them off your network is the
 `127.0.0.1:` in front of both port lines in `docker/compose.yml`. Leave it

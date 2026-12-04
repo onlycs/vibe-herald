@@ -22,7 +22,8 @@ Choose Claude only, Codex only, or both. Herald runs the selected first-party
 CLI on your subscription, within its usage limits, without a model API key.
 Neither provider is required when you choose the other.
 
-**A Google account.** Everything else is built on mail and calendar.
+**A mail account with IMAP, SMTP and CalDAV** (Purelymail by default) and an
+app password for it. Everything else is built on mail and calendar.
 
 ## On Windows (WSL2)
 
@@ -48,8 +49,7 @@ never into PowerShell.
 - A sleeping laptop is a stopped Herald. WSL only runs while Windows is
   awake, so a laptop asleep at 06:30 sends that digest when it wakes.
 
-The wizard's page and the Google sign-in both open in your normal Windows
-browser. No port forwarding is needed.
+The wizard's page opens in your normal Windows browser. No port forwarding is needed.
 
 If you would rather not manage WSL at all, [`docker.md`](docker.md) runs
 Herald in a container that Docker Desktop keeps alive with no window open.
@@ -116,12 +116,10 @@ offering the next, so you find out about a problem on the screen that caused it.
    updating. [`updates.md`](updates.md) is the longer version; in short,
    following costs you almost nothing, because everything you would
    want to change lives outside the program.
-6. Google is the long one. Google will not let a program read your account
-   until you create a project that asks for permission, so the wizard walks you
-   through it a click at a time, with the links. Two things people trip on, both
-   called out on the page: you must add yourself as a **test user**, and Google
-   will say that the app is **unverified**. It is, because you made it four
-   minutes ago and nobody else will ever use it.
+6. Mail asks for your full address and an app password (in Purelymail:
+   Account, Security, App passwords). The wizard proves IMAP, SMTP, CalDAV and
+   CardDAV all accept it before saving anything. Other providers work by
+   setting `mail.imap_host`, `mail.smtp_host` and `dav.url`.
 7. Chat is where you will talk to your agent, from your phone and your
    computer alike, and where it tells you things: Signal, with Matrix as a
    fallback. It is technically optional, but without it you only have the
@@ -155,7 +153,7 @@ For the rare time you need the terminal:
 
 ```bash
 herald status      # what it has read, what it cost, what is failing
-herald setup       # re-run any single step: herald setup --step google
+herald setup       # re-run any single step: herald setup --step mail
 herald attach      # a terminal conversation with it
 herald setup --step providers   # change providers or the default
 ```
@@ -195,12 +193,11 @@ ln -s ~/herald/bin/herald ~/.local/bin/herald
 herald setup            # or: herald setup --web
 ```
 
-Setting up over SSH, with the browser wizard: forward both the wizard's port
-and the one Google redirects to at the end of the sign-in, in one command from
+Setting up over SSH, with the browser wizard: forward the wizard's port from
 the machine you are sitting at, and leave it running until setup is done:
 
 ```bash
-ssh -N -L 127.0.0.1:8799:127.0.0.1:8799 -L 127.0.0.1:8765:127.0.0.1:8765 you@server
+ssh -N -L 127.0.0.1:8799:127.0.0.1:8799 you@server
 ```
 
 Requires Python 3.11+, git, and your chosen CLI signed in on its subscription.
