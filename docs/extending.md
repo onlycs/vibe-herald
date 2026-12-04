@@ -228,24 +228,25 @@ shape there.
 
 ## Adding a surface
 
-`notify.tell(title, body)` reaches the user once, on Telegram, and returns
-`"nowhere"` if that failed. `notify.push` does the same and returns a bool.
+`notify.tell(title, body)` reaches the user once, in chat (Signal, falling back
+to Matrix), and returns the transport it landed on or `"nowhere"`.
+`notify.push` and `notify.send` do the same and return a bool.
 
-`notify.telegram_document(path)` sends an attachment to the active topic.
-For UTF-8 `.md` and `.markdown` files, it adapts the upload for Telegram's
-built-in viewer: deeper headings become level two, checkboxes become visible
-symbols, HTML tags become visible source, and display math becomes a code block.
-The source file stays unchanged. Code examples and comments are preserved;
-tables, links and ordinary formatting pass through. Exact file transfers use
-`verbatim=True`, or `herald notify --file <path> --verbatim`.
+`notify.document(path)` sends a file to the active topic, else the home chat.
+(`notify.telegram`, `notify.telegram_document` and `notify.telegram_photo`
+remain as aliases.) `notify.buttons(text, rows)` sends a card the owner answers
+by number, code or reaction; the answer's data is routed by the bridge.
+
+A new chat network is a `Transport` subclass in `lib/herald/chat/`
+(see `base.py`) registered in `chat/__init__.py`; the bridge, notify, cards and
+the outbox use it without other changes.
 
 ## Things that will bite
 
-- **Telegram allows one `getUpdates` consumer per bot.** Anything else gets 409.
-  `herald-telegram` holds the poll, so chat-id discovery lives there and
-  `notify` only reads it.
-- **Authorise on the sender, not the chat.** A group has a different chat id
-  than a DM.
+- **One reader per stream.** signal-cli's event stream and Matrix's `/sync`
+  are read by `herald-chat` alone; other processes only send.
+- **Authorise on the sender, not the chat.** A group has a different id than
+  the direct chat, and a conversation with anyone else in it is not used.
 - **`PYTHONUNBUFFERED=1`** on any long-running service, or its logs sit in a
   buffer forever and the thing looks dead while working.
 - **Do not pipe a TUI into `tee`.** It makes stdout a non-TTY, Claude Code

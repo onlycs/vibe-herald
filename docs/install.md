@@ -41,7 +41,7 @@ never into PowerShell.
   PowerShell, and open Ubuntu again. Without it nothing runs on a schedule.
 - WSL stops when its last window closes. Windows shuts the Linux side
   down about a minute after the last Ubuntu window is closed, and Herald with
-  it: no digest, no Telegram replies. Either leave an Ubuntu window open, or
+  it: no digest, no chat replies. Either leave an Ubuntu window open, or
   have Windows keep it alive: in Task Scheduler, create a task that runs at
   log on with the program `wsl.exe` and the arguments
   `-d Ubuntu --exec sleep infinity`.
@@ -122,10 +122,12 @@ offering the next, so you find out about a problem on the screen that caused it.
    called out on the page: you must add yourself as a **test user**, and Google
    will say that the app is **unverified**. It is, because you made it four
    minutes ago and nobody else will ever use it.
-7. Telegram is where you will talk to your agent, from your phone and your
-   computer alike, and where it tells you things. It is technically optional,
-   but without it you only have the terminal. You make a bot by messaging
-   Telegram's own bot; the wizard walks through it.
+7. Chat is where you will talk to your agent, from your phone and your
+   computer alike, and where it tells you things: Signal, with Matrix as a
+   fallback. It is technically optional, but without it you only have the
+   terminal. The wizard asks for the Signal account signal-cli is registered
+   under and your own Signal identity, and for Matrix the homeserver, the
+   bot's user id and token, and your user id.
 8. What else should it read? offers GitHub activity, job postings, calendar
    feeds, and on a Mac your Messages database. All optional.
 9. Tell it who you are is the hour. Write about yourself: what you are
@@ -145,9 +147,9 @@ offering the next, so you find out about a problem on the screen that caused it.
 ## After that
 
 Nothing more is required. Tomorrow at 06:30 you get your first digest in
-Telegram. From then on, message your bot for anything: questions, changes to
-how it works, new sources to read. Install Telegram on your computer too, so the
-same conversation is there when you are at your desk.
+Signal (or Matrix). From then on, message the bot for anything: questions,
+changes to how it works, new sources to read. Signal Desktop shows the same
+conversation when you are at your desk.
 
 For the rare time you need the terminal:
 
@@ -158,19 +160,16 @@ herald attach      # a terminal conversation with it
 herald setup --step providers   # change providers or the default
 ```
 
-**Optional, Linux: let it ask before running things as root.** Herald's sessions
-cannot use sudo, so anything needing root (installing a package, a service
-drop-in) is otherwise a command it hands you to paste. `herald root setup` sets
-up a second Telegram bot (you make it with @BotFather; the setup walks you
-through it) and a small root service, after which Herald can send you the exact
-command and run it only if you tap yes. It needs your password once, at setup.
+Herald's sessions cannot use sudo; anything needing root is a command it hands
+you to paste. (Upstream Herald's root approval bot, `herald root`, is not part
+of this fork, which runs in a container.)
 
 **Safety rules.** `herald safety status` lists the rules Herald applies to every
 command its sessions run, whichever engine runs them. Each can be `block`,
 `warn` or `off`. Two settings to know on day one: `safety.protected_paths`,
 for folders whose existing files must never be deleted or overwritten (a photo
-archive with one copy), and `safety.surfaces`, e.g. `{"telegram": "herald"}` to
-let Telegram sessions run on Herald's rules alone without Claude's own
+archive with one copy), and `safety.surfaces`, e.g. `{"chat": "herald"}` to
+let chat sessions run on Herald's rules alone without Claude's own
 permission checks on top.
 
 Most people do not expect that you can **ask it to change itself**: "Also read

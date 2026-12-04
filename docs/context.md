@@ -122,7 +122,7 @@ herald search --show conv:<session>:<turn>
 ```
 
 Across its scopes, `herald search` ranks keyword matches in notes, journals,
-past Telegram conversations, mail, mail readings, messages, course items,
+past chat conversations, mail, mail readings, messages, course items,
 contacts, tasks and personal calendar events. Every word is required first,
 then any word. Results
 carry a date and the command that reads the original. The index is `search.db`,

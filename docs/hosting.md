@@ -16,7 +16,7 @@ costs you in ways other than money.
 | **Disk** | A few hundred MB to start. Mail metadata and message history grow slowly; the ledger here is ~80 MB after a fortnight of heavy use. |
 | **Architecture** | x64 or ARM64. Both model CLIs provide native installers; check the chosen CLI's supported platform. |
 | **OS** | Ubuntu 20.04+, Debian 10+, Alpine 3.19+, or macOS 13+. Windows through WSL2, or through Docker ([`docker.md`](docker.md)). |
-| **Network** | Outbound HTTPS. **No inbound ports**, ever: Telegram is long-polled, and the setup wizard binds to localhost. |
+| **Network** | Outbound HTTPS. **No inbound ports**, ever: Signal (via a local signal-cli) and Matrix are read outbound, and the setup wizard binds to localhost. |
 | **Uptime** | Scheduled jobs run only while the machine is awake and your chosen CLI is signed in. |
 
 ### Provider logins after downtime
@@ -80,7 +80,7 @@ One `e2-micro` (shared vCPU, 1 GB RAM), 30 GB disk, permanently free, but
 only in `us-west1`, `us-central1` or `us-east1`, with 1 GB/month of egress.
 
 1 GB is a quarter of Claude Code's documented minimum. Collectors and the
-Telegram bridge will run; a model invocation on a 1 GB shared-core box with swap
+chat bridge will run; a model invocation on a 1 GB shared-core box with swap
 is where it falls over, which means the digest (the thing you installed it for).
 It is fine for experimenting and not for the thing you rely on.
 

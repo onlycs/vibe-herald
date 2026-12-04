@@ -10,9 +10,9 @@ constraints, session facts and task-specific retrieval when auditing size.
 |---|---|---|
 | Harness | Native system prompt, tools and runtime reminders | Native system/developer instructions, tools and runtime reminders |
 | Operating rules | Generated `CLAUDE.md` | `AGENTS.md`, or generated `CLAUDE.md` through the configured fallback |
-| Session card | First user input, after static rules and Telegram preamble | Same |
+| Session card | First user input, after static rules and chat preamble | Same |
 | Memory outside Herald | Claude's auto-memory index, when enabled | Does not inherit Claude's auto-memory index |
-| User turn | Telegram wrapper, local sent time, changes and request | Same |
+| User turn | Chat wrapper, local sent time, changes and request | Same |
 
 `lib/herald/constitution.py` concatenates `config/constitution.md`, the install
 mode and `ledger/identity/constitution.md`. `herald constitution` regenerates
@@ -20,8 +20,8 @@ mode and `ledger/identity/constitution.md`. `herald constitution` regenerates
 mechanics. Do not remove Herald's authorization or privacy rules just because a
 harness currently contains a similar generic instruction.
 
-`bin/herald-telegram:orientation_for` builds the card on a new session;
-`session_input` places it after the static Telegram preamble and before the
+`bin/herald-chat:orientation_for` builds the card on a new session;
+`session_input` places it after the static chat preamble and before the
 request, in the first user input. The card includes current facts, not schema inventories,
 SQL examples, personal histories or general instructions. Per-turn changes carry
 new evidence separately. Direct sessions without an injected card may read
