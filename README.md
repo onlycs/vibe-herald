@@ -29,7 +29,7 @@ Herald reads your accounts, writes what it learns into a ledger on your disk,
 and works for you around the clock. You talk to it on Telegram, from your phone
 or your computer, and that is where it tells you things.
 
-- Reads Gmail, Calendar, Tasks, Contacts, GitHub, any `.ics` feed, job postings, and iMessage on a Mac.
+- Reads your mail, calendars, tasks and contacts (Purelymail over IMAP, CalDAV and CardDAV), GitHub, any `.ics` feed, job postings, and iMessage on a Mac.
 - Remembers every conclusion in plain files you own, so a quiet morning costs almost nothing.
 - Drafts replies, manages your calendar, browses, fills in forms, and writes its own extensions.
 - Sends a digest at 6:30 AM, and a message the hour it finds something closing tomorrow.
@@ -38,7 +38,8 @@ or your computer, and that is where it tells you things.
 
 ## Quick start
 
-You need a Claude or ChatGPT subscription, a Google account, and a Mac or
+You need a Claude or ChatGPT subscription, a mail account with IMAP and
+CalDAV (Purelymail by default), and a Mac or
 Linux machine with 4 GB of RAM. Windows works through WSL2 or Docker.
 
 ```bash

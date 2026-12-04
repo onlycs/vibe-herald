@@ -236,14 +236,14 @@ their sign-in commands: `claude auth login` or `codex login`. It asks the CLIs
 for authentication status and never reads their credential files. A failure
 affects that provider; it never switches to the other one.
 
-## Google Tasks changes
+## Task changes
 
-Interactive sessions can use `gwrite.task_complete` and `task_reopen` with
-`list_name`, Google's `task_id`, and a `user_statement` quoting your explicit
-instruction. `tasklist_create` takes `title` and `user_request` quoting your
-request for a new list. All take the existing database connection and `actor`.
-They record an action and immediately update task facts from Google's response.
-Assigned tasks that may affect Docs or Chat collaborators are refused.
+Interactive sessions use `herald task done|reopen <task fact> --said '...'`
+(`pimwrite.task_complete` / `task_reopen`, with `list_name`, the task's id and
+a `user_statement` quoting your explicit instruction) and `herald task
+list-create --title ... --said '...'` (`tasklist_create`). All record an action
+and immediately update task facts from what was written. Tasks with an
+organizer or attendees other than you (assigned tasks) are refused.
 
 These functions refuse a background cycle identified by `HERALD_ACTOR`.
 They are not exposed through `herald amber`. Cycles must never infer completion
@@ -485,9 +485,8 @@ derive subscription percentages from token or dollar totals.
 
 Never printed, quoted, committed or transmitted:
 
-- the Google credentials directory (`google.credentials_dir`, by default
-  `~/.config/google-agent`): the OAuth client and token, shared with the
-  `google-workspace` skill
+- `$HERALD_HOME/secrets.json`, including the mail app password
+  (`purelymail.password`)
 - `~/.claude/.credentials.json`: the Claude Code login
 - `~/.codex/auth.json`: the Codex login
 - `$HERALD_HOME/secrets.json`: every token and private feed URL. Mode 600,

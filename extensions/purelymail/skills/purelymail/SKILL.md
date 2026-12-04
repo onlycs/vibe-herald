@@ -1,9 +1,13 @@
 ---
 name: purelymail
-description: Read direct Purelymail mail and create drafts in that account, independently of Gmail forwarding.
+description: Inspect Purelymail routing and change it through approved red actions. Reading mail, drafts, labels and calendars are core Herald (the mail-calendar skill), not this extension.
 ---
 
 # Purelymail mailbox
+
+Core Herald reads and writes this account itself (`mail-calendar` skill,
+`herald mail ...`). The reader and drafts below are the extension's older path;
+prefer the core commands. Routing and Sieve remain this extension's.
 
 Use `purelymail status` to verify access and `herald collect purelymail` to sync.
 Read stored mail with `herald db` using `source='purelymail' AND kind='message'`.

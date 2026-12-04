@@ -150,7 +150,7 @@ its name:
 ```
 
 `sources` names the fact sources the extension writes. `role: "mail"` puts its
-messages beside Gmail's in the digest, scout and deadline checks. `search` maps
+messages beside the core mailbox's in the digest, scout and deadline checks. `search` maps
 a fact kind to a search label (`mail`, `message`, `chat`, `course`, `event`,
 `task`, `person`). `images` is a `module:function` in the extension's `lib/`
 that saves a message's images for scout.
@@ -238,8 +238,8 @@ if __name__ == "__main__":
 
 The rules in [`extending.md`](extending.md) apply unchanged, and `herald check`
 holds extension code to them exactly as it holds Herald's own: no model calls in
-a collector, no engine launched outside `think.py`, no write to Google outside
-`gwrite.py`. Those are the failures that are silent, and a personal collector is
+a collector, no engine launched outside `think.py`, no write to the mailbox or calendars outside
+`pimwrite.py`. Those are the failures that are silent, and a personal collector is
 as able to cause them as a built-in one.
 
 ## A red action of its own
@@ -358,7 +358,7 @@ asking and a bare config key is not a question.
 
 ```json
 "steps": [
-  "Create a Google calendar named UMD Campus Events (Settings > Add calendar).",
+  "Create a calendar named UMD Campus Events (herald calendar create 'UMD Campus Events').",
   "Install the scrapers' packages: ~/herald/venv/bin/pip install beautifulsoup4 lxml"
 ]
 ```

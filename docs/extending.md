@@ -67,10 +67,10 @@ kinds a collector still writes, so **dropping a kind orphans its rows.**
 Return `_cursor` in the counts dict and it is stored in
 `collector_state.cursor`; read it back with `collector.cursor(con, NAME)`.
 
-- `gmail` uses the history API: 4.0s and 222 messages became 0.9s and zero.
-- `gcal` uses `updatedMin`. A sync token would be the obvious tool, but Calendar
-  refuses those alongside `timeMin`/`timeMax`, and the bounded window is worth
-  more here.
+- `mail` keeps a UIDVALIDITY and last UID per IMAP folder, so a quiet pass is
+  one SEARCH and a FLAGS fetch; a UIDVALIDITY change re-reads a bounded window.
+- `calendars`, `tasks` and `contacts` use `dav.changes`: the collection's ctag
+  first, then an RFC 6578 sync token, then an etag listing compared.
 
 Always keep a full-resync fallback for when the stored position ages out.
 
@@ -170,12 +170,12 @@ the query to OpenStreetMap, with the user's own contact address in the
 User-Agent as Nominatim's policy asks. Keep that in mind before enabling
 something that does it in bulk.
 
-## Writing to Google
+## Writing to mail, calendars, tasks and contacts
 
-Never call a mutating Calendar, Tasks or Gmail method from a collector or a
-cycle. Call `lib/herald/gwrite.py` (`calendar_insert`, `calendar_update`,
-`calendar_cancel`, `task_create`, `gmail_label`, `gmail_draft`) with an
-`actor` string, and it logs the write to the `actions` table so the next
+Never make an IMAP STORE/APPEND/MOVE or a DAV PUT/DELETE from a collector or a
+cycle. Call `lib/herald/pimwrite.py` (`calendar_insert`, `calendar_update`,
+`calendar_patch`, `calendar_cancel`, `task_create`, `mail_label`, `mail_move`,
+`mail_draft`, `contact_set_address`) with an `actor` string, and it logs the write to the `actions` table so the next
 digest can report it. `herald check` fails on any other path.
 
 A sync that keeps a calendar equal to a source does not need writing: that is
@@ -217,7 +217,7 @@ result = think.think(prompt, label=f"cycle:{CYCLE}", cwd=config.ROOT,
   **Nothing that leaves the machine is left to prose.**
 
 Add `systemd/herald-cycle-<name>.timer` with `Unit=herald-cycle@<name>.service`
-(the unit files are templates, with `{{ROOT}}` and `{{GOOGLE}}` filled in at
+(the unit files are templates, with `{{ROOT}}` and `{{HOME}}` filled in at
 install time), then `herald services install` and `herald services enable`. `herald
 check` verifies the timer and the cycle file match; two timers once pointed at
 cycles that were never written.
