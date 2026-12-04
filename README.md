@@ -16,8 +16,8 @@
 ---
 
 Herald reads your accounts, writes what it learns into a ledger on your disk,
-and works for you around the clock. You talk to it on Telegram, from your phone
-or your computer, and that is where it tells you things.
+and works for you around the clock. You talk to it on Signal (or Matrix), from
+your phone or your computer, and that is where it tells you things.
 
 - Reads Gmail, Calendar, Tasks, Contacts, GitHub, any `.ics` feed, job postings, and iMessage on a Mac.
 - Remembers every conclusion in plain files you own, so a quiet morning costs almost nothing.
@@ -56,24 +56,32 @@ your sources and your login. See [`docs/docker.md`](docs/docker.md).
 
 ## Using it
 
-Message your bot on Telegram for everything: questions, errands, changes to
-how Herald works ("read this feed too", "send the digest at seven"). Each forum
-topic is its own conversation, and replying to an old message picks that
-thread back up. Install Telegram on your computer too; it is the same
-conversation.
+Message the bot on Signal for everything: questions, errands, changes to how
+Herald works ("read this feed too", "send the digest at seven"). Your direct
+chat with it is "General"; each group holding only you and the bot is its own
+topic (`/topic <name>` opens one), and quoting an old message picks that thread
+back up. Matrix works the same way, one topic per room you share with the bot,
+and is where messages go when Signal is unavailable. Only your own account is
+answered.
 
-| Telegram command | What it does |
+Approvals and choices arrive as a message with a short code: reply `yes A7` or
+`no A7` (or an option's number), quote the message with your answer, or react
+👍 / 👎 / 1️⃣ 2️⃣.
+
+| Chat command | What it does |
 |---|---|
 | `/new` | new conversation that sees the last few messages of this one; model and thinking level stay |
 | `/clear` | forget this conversation entirely (`/reset` is the same) |
 | `/stop` | cancel the running turn |
 | `/private` | read-only and unrecorded until `/private off` |
-| `/models`, `/effort` | pick a model and thinking level; the conversation continues on the same provider |
-| `/claude`, `/codex` | switch provider; a new conversation starts with a summary of the topic's work |
+| `/models`, `/effort` | pick a model and thinking level by number; the conversation continues on the same provider |
+| `/engine <name>` | switch engine (when more than one is enabled); a new conversation starts with a summary of the topic's work |
+| `/topic <name>`, `/topics` | open a new topic (a Signal group or Matrix room with just you and the bot); list them |
 | `/context` | what this topic is using and how full its memory is (`/debug` for the technical report) |
 | `/update` | update Herald and its extensions |
 | `/obligations` | what you owe people |
-| `/help` | the command guide, also pinned when setup connects the bot |
+| `/usage` | subscription usage and reset times |
+| `/help` | the command guide |
 
 The terminal is for setup and repairs:
 
@@ -84,7 +92,8 @@ The terminal is for setup and repairs:
 | `herald health` | quick pass or fail |
 | `herald update` | update Herald and its extensions |
 | `herald setup` | re-run any setup step |
-| `herald attach` | a conversation in the terminal, if Telegram is down |
+| `herald attach` | a conversation in the terminal, if chat is down |
+| `herald chat status`, `herald chat log` | whether Signal/Matrix answer; what was sent and received |
 
 ## What it does on its own
 

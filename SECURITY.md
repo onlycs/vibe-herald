@@ -8,7 +8,7 @@ Everything is on your own machine, in `$HERALD_HOME` (`~/.herald` by default):
 
 | | |
 |---|---|
-| `secrets.json` | every token: Telegram, private feed URLs, anything an extension needs. Mode 600. **Never committed anywhere**, including to the private ledger repository. |
+| `secrets.json` | every token: the Matrix access token, private feed URLs, anything an extension needs. Mode 600. **Never committed anywhere**, including to the private ledger repository. |
 | `ledger/facts.db` | what has been ingested: mail metadata and snippets (not full bodies), calendar events, tasks, contacts, and whatever your extensions add. Not committed; rebuildable from its sources. |
 | `ledger/identity/` | what you told it about yourself, and what it concluded. Committed to *your* repository if you gave it one. |
 | `ledger/journal/`, `digests/` | what it did each day and what it sent you. Same. |
@@ -27,7 +27,7 @@ using a denylist derived from *your* config and secrets rather than a fixed list
   through the Codex CLI. A cycle sends a curated brief: recent mail senders
   and snippets, upcoming events, your identity files. This uses your
   subscription. An unused provider receives no prompts.
-- **Telegram**, if you set it up: your digests and your conversation.
+- **Signal and Matrix**, if you set them up: your digests and your conversation. Signal is end-to-end encrypted; Herald's Matrix rooms are not (it does not implement Matrix encryption), so the homeserver can read them.
 - **OpenStreetMap**, only if you enable something that geocodes, and only the
   address or coordinate being resolved.
 - **Public feeds** you configured, fetched as a normal HTTP client.
