@@ -514,3 +514,26 @@ class ContainerWiringTests(unittest.TestCase):
             self.assertEqual(container_defaults.ensure_mcp_tokens(), [])
         self.assertEqual(store, first)
         self.assertNotEqual(store["mcp.token"], store["mcp.private_token"])
+
+
+class OverlayTests(unittest.TestCase):
+    def test_mounted_overlays_win_and_are_never_written_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pathlib.Path(td, "config.json")
+            sec = pathlib.Path(td, "secrets.json")
+            cfg.write_text(json.dumps({"signal": {"owner": "+15550001111"}, "timezone": "America/New_York"}))
+            sec.write_text(json.dumps({"purelymail": {"password": "from-secret"}}))
+            with mock.patch.dict(os.environ, {"HERALD_CONFIG_OVERLAY": str(cfg),
+                                              "HERALD_SECRETS_OVERLAY": str(sec)}), \
+                    mock.patch.object(config, "SECRETS_PATH", pathlib.Path(td, "own-secrets.json")):
+                config._secrets = None
+                config.reload()
+                self.assertEqual(config.get("timezone"), "America/New_York")
+                self.assertEqual(config.get("signal.owner"), "+15550001111")
+                self.assertEqual(config.secret("purelymail.password"), "from-secret")
+                config.set_secret("mcp.token", "x")
+                self.assertEqual(json.loads(pathlib.Path(td, "own-secrets.json").read_text()),
+                                 {"mcp": {"token": "x"}})
+                self.assertEqual(config.secret("purelymail.password"), "from-secret")
+            config._secrets = None
+            config.reload()

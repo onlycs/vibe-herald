@@ -89,8 +89,10 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       defaults, autostart unless HERALD_AUTOSTART=0) then `bin/herald-supervisor`
 - [x] `.github/workflows/image.yml` -> `ghcr.io/onlycs/vibe-herald:{main,sha}`
       (tests gate the push); check.yml switched to pytest
-- [ ] `deploy/README.md`: env vars, secrets, ports, volume paths (needs the
-      chat branch's final Signal/Matrix keys)
+- [x] `deploy/README.md`: env vars, secrets, ports, volume paths, probes,
+      first start (written against the chat/pim WIP keys; recheck after merge)
+- [x] `HERALD_CONFIG_OVERLAY` / `HERALD_SECRETS_OVERLAY`: mounted JSON merged
+      over config.json / secrets.json (ConfigMap + Secret), never written back
 - [ ] image never built locally (no docker here): first CI run is the test
 
 ### 6. Tests and checks
