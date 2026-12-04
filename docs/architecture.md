@@ -501,7 +501,15 @@ first turn, remains available for resuming or a transcript handoff.
 6. **The reply** is read from the session's messages: the last assistant
    message's text, with tokens, cost, context size and the provider's
    rate-limit status summed over the turn.
-7. **Cycles' structured output.** OpenCode has no response-schema option, so
+7. **The turn's context reaches its tools.** CLI engines set environment
+   variables on the engine process that every command inherited, notably
+   `HERALD_CHAT_TOPIC`, which tells `herald act` and `herald notify --file`
+   which conversation the turn is answering. Here the engine process is the
+   OpenCode server, so before each turn the engine writes those values to
+   `$HERALD_HOME/run/opencode-sessions/<session>.json`, and `herald-mcp` applies
+   them to each `tools/call`, which names its session in
+   `_meta["ai.opencode/sessionID"]`.
+8. **Cycles' structured output.** OpenCode has no response-schema option, so
    the schema goes at the end of the prompt, the reply is parsed as JSON, and
    one repair turn is sent if it does not parse.
 

@@ -115,7 +115,8 @@ def _spawn(engine: str, cmd: list[str], **kwargs) -> subprocess.Popen:
     # turn happens to be live. Only a bridge turn passes a "<chat>:<thread>" key.
     topic = getattr(_private, "topic", None)
     if topic:
-        env["HERALD_TELEGRAM_TOPIC"] = topic
+        env["HERALD_CHAT_TOPIC"] = topic
+        env["HERALD_TELEGRAM_TOPIC"] = topic  # read by older code and extensions
     scratch = _private_scratch()
     if engine == "kiro":
         kwargs["start_new_session"] = True
@@ -2235,6 +2236,14 @@ def _run_opencode(prompt: str, *, model: str | None, effort: str | None, cwd: Pa
             sid = info["id"]
             if private:
                 _remember_private_session(sid)
+        if not lean:
+            from . import mcpserver  # noqa: PLC0415
+            mcpserver.write_session_env(sid, {
+                "HERALD_CHAT_TOPIC": getattr(_private, "topic", None) or "",
+                "HERALD_TELEGRAM_TOPIC": getattr(_private, "topic", None) or "",
+                "HERALD_RETRIEVAL_TURN": uuid.uuid4().hex,
+                "HERALD_OPENCODE_SESSION": sid,
+            })
         out = json.dumps({"session_id": sid}) + "\n"
         if on_progress and not lean:
             on_progress(Progress("session", sid))

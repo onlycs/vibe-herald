@@ -56,6 +56,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config
@@ -166,6 +167,49 @@ def resolve(path: str, base: pathlib.Path | None = None) -> pathlib.Path:
     return p
 
 
+# What a turn's tool calls should see in their environment, by OpenCode
+# session. The CLI engines set these on the engine process (think._spawn) and
+# every command inherited them: which chat topic the turn answers (so `herald
+# act` asks there and `herald notify --file` lands there), and a correlation id.
+# Here the engine process is the OpenCode server, so think._run_opencode
+# writes them to a file per session before each turn, and each tools/call,
+# which names its session in `_meta["ai.opencode/sessionID"]`, picks them up.
+SESSION_ENV_KEYS = ("HERALD_CHAT_TOPIC", "HERALD_TELEGRAM_TOPIC", "HERALD_RETRIEVAL_TURN",
+                    "HERALD_OPENCODE_SESSION")
+
+
+def _session_dir() -> pathlib.Path:
+    return config.HOME / "run" / "opencode-sessions"
+
+
+def write_session_env(session_id: str, values: dict) -> None:
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        return
+    try:
+        folder = _session_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        clean = {k: str(v) for k, v in values.items() if k in SESSION_ENV_KEYS and v}
+        tmp = folder / f".{session_id}.tmp"
+        tmp.write_text(json.dumps(clean))
+        tmp.replace(folder / f"{session_id}.json")
+        cutoff = time.time() - 30 * 86400
+        for old in folder.glob("*.json"):
+            if old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def session_env(session_id: str | None) -> dict:
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]+", str(session_id)):
+        return {}
+    try:
+        value = json.loads((_session_dir() / f"{session_id}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in value.items() if k in SESSION_ENV_KEYS and isinstance(v, str)}
+
+
 def _env(private: bool) -> dict:
     env = config.agent_env()
     root = str(config.ROOT)
@@ -176,6 +220,9 @@ def _env(private: bool) -> dict:
     env.pop("HERALD_MCP_TOKEN", None)
     env.pop("HERALD_MCP_PRIVATE_TOKEN", None)
     env.pop("OPENCODE_SERVER_PASSWORD", None)
+    for key in SESSION_ENV_KEYS:
+        env.pop(key, None)
+    env.update(session_env(getattr(_call, "session", None)))
     if private:
         env["HERALD_PRIVATE"] = "1"
     else:
@@ -496,6 +543,8 @@ def handle(message: dict, *, private: bool = False, session: str | None = None) 
             cancel_request(session, params.get("requestId"))
         return None
     _call.key = (session, mid)
+    _call.session = ((params.get("_meta") or {}).get("ai.opencode/sessionID")
+                     if isinstance(params.get("_meta"), dict) else None)
     try:
         if method == "initialize":
             asked = params.get("protocolVersion")

@@ -553,3 +553,20 @@ class PreflightTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HERALD_OPENCODE_URL": "http://127.0.0.1:9"}):
             row, = preflight.opencode_checks()
             self.assertFalse(row["ok"])
+
+
+class SessionEnvTests(unittest.TestCase):
+    def test_a_tool_call_runs_with_its_turns_topic(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(config, "HOME", pathlib.Path(td)):
+            mcpserver.write_session_env("ses_abc", {"HERALD_CHAT_TOPIC": "signal:g.work",
+                                                    "HERALD_OPENCODE_SESSION": "ses_abc",
+                                                    "PATH": "/evil"})
+            reply = mcpserver.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "shell", "arguments": {"command": "echo $HERALD_CHAT_TOPIC $HERALD_OPENCODE_SESSION"},
+                "_meta": {"ai.opencode/sessionID": "ses_abc"}}})
+            self.assertIn("signal:g.work ses_abc", reply["result"]["content"][0]["text"])
+            other = mcpserver.handle({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+                "name": "shell", "arguments": {"command": "echo [$HERALD_CHAT_TOPIC]"},
+                "_meta": {"ai.opencode/sessionID": "../../etc"}}})
+            self.assertIn("[]", other["result"]["content"][0]["text"])
+            self.assertEqual(mcpserver.session_env("ses_abc").get("PATH"), None)
