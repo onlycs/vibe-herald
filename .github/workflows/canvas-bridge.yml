@@ -1,0 +1,80 @@
+# The canvas-bridge browser extension (browser/canvas-bridge/).
+#
+# Always: web-ext lint, the pure-logic unit tests, and an unsigned build kept
+# as a workflow artifact. Firefox, Zen and other release-channel builds only
+# install signed add-ons, so when the repository has AMO API credentials
+# (secrets AMO_JWT_ISSUER and AMO_JWT_SECRET, from
+# https://addons.mozilla.org/developers/addon/api/key/) a push to main also
+# signs it as an unlisted add-on and attaches the signed .xpi to a GitHub
+# release named canvas-bridge-v<version>. Bump "version" in manifest.json for
+# each release: AMO refuses to sign the same version twice.
+name: canvas-bridge
+
+on:
+  push:
+    branches: [main]
+    paths: ["browser/canvas-bridge/**", ".github/workflows/canvas-bridge.yml"]
+  pull_request:
+    paths: ["browser/canvas-bridge/**", ".github/workflows/canvas-bridge.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SRC: browser/canvas-bridge
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install web-ext
+        run: npm install --global web-ext@10
+      - name: Lint
+        run: web-ext lint --source-dir "$SRC" --ignore-files "test/**" --warnings-as-errors
+      - name: Unit tests
+        run: node --test "$SRC/test/lib.test.js"
+      - name: Build (unsigned)
+        run: web-ext build --source-dir "$SRC" --ignore-files "test/**" --artifacts-dir dist --overwrite-dest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canvas-bridge-unsigned
+          path: dist/*.zip
+
+      - name: Sign (unlisted) when AMO credentials exist
+        id: sign
+        if: github.event_name != 'pull_request'
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
+            echo "No AMO credentials: the unsigned build above is the result."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          web-ext sign --source-dir "$SRC" --ignore-files "test/**" --channel=unlisted \
+            --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET" --artifacts-dir signed
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r .version "$SRC/manifest.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outputs.signed == 'true'
+        with:
+          name: canvas-bridge-signed
+          path: signed/*.xpi
+      - name: Attach the signed add-on to a release
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: canvas-bridge-v${{ steps.sign.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" signed/*.xpi --clobber
+          else
+            gh release create "$TAG" signed/*.xpi --title "Canvas Bridge ${{ steps.sign.outputs.version }}" \
+              --notes "Signed (unlisted) build of browser/canvas-bridge for Firefox, Zen and LibreWolf."
+          fi
