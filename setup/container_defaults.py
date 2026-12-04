@@ -51,10 +51,47 @@ def ensure_mcp_tokens() -> list[str]:
     return written
 
 
+def container_mode() -> list[str]:
+    """In the image the program is updated by pulling a new image, never by
+    `git` inside the container, and Herald may edit its own copy. That is
+    `fork` mode; tracking mode would try to fast-forward to upstream tags.
+    Written only if the user never chose a mode."""
+    import json  # noqa: PLC0415
+    try:
+        user = json.loads(config.CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        user = {}
+    if "mode" in user:
+        return []
+    config.set_user("mode", "fork")
+    return ["mode=fork"]
+
+
+def autostart() -> bool:
+    """Switch the supervisor on without the wizard's last step, unless
+    HERALD_AUTOSTART=0. A headless deployment has nobody to click it."""
+    import os  # noqa: PLC0415
+    if os.environ.get("HERALD_AUTOSTART", "1") != "1":
+        return False
+    sys.path.insert(0, str(ROOT))
+    from setup import services  # noqa: PLC0415
+    marker = services.supervisor_marker()
+    if marker.exists():
+        return False
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    return True
+
+
 def main() -> int:
-    if not config.HOME.exists():
-        print(f"container defaults: {config.HOME} does not exist yet; skipped")
-        return 0
+    config.HOME.mkdir(parents=True, exist_ok=True)
+    for step in (container_mode, autostart):
+        try:
+            done = step()
+            if done:
+                print(f"container defaults: {step.__name__}: {done}")
+        except Exception as exc:  # noqa: BLE001 -- never block the start
+            print(f"container defaults: {step.__name__} failed: {exc}")
     try:
         made = ensure_mcp_tokens()
         if made:

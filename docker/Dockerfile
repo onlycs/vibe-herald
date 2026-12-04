@@ -1,50 +1,75 @@
-# Herald in a container.
+# vibe-herald in a container: ghcr.io/onlycs/vibe-herald.
 #
-# The image is the runtime only: an OS, Python, git, tmux. The program, its
-# virtualenv, the chosen model CLI, the logins and everything Herald knows about
-# its person all live in one volume mounted at /home/herald. That is what lets
-# a containerised install update by fast-forward like any other, and what makes
-# "back it up" and "delete it" each mean one volume.
+# Unlike upstream's image, this one holds the program: the checkout at
+# /opt/herald with its virtualenv, plus signal-cli's native build. Everything
+# about the person (HERALD_HOME: config, secrets, the ledger, extensions) and
+# signal-cli's account data live in ONE volume mounted at /home/herald, so a
+# new image replaces the program and keeps the person.
 #
-# docs/docker.md is the guide. Build with the repository root as the context:
+# No model CLI is installed: turns run through the OpenCode server
+# (HERALD_OPENCODE_URL), and sessions reach this container through
+# bin/herald-mcp on port 8790. deploy/README.md lists every variable, secret,
+# port and path.
 #
-#   docker compose -f docker/compose.yml up -d --build
-FROM ubuntu:24.04
+#   docker build -f docker/Dockerfile -t vibe-herald .
+FROM debian:trixie-slim
+
+ARG HERALD_COMMIT=unknown
+ARG SIGNAL_CLI_VERSION=0.14.10
+ARG SIGNAL_CLI_SHA256=db9297789c5bbc6131df505d2f37abe43efa0b54200585f5e56b478e1cd93916
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git gh less openssh-client \
-      python3 python3-venv sqlite3 tmux tzdata \
+      bash bubblewrap ca-certificates curl git jq less openssh-client \
+      poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata \
  && rm -rf /var/lib/apt/lists/*
 
-# One unprivileged user and no sudo. The base image's own uid-1000 user is
-# replaced so that the volume's files have an owner with the right name.
-RUN (userdel -r ubuntu 2>/dev/null || true) \
- && useradd --create-home --uid 1000 --shell /bin/bash herald
+# signal-cli, the GraalVM native build: no JRE needed. Its data directory is
+# set per account at run time to $HERALD_HOME/signal-cli, on the volume.
+RUN curl -fsSL -o /tmp/signal-cli.tgz \
+      "https://github.com/AsamK/signal-cli/releases/download/v${SIGNAL_CLI_VERSION}/signal-cli-${SIGNAL_CLI_VERSION}-Linux-native.tar.gz" \
+ && echo "${SIGNAL_CLI_SHA256}  /tmp/signal-cli.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/signal-cli.tgz -C /usr/local/bin signal-cli \
+ && chmod 0755 /usr/local/bin/signal-cli \
+ && rm /tmp/signal-cli.tgz \
+ && signal-cli --version
 
-COPY --chmod=0644 install.sh /opt/herald/install.sh
-COPY --chmod=0755 docker/entrypoint.sh /opt/herald/entrypoint.sh
+# One unprivileged user and no sudo.
+RUN useradd --create-home --uid 1000 --shell /bin/bash herald
+
+# Dependencies first, so a code change does not reinstall them.
+COPY requirements.txt /opt/herald/requirements.txt
+RUN python3 -m venv /opt/herald/venv \
+ && /opt/herald/venv/bin/pip install --no-cache-dir --upgrade pip \
+ && /opt/herald/venv/bin/pip install --no-cache-dir -r /opt/herald/requirements.txt
+
+COPY --chown=herald:herald . /opt/herald
+# Herald writes into its checkout at run time: the `ledger` symlink into
+# HERALD_HOME, generated CLAUDE.md, skill links. The program is the herald
+# user's to change ("fork" mode); a new image puts it back.
+RUN chown herald:herald /opt/herald \
+ && chmod 0755 /opt/herald/docker/entrypoint.sh \
+ && ln -s /opt/herald/bin/herald /usr/local/bin/herald
 
 USER herald
-WORKDIR /home/herald
+WORKDIR /opt/herald
 ENV HOME=/home/herald \
+    HERALD_HOME=/home/herald/.herald \
+    HERALD_ROOT=/opt/herald \
     HERALD_CONTAINER=1 \
-    PATH=/home/herald/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/home/herald/.local/bin:/opt/herald/bin:/opt/herald/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LANG=C.UTF-8 \
-    TERM=xterm-256color
+    TERM=xterm-256color \
+    PYTHONUNBUFFERED=1 \
+    HERALD_COMMIT=${HERALD_COMMIT}
 
 VOLUME /home/herald
-# The setup page, and the port Google redirects to at the end of its sign-in.
-EXPOSE 8799 8765
+# 8790 Herald's MCP server, which the OpenCode server calls. 8799 the setup
+# page (`herald setup --web`), reach it with a port-forward only.
+EXPOSE 8790 8799
 
-# `herald health`: the supervisor's heartbeat, a crash-looping bridge or brain,
-# the database, whether any source has been read in three hours, disk space
-# and the engine login (checked every 15 minutes, cached between). Idle before
-# setup counts as healthy. `docker inspect --format '{{json .State.Health}}'
-# herald` shows the last run's lines. The timeout allows for the login check,
-# which runs the vendor CLI.
-HEALTHCHECK --interval=60s --timeout=30s --start-period=10m --retries=3 \
-  CMD /home/herald/herald/venv/bin/python /home/herald/herald/bin/herald-supervisor --healthy
+HEALTHCHECK --interval=60s --timeout=30s --start-period=5m --retries=3 \
+  CMD /opt/herald/venv/bin/python /opt/herald/bin/herald-supervisor --healthy
 
-ENTRYPOINT ["/opt/herald/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/herald/docker/entrypoint.sh"]

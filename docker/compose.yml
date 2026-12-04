@@ -1,48 +1,34 @@
-# Herald in Docker. docs/docker.md is the guide.
+# vibe-herald under Docker Compose, for trying the image outside the cluster.
+# The real deployment is Kubernetes; deploy/README.md is its reference.
 #
 #   docker compose -f docker/compose.yml up -d --build
-#
-# The project is named here rather than taken from the folder. Compose would
-# otherwise call it "docker", after docker/, and share that project with any
-# other stack started from a folder of that name (Portainer's install guide
-# makes one), so `down` or `--remove-orphans` there could touch Herald.
-# Reported by Eli Ferrara (benmross/herald#17).
-name: herald
+name: vibe-herald
 
 services:
   herald:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: herald
+    image: ghcr.io/onlycs/vibe-herald:main
     container_name: herald
-    # Back after a reboot, and after Docker Desktop starts at login.
     restart: unless-stopped
-    init: true
     stop_grace_period: 30s
-    # Sessions run shell commands. These three lines are what a container adds
-    # to Herald's own guard: no way to gain privileges, none to start with,
-    # and no view of the host's files beyond the one volume below.
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     volumes:
       - herald-home:/home/herald
-    # The setup page and the Google sign-in redirect. Published to this
-    # computer only. Keep the 127.0.0.1: both pages can read your Google
-    # token, and without it they are on your network.
     ports:
+      # The setup page. Loopback only.
       - "127.0.0.1:8799:8799"
-      - "127.0.0.1:8765:8765"
+      # Herald's MCP server must be reachable from the OpenCode server.
+      - "127.0.0.1:8790:8790"
     environment:
-      # Leave unset to start at the newest release.
-      HERALD_REPO: ${HERALD_REPO:-https://github.com/benmross/herald.git}
-      HERALD_REF: ${HERALD_REF:-}
+      HERALD_OPENCODE_URL: ${HERALD_OPENCODE_URL:-http://host.docker.internal:4096}
+      OPENCODE_SERVER_PASSWORD: ${OPENCODE_SERVER_PASSWORD:?set it}
+      HERALD_MCP_URL: ${HERALD_MCP_URL:-http://host.docker.internal:8790/mcp}
+      TZ: ${TZ:-America/New_York}
 
 volumes:
-  # Everything: the program, its logins, and what Herald knows about you.
-  # Named explicitly with the name it had while the project was still called
-  # "docker", so an install from before keeps its data across the rename.
   herald-home:
-    name: docker_herald-home
