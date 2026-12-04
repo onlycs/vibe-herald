@@ -514,5 +514,37 @@ class EncryptedChatTests(unittest.TestCase):
         self.assertTrue(ready)
 
 
+class BridgeCommandTests(unittest.TestCase):
+    """/matrix is answered by the bridge, from any network, never by a model."""
+
+    def test_matrix_command_routes_to_the_transport(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("chat_matrix_cmd", str(ROOT / "bin/herald-chat"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        bridge = importlib.util.module_from_spec(spec)
+        loader.exec_module(bridge)
+        from herald.chat.base import Event
+        mx = mock.Mock()
+        mx.confirm_identity.return_value = "trusted now"
+        mx.answer_verification.return_value = "confirmed"
+        mx.status.return_value = {"user": BOT, "device": "D1", "hold": "paused for a reason",
+                                  "owner_devices": [{"id": "A", "name": "Element", "verified": True,
+                                                     "blacklisted": False}],
+                                  "cross_signing": {"ok": True, "did": "already cross-signed"}}
+        sent = []
+        with mock.patch.object(bridge.chat, "configured", return_value=["signal", "matrix"]), \
+                mock.patch.object(bridge.chat, "get", return_value=mx), \
+                mock.patch.object(bridge, "send", side_effect=lambda key, text, **k: sent.append(text)):
+            for text in ("/matrix trust", "/matrix yes", "/matrix no", "/matrix", "/matrix nonsense"):
+                ev = Event(transport="signal", conversation="dm", sender="owner", text=text)
+                bridge._handle_matrix(bridge.make_update(ev))
+        mx.confirm_identity.assert_called_once()
+        self.assertEqual([c.args for c in mx.answer_verification.call_args_list], [(True,), (False,)])
+        self.assertIn("PAUSED: paused for a reason", sent[3])
+        self.assertIn("A Element: trusted", sent[3])
+        self.assertIn("/matrix trust", sent[4])
+
+
 if __name__ == "__main__":
     unittest.main()
