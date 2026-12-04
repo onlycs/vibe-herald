@@ -88,7 +88,9 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [x] ~~Canvas headless login (API token `canvas.token`, a4bca68)~~ replaced
       (wip/canvas-session): browser session cookie, kept fresh by the
       canvas-bridge extension, Web Push login pings and a chat cookie paste;
-      see Decisions "Canvas session"
+      see Decisions "Canvas session". Merged to main in 09bcfbb; CI green
+      (check, image, canvas-bridge). Not yet exercised against real ELMS,
+      a real push service or a real browser: needs Angad's ingress + pairing.
 - [x] enabled by default for this install; keys documented (88c6e60,
       04f829a; each extension README has a "Deploy: what it needs" table)
 - [x] after wip/pim merges: resolve every `TODO(pim-merge)` in
