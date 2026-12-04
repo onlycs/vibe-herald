@@ -301,7 +301,7 @@ def lib_paths() -> list[str]:
 #                                "search": {"message": "mail"},
 #                                "images": "purelymail:images"}}
 #
-# `role: mail` puts its messages beside Gmail's in the digest, scout and the
+# `role: mail` puts its messages beside the core mailbox's in the digest, scout and the
 # deadline checks. `search` maps a fact kind to a search label. `images` is a
 # "module:function" in the extension's lib/ that fetches a message's images.
 # Before this, core code listed 'purelymail', 'canvas', 'textview' and
@@ -328,8 +328,8 @@ def sources() -> dict[str, dict]:
 
 
 def mail_sources() -> tuple[str, ...]:
-    """Gmail first, then every enabled extension source with role mail."""
-    return ("gmail",) + tuple(sorted(n for n, s in sources().items() if s.get("role") == "mail"))
+    """The core mailbox first, then every enabled extension source with role mail."""
+    return ("mail",) + tuple(sorted(n for n, s in sources().items() if s.get("role") == "mail"))
 
 
 def sql_list(names) -> str:
@@ -801,7 +801,7 @@ def scaffold(name: str) -> pathlib.Path:
         f"under the same rules as the built-in ones:\n\n"
         f"- no model calls in a collector, ever\n"
         f"- upsert what happened, rebuild what it means\n"
-        f"- every write outside the ledger goes through `herald.gwrite`\n\n"
+        f"- every write outside the ledger goes through `herald.pimwrite`\n\n"
         f"`herald check` holds this code to those rules exactly as it holds "
         f"Herald's own.\n")
     return path

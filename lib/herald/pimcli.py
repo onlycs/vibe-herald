@@ -1,0 +1,279 @@
+"""`herald mail`, `herald task` and `herald contact`: the door, as commands.
+
+Sessions reach the user's mailbox, task lists and address book through these,
+the way they reach calendars through `herald amber`. Every write goes through
+`pimwrite`, so it is logged to the `actions` table and reported in the next
+digest; the reads (`mail list`, `mail show`, `mail folders`, `task lists`) only
+read, and never mark anything seen. Sending is not here: it is red, and is
+`herald act mail-send`.
+
+Kept out of bin/herald so the command file stays about dispatch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import sys
+
+
+def _out(obj) -> None:
+    print(json.dumps(obj, ensure_ascii=False, default=str))
+
+
+def _actor(args) -> str:
+    return args.actor or os.environ.get("HERALD_ACTOR") or "session"
+
+
+def _body(args) -> str:
+    if getattr(args, "body_file", None):
+        return pathlib.Path(args.body_file).expanduser().read_text()
+    return args.body or ""
+
+
+def _fact(con, ref: str):
+    """A mail fact by external_id, or by `mail:<id>` as candidates name them."""
+    ref = ref.split(":", 1)[1] if ref.startswith("mail:") else ref
+    if ref.isdigit():
+        row = con.execute("SELECT * FROM facts WHERE id=? AND source='mail'", (int(ref),)).fetchone()
+        if row:
+            return row
+    return con.execute("SELECT * FROM facts WHERE source='mail' AND kind='message'"
+                       " AND external_id=?", (ref,)).fetchone()
+
+
+# --------------------------------------------------------------------------
+# mail
+# --------------------------------------------------------------------------
+
+def cmd_mail(args) -> int:
+    from herald import db, pim, pimwrite  # noqa: PLC0415
+    op = args.op
+    try:
+        if op == "folders":
+            with pim.imap() as client:
+                _out([{"name": f.name, "special_use": f.use()} for f in pim.folders(client)])
+            return 0
+        if op == "list":
+            since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)
+            for m in pim.recent(since, folder=args.folder, limit=args.limit):
+                _out({"uid": m["uid"], "date": m["ts"], "from": m["from"], "subject": m["subject"],
+                      "message_id": m["message_id"],
+                      "id": pim.message_key(m["message_id"], ""), "attachments":
+                      [a.get("filename") for a in m["attachments"]]})
+            return 0
+        with db.session() as con:
+            if op == "show":
+                return _show(con, args)
+            if op == "draft":
+                body = _body(args)
+                if not body:
+                    print("draft needs --body or --body-file", file=sys.stderr)
+                    return 1
+                _out(pimwrite.mail_draft(
+                    con, actor=_actor(args), to=args.to, subject=args.subject, body=body,
+                    cc=args.cc, in_reply_to=args.in_reply_to, references=args.references,
+                    attachments=args.attach or None, draft_id=args.replace))
+                return 0
+            if op == "folder":
+                _out(pimwrite.mail_folder_create(con, actor=_actor(args), name=args.name))
+                return 0
+            row = _fact(con, args.message)
+            if row is None:
+                print(f"no mail fact {args.message!r}", file=sys.stderr)
+                return 1
+            mid = row["external_id"]
+            if op == "label":
+                _out(pimwrite.mail_label(con, actor=_actor(args), message=mid,
+                                         label=args.label, remove=args.remove))
+            elif op == "move":
+                _out(pimwrite.mail_move(con, actor=_actor(args), message=mid,
+                                        folder=args.folder, create=args.create))
+            elif op == "trash":
+                _out(pimwrite.mail_trash(con, actor=_actor(args), message=mid))
+            elif op == "read":
+                _out(pimwrite.mail_mark_read(con, actor=_actor(args), message=mid,
+                                             read=not args.unread))
+            else:
+                print(f"unknown mail command {op}", file=sys.stderr)
+                return 1
+    except (ValueError, LookupError, PermissionError, RuntimeError) as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _show(con, args) -> int:
+    """One message whole, from the collector's copy; attachments saved on request."""
+    from email import policy as email_policy  # noqa: PLC0415
+    from email.parser import BytesParser  # noqa: PLC0415
+
+    from herald import pim  # noqa: PLC0415
+    row = _fact(con, args.message)
+    if row is None:
+        print(f"no mail fact {args.message!r}", file=sys.stderr)
+        return 1
+    data = json.loads(row["data"] or "{}")
+    out = {"id": row["external_id"], "date": row["ts"], "subject": row["title"],
+           **{k: data.get(k) for k in ("from", "to", "cc", "reply_to", "message_id",
+                                       "references", "folder", "labels", "unread")},
+           "text": row["body"]}
+    path = pim.cache_path(row["external_id"])
+    saved = []
+    if path.exists():
+        msg = BytesParser(policy=email_policy.default).parsebytes(path.read_bytes())
+        out["attachments"] = [p.get_filename() for p in msg.walk() if p.get_filename()]
+        if args.save_attachments:
+            dest = pathlib.Path(args.save_attachments).expanduser()
+            dest.mkdir(parents=True, exist_ok=True)
+            for part in msg.walk():
+                name = part.get_filename()
+                if not name:
+                    continue
+                target = dest / pathlib.Path(name).name
+                target.write_bytes(part.get_payload(decode=True) or b"")
+                saved.append(str(target))
+            out["saved"] = saved
+    else:
+        out["attachments"] = [a.get("filename") for a in data.get("attachments") or []]
+        out["note"] = "the raw message is not cached; attachments cannot be saved"
+    _out(out)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# task
+# --------------------------------------------------------------------------
+
+def cmd_task(args) -> int:
+    from herald import db, pimwrite  # noqa: PLC0415
+    try:
+        if args.op == "lists":
+            _out([{"name": c.name, "id": c.url} for c in pimwrite.tasklists()])
+            return 0
+        with db.session() as con:
+            if args.op == "add":
+                list_name = args.list or pimwrite.default_tasklist()
+                if not list_name:
+                    print("no task list exists; make one with `herald task list-create`",
+                          file=sys.stderr)
+                    return 1
+                _out(pimwrite.task_create(con, actor=_actor(args), list_name=list_name,
+                                          title=args.title, notes=args.notes, due=args.due))
+            elif args.op in ("done", "reopen"):
+                fn = pimwrite.task_complete if args.op == "done" else pimwrite.task_reopen
+                list_name, task_id = args.list, args.task
+                if "::" in task_id:
+                    # A task fact's external_id: "<list url>::<task id>".
+                    row = con.execute("SELECT data FROM facts WHERE source='tasks' AND"
+                                      " kind='task' AND external_id=?", (task_id,)).fetchone()
+                    if row and not list_name:
+                        list_name = json.loads(row["data"] or "{}").get("list")
+                    task_id = task_id.rsplit("::", 1)[1]
+                if not list_name:
+                    print("give --list, or the task fact's external_id", file=sys.stderr)
+                    return 1
+                _out(fn(con, actor=_actor(args), list_name=list_name, task_id=task_id,
+                        user_statement=args.said))
+            elif args.op == "list-create":
+                _out(pimwrite.tasklist_create(con, actor=_actor(args), title=args.title,
+                                              user_request=args.said))
+    except (ValueError, LookupError, PermissionError, RuntimeError) as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+# --------------------------------------------------------------------------
+# contact
+# --------------------------------------------------------------------------
+
+def cmd_contact(args) -> int:
+    from herald import db, pimwrite  # noqa: PLC0415
+    try:
+        with db.session() as con:
+            row = con.execute("SELECT title, data FROM facts WHERE source='contacts'"
+                              " AND kind='person' AND external_id=?", (args.card,)).fetchone()
+            etag = json.loads(row["data"] or "{}").get("etag") if row else None
+            _out(pimwrite.contact_set_address(con, actor=_actor(args), card=args.card,
+                                              etag=etag, formatted=args.address,
+                                              display=row["title"] if row else ""))
+    except (ValueError, LookupError, PermissionError, RuntimeError) as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def register(sub) -> None:
+    """Add `mail`, `task` and `contact` to bin/herald's subcommands."""
+    who = argparse.ArgumentParser(add_help=False)
+    who.add_argument("--actor", default=None,
+                     help="who is acting, for the audit row (default: $HERALD_ACTOR, else session)")
+
+    m = sub.add_parser("mail", help="read the mailbox live; draft, label, file (logged)")
+    ms = m.add_subparsers(dest="op", required=True)
+    ms.add_parser("folders", help="read: every folder and its special use")
+    ls = ms.add_parser("list", help="read: recent messages in one folder, live over IMAP")
+    ls.add_argument("--folder", default="INBOX")
+    ls.add_argument("--days", type=int, default=3)
+    ls.add_argument("--limit", type=int, default=20)
+    sh = ms.add_parser("show", help="read: one message whole, from the collector's copy")
+    sh.add_argument("message", help="a mail fact's external_id (or mail:<fact id>)")
+    sh.add_argument("--save-attachments", metavar="DIR")
+    d = ms.add_parser("draft", parents=[who], help="green: save a draft in Drafts")
+    d.add_argument("--to", required=True)
+    d.add_argument("--subject", required=True)
+    d.add_argument("--body")
+    d.add_argument("--body-file")
+    d.add_argument("--cc")
+    d.add_argument("--in-reply-to", help="Message-ID being replied to")
+    d.add_argument("--references")
+    d.add_argument("--attach", action="append", help="a local file; repeat for more")
+    d.add_argument("--replace", metavar="DRAFT_ID",
+                   help="the Message-ID of an earlier draft this one replaces")
+    lb = ms.add_parser("label", parents=[who], help="amber: add a label (IMAP keyword)")
+    lb.add_argument("message")
+    lb.add_argument("label")
+    lb.add_argument("--remove", action="store_true")
+    mv = ms.add_parser("move", parents=[who], help="amber: file into a folder")
+    mv.add_argument("message")
+    mv.add_argument("folder", help="a folder name, or \\Archive / \\Trash")
+    mv.add_argument("--create", action="store_true", help="create the folder if missing")
+    tr = ms.add_parser("trash", parents=[who], help="amber: move to Trash")
+    tr.add_argument("message")
+    rd = ms.add_parser("read", parents=[who], help="amber: mark read (or --unread)")
+    rd.add_argument("message")
+    rd.add_argument("--unread", action="store_true")
+    fo = ms.add_parser("folder", parents=[who], help="amber: create a folder")
+    fo.add_argument("name")
+    m.set_defaults(fn=cmd_mail)
+
+    t = sub.add_parser("task", help="task lists (VTODO): add, complete, reopen (logged)")
+    ts = t.add_subparsers(dest="op", required=True)
+    ts.add_parser("lists", help="read: every task list")
+    a = ts.add_parser("add", parents=[who], help="amber: add a task")
+    a.add_argument("--title", required=True)
+    a.add_argument("--list")
+    a.add_argument("--due", help="YYYY-MM-DD")
+    a.add_argument("--notes")
+    for op, text in (("done", "complete a task the user said is done"),
+                     ("reopen", "reopen a task on the user's request")):
+        p = ts.add_parser(op, parents=[who], help=f"amber: {text}")
+        p.add_argument("task", help="a task fact's external_id, or its id with --list")
+        p.add_argument("--list")
+        p.add_argument("--said", required=True,
+                       help="the user's own words asking for it; never inferred")
+    lc = ts.add_parser("list-create", parents=[who], help="green: a new list, only when asked")
+    lc.add_argument("--title", required=True)
+    lc.add_argument("--said", required=True, help="the user's own words asking for it")
+    t.set_defaults(fn=cmd_task)
+
+    c = sub.add_parser("contact", help="contacts: add a home address (logged)")
+    cs = c.add_subparsers(dest="op", required=True)
+    ad = cs.add_parser("address", parents=[who], help="amber: set one contact's home address")
+    ad.add_argument("card", help="a contacts fact's external_id (the vCard URL)")
+    ad.add_argument("--address", required=True)
+    c.set_defaults(fn=cmd_contact)

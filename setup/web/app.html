@@ -554,8 +554,7 @@ async function go() {
       result.innerHTML = `<div class="note"><h4>Open this and sign in</h4>
         <a class="signin" href="${esc(state.url)}" target="_blank" rel="noreferrer">${esc(state.url)}</a>
         <p style="margin:10px 0 0;color:var(--muted);font-size:14px">
-        Google will say the app is not verified. It is your own app, made
-        minutes ago. Waiting for you to finish.</p></div>`;
+        Waiting for you to finish.</p></div>`;
     }
     if (state.state === "done") {
       const o = state.outcome || {};

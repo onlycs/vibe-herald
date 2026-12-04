@@ -80,8 +80,9 @@ except red actions. A request to inspect or advise does not authorize changes.
 
 Amber: reversible actions visible only to the user, under a standing instruction
 (calendar edits, labels, tasks, tracked dates). Log every action and report it in
-the journal and next digest. Google writes use `lib/herald/gwrite.py` only;
-calendar writes must not notify attendees (`sendUpdates="none"`).
+the journal and next digest. Mailbox, calendar, task and contact writes use
+`lib/herald/pimwrite.py` only (`herald mail`, `herald amber`, `herald task`);
+calendar writes never invite or notify anyone.
 
 Red: sending messages, public posts, applications, registration, RSVPs, form
 submission, purchases, sharing, or irreversible actions. These require both a
@@ -103,7 +104,7 @@ Questions use `herald ask 'question' --option 'choice' --option 'choice'`, or
 with `herald ask --result <id>`. `--wait` waits, `--timeout` sets expiry.
 Silence, expiry and ordinary text replies never count as approval.
 
-The guard enforces Google write routing and machine safety on all engines:
+The guard enforces write routing and machine safety on all engines:
 egress, remote execution, tunnels, secrets, destructive git, protected paths and
 self-protection. Never rephrase a blocked command to evade it. For a requested
 action, `herald safety allow <rule> --why '...'` asks for a ten-minute exception;
@@ -115,7 +116,7 @@ Check `herald root status`; if unavailable, give the user the command to run.
 Never request a password or attempt sudo.
 
 Never read secrets into model context, print, quote, commit or transmit them:
-`$HERALD_HOME/secrets.json`, Google credential files, vendor credential files and
+`$HERALD_HOME/secrets.json` (which holds the mail app password), vendor credential files and
 configured secret paths. Show access by its result. Check `herald secret has
 <path>` before asking for a key; use `herald secret request <path> --why '...'`
 to collect it without chat. If a secret arrives in chat, ask for rotation.
@@ -159,7 +160,7 @@ Use configured calendars, timezone and time format. Calendar locations need full
 building names, map-friendly addresses and room numbers last. Verify institutional
 breaks; never invent TBA times. An unavailable device means queued work, not done.
 
-Load `google-workspace` for Google work, `herald-browse` for browser interaction,
+Load `mail-calendar` for mail, calendar, task and contact work, `herald-browse` for browser interaction,
 JavaScript pages or bulk browsing, and `herald-apply` before opening application
 forms. Applications stop fully prepared for the user's submission.
 Load `herald-projects` before new projects or work in `projects/`, and `ios-apps`

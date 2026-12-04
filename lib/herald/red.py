@@ -34,8 +34,8 @@ work. A compromised session can request an action. It cannot approve one,
 because approving means a tap from the owner's Telegram account, which the
 bridge checks by user id.
 
-`tools/check.py` holds every other file in the program to this: no `.send(`, no
-permission changes, no permanent deletes anywhere but here.
+`tools/check.py` holds every other file in the program to this: no SMTP send,
+no scheduling POST, no permanent deletes anywhere but here.
 
 **An extension can add a kind, and it gets the same door.** A service only one
 person uses (a learning-management system, a self-hosted app) has red actions
@@ -50,15 +50,13 @@ and `acting()` lets the code underneath it refuse to run anywhere else.
 
 from __future__ import annotations
 
-import base64
 import contextvars
 import importlib.util
 import json
 import re
 import sys
-from email.message import EmailMessage
 
-from . import approvals, config, db, google, mailfmt, notify, private, tgtext
+from . import approvals, config, db, notify, private, tgtext
 
 TAP_TIMEOUT = 600
 
@@ -83,25 +81,49 @@ def _render_mail(p: dict) -> str:
 
 
 def _perform_mail(p: dict) -> tuple[str, str]:
+    """Send over SMTP, then file a copy in Sent.
+
+    The only SMTP send in the program. The message is built by the same
+    function that builds drafts, from exactly the payload the user approved;
+    the envelope recipients are the To and Cc addresses in it and nothing else.
+    A failure to file the Sent copy does not undo a send that happened, so it
+    is reported in the summary rather than raised.
+    """
+    from email import policy as email_policy  # noqa: PLC0415
+    from email.utils import getaddresses  # noqa: PLC0415
+
+    from . import pim, pimwrite  # noqa: PLC0415
     for field in ("to", "subject", "body"):
         if not p.get(field):
             raise ValueError(f"mail.send payload is missing {field!r}")
-    msg = EmailMessage()
-    msg["To"] = p["to"]
-    msg["Subject"] = p["subject"]
-    if p.get("cc"):
-        msg["Cc"] = p["cc"]
-    if p.get("in_reply_to"):
-        msg["In-Reply-To"] = p["in_reply_to"]
-        msg["References"] = p["in_reply_to"]
-    mailfmt.set_body(msg, p["body"])
-    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-    body = {"raw": raw}
-    if p.get("thread_id"):
-        body["threadId"] = p["thread_id"]
-    sent = (google.service("gmail", "v1").users().messages()
-            .send(userId="me", body=body).execute())
-    return (f"sent '{p['subject'][:60]}' to {p['to']}", f"gmail:{sent.get('id')}")
+    msg = pimwrite.compose(to=p["to"], subject=p["subject"], body=p["body"],
+                           cc=p.get("cc"), in_reply_to=p.get("in_reply_to"),
+                           references=p.get("references"))
+    rcpts = [a for _, a in getaddresses([p["to"], p.get("cc") or ""]) if a]
+    if not rcpts:
+        raise ValueError("mail.send has no recipient address")
+    raw = msg.as_bytes(policy=email_policy.SMTP)
+    client = pim.smtp()
+    try:
+        client.sendmail(pim.username(), rcpts, raw)
+    finally:
+        try:
+            client.quit()
+        except Exception:  # noqa: BLE001
+            pass
+    filed = ""
+    try:
+        with pim.imap() as box:
+            sent = pim.special(pim.folders(box), "\\sent")
+            if sent is None:
+                filed = " (no Sent folder to file a copy in)"
+            else:
+                status, _ = box.append(sent.wire, "(\\Seen)", None, raw)
+                if status != "OK":
+                    filed = " (the copy in Sent was not saved)"
+    except Exception as exc:  # noqa: BLE001 -- the send already happened
+        filed = f" (the copy in Sent was not saved: {type(exc).__name__})"
+    return (f"sent '{p['subject'][:60]}' to {p['to']}{filed}", f"mail:{msg['Message-ID']}")
 
 
 def _render_drill(_p: dict) -> str:

@@ -140,9 +140,9 @@ service one particular person happened to use.
 A collector declares what it needs:
 
 ```python
-NAME = "gcal"
+NAME = "calendars"
 CADENCE_MINUTES = 30
-REQUIRES = ("google",)
+REQUIRES = ("calendar",)
 ```
 
 A capability is available when the user enabled it *and* the credential it names

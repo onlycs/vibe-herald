@@ -26,7 +26,7 @@ So this module keeps one calendar equal to the `deadlines` table, the same way
   meeting that day (a final) is an event at its own time.
 
 Nothing here decides anything. Which rows exist is the feeds' and the user's
-call; this only makes the calendar agree, and every write goes through gwrite
+call; this only makes the calendar agree, and every write goes through pimwrite
 so it lands in `actions` and the digest.
 """
 
@@ -35,7 +35,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 
-from . import calsync, config, db, gwrite
+from . import calsync, config, db, pimwrite
 
 ACTOR = "collector:deadlines"
 KEY_PREFIX = "deadline:"
@@ -195,25 +195,15 @@ def _body(row: dict) -> dict:
     desc = "\n".join(x for x in (row["notes"] or "",
                                  f"Tracked by Herald (deadline #{row['id']}, from {row['source']}).")
                      if x)
-    return gwrite.build_event(summary=summary, start=due, end=end, all_day=all_day,
+    return pimwrite.build_event(summary=summary, start=due, end=end, all_day=all_day,
                               description=desc, color_id=color,
                               sync_key=f"{KEY_PREFIX}{row['id']}")
 
 
 def _raw_window(cal_id: str, lo: dt.datetime, hi: dt.datetime) -> list[dict]:
     """Every event on the class calendar, whole, since the tag pass needs the
-    private properties `gwrite.summarize` drops. Read only."""
-    svc = gwrite.calendar_service()
-    items, tok = [], None
-    while True:
-        r = svc.events().list(calendarId=cal_id, timeMin=lo.isoformat(),
-                              timeMax=hi.isoformat(), singleEvents=True,
-                              orderBy="startTime", showDeleted=False,
-                              maxResults=250, pageToken=tok).execute()
-        items += r.get("items", [])
-        tok = r.get("nextPageToken")
-        if not tok:
-            return items
+    private properties `pimwrite.summarize` drops. Read only."""
+    return pimwrite.calendar_raw_window(cal_id, lo, hi)
 
 
 def plan_tags(meetings: list[dict], tags: dict[str, list[dict]]) -> list[tuple]:
@@ -264,11 +254,11 @@ def sync(con, *, dry_run: bool = False, report=print) -> dict:
     cal_name = cfg.get("calendar")
     if not cal_name:
         return {"skipped": "deadlines.calendar is not set"}
-    cal_id = gwrite.calendar_id(cal_name)
+    cal_id = pimwrite.calendar_id(cal_name)
     if not cal_id:
         raise RuntimeError(f"no calendar named {cal_name!r}")
     class_name = cfg.get("class_calendar") or cal_name
-    class_id = cal_id if class_name == cal_name else gwrite.calendar_id(class_name)
+    class_id = cal_id if class_name == cal_name else pimwrite.calendar_id(class_name)
 
     imported = import_feeds(con)
     retire_removed(con)
@@ -284,7 +274,7 @@ def sync(con, *, dry_run: bool = False, report=print) -> dict:
     raw = _raw_window(class_id, lo, hi) if class_id else []
     meetings = [e for e in raw
                 if not _private(e).get("syncKey", "").startswith(KEY_PREFIX)
-                and not (e.get("summary") or "").startswith(gwrite.CANCEL_PREFIX)]
+                and not (e.get("summary") or "").startswith(pimwrite.CANCEL_PREFIX)]
     tags: dict[str, list[dict]] = {}
     standalone = []
     for r in live_rows:
@@ -307,7 +297,7 @@ def sync(con, *, dry_run: bool = False, report=print) -> dict:
     # that event was never cancelled, so it is removed rather than greyed.
     ignored = {f"{KEY_PREFIX}{r['id']}": "now marked on the class meeting"
                for rs in tags.values() for r in rs}
-    live = gwrite.calendar_window(cal_id, lo, hi)
+    live = pimwrite.calendar_window(cal_id, lo, hi)
     ops = calsync.plan(live, want, cancelled, {KEY_PREFIX.rstrip(":")}, today, ignored)
     ops = calsync.guard(ops, report=report)
 
@@ -321,7 +311,7 @@ def sync(con, *, dry_run: bool = False, report=print) -> dict:
             if op == "skip":
                 report(what)
                 continue
-            gwrite.calendar_patch(con, actor=ACTOR, cal_id=class_id, cal_name=class_name,
+            pimwrite.calendar_patch(con, actor=ACTOR, cal_id=class_id, cal_name=class_name,
                                   event_id=ev["id"], patch=patch, what=what)
     counts = calsync.apply(con, ops, actor=ACTOR, cal_id=cal_id, cal_name=cal_name,
                            purgeable_prefixes=(KEY_PREFIX,), dry_run=dry_run,

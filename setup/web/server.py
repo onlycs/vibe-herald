@@ -90,9 +90,6 @@ def _run_step(job_id: str, step_key: str, answers: dict) -> None:
             "detail": "", "warnings": [], "more": False,
             "next": later[0] if later else step_key})
         return
-    if step_key == "google":
-        answers = dict(answers)
-        answers["_on_url"] = lambda url: _set_job(job_id, url=url)
     try:
         outcome = step.apply(state, answers)
         _set_job(job_id, state="done", outcome={
@@ -217,13 +214,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _forward_command(port: int) -> str:
-    # Two ports, one command: the wizard's own, and the one Google redirects to
-    # at the end of the sign-in. Forwarding only the first means the Google
-    # step fails forty minutes in with "connection refused" in a browser tab.
-    from setup.google import DEFAULT_PORT as google_port  # noqa: PLC0415
     host = socket.gethostname()
-    return (f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} "
-            f"-L 127.0.0.1:{google_port}:127.0.0.1:{google_port} $USER@{host}")
+    return f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} $USER@{host}"
 
 
 def serve(port: int = 8799, preview: bool = False) -> int:

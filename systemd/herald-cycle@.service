@@ -9,7 +9,6 @@ Type=oneshot
 WorkingDirectory={{ROOT}}
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=PYTHONPATH={{GOOGLE}}
 ExecStart={{ROOT}}/bin/herald cycle %i
 TimeoutStartSec=1800
 MemoryHigh=1400M

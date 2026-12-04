@@ -7,9 +7,7 @@ steps, so the terminal and the browser cannot drift apart.
 Two things it does that the browser does not. A long free-write is unbearable to
 type into a terminal prompt, so a textarea opens `$EDITOR` on a real file --
 which is also what a person comfortable in a terminal would have wanted anyway.
-And the Google sign-in URL is printed rather than linked, with the SSH
-port-forward spelled out, because the machine running this is often not the
-machine the person is sitting at.
+Secrets (the mail app password, the bot token) are read without echo.
 """
 
 from __future__ import annotations
@@ -224,8 +222,6 @@ def run_step(step, state: State) -> bool:
             print(_c("  Skipped. `herald setup` comes back to it later.", DIM))
             return True
 
-        if step.key == "google":
-            answers["_on_url"] = _print_google_url
         outcome = step.apply(state, answers)
         _report(outcome)
         if outcome.ok and outcome.more:
@@ -239,19 +235,6 @@ def run_step(step, state: State) -> bool:
                 return True
             continue
         return True
-
-
-def _print_google_url(url: str) -> None:
-    print(f"\n  {_c('Open this in a browser and sign in:', BOLD)}\n")
-    print(f"  {url}\n")
-    print(_c("  Waiting for you to finish. Google will say the app is not "
-             "verified. That is your own app, made minutes ago.", DIM))
-    if engine.over_ssh():
-        from .google import DEFAULT_PORT  # noqa: PLC0415
-        print(_c(f"  You are connected over SSH: the sign-in ends by sending "
-                 f"your browser to this machine's port {DEFAULT_PORT}, so the "
-                 f"port-forward from the computer you are sitting at has to be "
-                 f"running.", DIM))
 
 
 def main(argv: list[str] | None = None) -> int:

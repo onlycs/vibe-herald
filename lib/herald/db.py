@@ -22,7 +22,7 @@ PRAGMA foreign_keys = ON;
 -- Everything ingested, from every source.
 CREATE TABLE IF NOT EXISTS facts (
     id           INTEGER PRIMARY KEY,
-    source       TEXT NOT NULL,          -- gmail, gcal, and whatever else is connected
+    source       TEXT NOT NULL,          -- mail, calendar, and whatever else is connected
     kind         TEXT NOT NULL,          -- email, event, assignment, location, ...
     external_id  TEXT,                   -- the source's own id, for idempotent upsert
     ts           TEXT,                   -- ISO8601, when the thing happened
@@ -40,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_facts_kind_ts ON facts (kind, ts);
 CREATE TABLE IF NOT EXISTS runs (
     id            INTEGER PRIMARY KEY,
     ts            TEXT NOT NULL,
-    label         TEXT NOT NULL,         -- cycle:dawn, ask, collector:gmail, ...
+    label         TEXT NOT NULL,         -- cycle:dawn, ask, collector:mail, ...
     engine        TEXT NOT NULL,         -- 'claude' or 'codex'
     model         TEXT,
     session_id    TEXT,
@@ -246,7 +246,7 @@ CREATE TABLE IF NOT EXISTS application_packets (
 -- it has been in a digest once; after that it is context, and only earns a line
 -- again if it changed or is about to happen.
 CREATE TABLE IF NOT EXISTS reported (
-    ref            TEXT PRIMARY KEY,   -- "gcal:<id>", "commitment:12", "opp:7"
+    ref            TEXT PRIMARY KEY,   -- "calendar:<id>", "commitment:12", "opp:7"
     kind           TEXT NOT NULL,
     first_reported TEXT NOT NULL,
     last_reported  TEXT NOT NULL,
@@ -337,8 +337,8 @@ CREATE INDEX IF NOT EXISTS idx_telegram_log_message ON telegram_log (chat_id, me
 -- a label, a draft. CLAUDE.md's amber tier says such an action is "never
 -- silent -- every amber action appears in the journal and the next digest",
 -- and a rule like that is only real if the writes are recorded somewhere the
--- digest can read. `lib/herald/gwrite.py` is the only module that writes to
--- Google and it logs here on every call; the dawn snapshot lists whatever has
+-- digest can read. `lib/herald/pimwrite.py` is the only module that writes to
+-- the mailbox, calendars, tasks and contacts and it logs here on every call; the dawn snapshot lists whatever has
 -- accumulated since the last digest. `reported_at` is set once a digest has
 -- carried it, so the same action is never reported twice.
 CREATE TABLE IF NOT EXISTS actions (
@@ -346,13 +346,13 @@ CREATE TABLE IF NOT EXISTS actions (
     ts          TEXT NOT NULL,
     actor       TEXT NOT NULL,          -- collector:campus_calendar, cycle:scout, telegram, ...
     tier        TEXT NOT NULL,          -- green | amber | red
-    kind        TEXT NOT NULL,          -- calendar.create, task.create, gmail.label, ...
+    kind        TEXT NOT NULL,          -- calendar.create, task.create, mail.label, ...
     target      TEXT,                   -- the thing acted on: calendar name, list, message id
     summary     TEXT NOT NULL,          -- one line a human can read
     ref         TEXT,                   -- id of what was written, for undo
     reported_at TEXT,
     -- The tap that authorised a red action. NULL for green and amber, and
-    -- gwrite/red.py refuse to write a red row without one, so a red action in
+    -- pimwrite/red.py refuse to write a red row without one, so a red action in
     -- this table either points at an approval the user granted or does not
     -- exist.
     approval_id INTEGER

@@ -150,9 +150,10 @@ def _logins(use_cache: bool) -> list[Check]:
                  "an API key would move Herald onto metered billing" if leaked else "none set")]
     for row in provider_checks():
         out.append(Check(row["name"], row["ok"], row["detail"] if row["ok"] else row["fix"]))
-    from herald import google  # noqa: PLC0415
-    out.append(Check("google token", google.available(),
-                     "present" if google.available() else "`herald setup --step google`", fatal=False))
+    from herald import pim  # noqa: PLC0415
+    out.append(Check("mail account", pim.available(),
+                     f"{pim.username()}" if pim.available() else "`herald setup --step mail`",
+                     fatal=False))
     try:
         config.LOGS.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps({"ts": time.time(), "checks": [asdict(c) for c in out]}))

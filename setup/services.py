@@ -32,7 +32,7 @@ import plistlib
 import shutil
 import subprocess
 
-from herald import config, extensions, google, secretintake
+from herald import config, extensions, secretintake
 
 SYSTEMD_DIR = pathlib.Path.home() / ".config" / "systemd" / "user"
 LAUNCHD_DIR = pathlib.Path.home() / "Library" / "LaunchAgents"
@@ -50,8 +50,7 @@ def render(text: str) -> str:
     return (text.replace("{{ROOT}}", str(config.ROOT))
                 .replace("{{HOME}}", str(config.HOME))
                 .replace("{{BROWSER_MEMORY_MAX}}", str(config.get("browser.memory_max", "6G")))
-                .replace("{{BROWSER_WORKER_MEMORY_MAX}}", str(config.get("browser.worker_memory_max", "3G")))
-                .replace("{{GOOGLE}}", str(google.credentials_dir())))
+                .replace("{{BROWSER_WORKER_MEMORY_MAX}}", str(config.get("browser.worker_memory_max", "3G"))))
 
 
 def unit_sources() -> list[pathlib.Path]:
@@ -175,7 +174,6 @@ def _plist(label: str, args: list[str], *, interval: int | None = None,
             "HOME": str(pathlib.Path.home()),
             "PATH": f"{pathlib.Path.home()}/.local/bin:/opt/homebrew/bin:"
                     f"/usr/local/bin:/usr/bin:/bin",
-            "PYTHONPATH": str(google.credentials_dir()),
             "PYTHONUNBUFFERED": "1",
             "HERALD_HOME": str(config.HOME),
             "HERALD_ROOT": str(config.ROOT),

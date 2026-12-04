@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """PreToolUse hook, for Claude Code and Codex alike: stop a session writing to
-Google outside the door.
+the user's mailbox, calendars or contacts outside the door, or sending mail.
 
 `tools/check.py` holds the program's tracked files to the tier rules. It cannot
 see a script a session writes to /tmp and runs a minute later, and that is
-exactly how the one unlogged amber action in Herald's history happened: a Drive
-upload through a runtime script that never touched gwrite.
+exactly how the one unlogged amber action in Herald's history happened: an
+upload through a runtime script that never touched the write door.
 
 This hook sees the tool call before it runs. Both CLIs hand it the same JSON
 on stdin (`tool_name`, `tool_input.command`) and both read exit 2 as a block,
@@ -15,17 +15,18 @@ string, a heredoc piped into python -- parses it with `policy.find_calls`, and:
 
     red     blocked. Points at red.py, which puts the exact action on the user's
             phone and acts only on their tap.
-    amber   blocked, because it would not be logged. Points at the gwrite
-            function that does the same thing and logs it.
+    amber   blocked, because it would not be logged. Points at the pimwrite
+            function (or `herald mail` / `herald amber` command) that does the
+            same thing and logs it.
     green   allowed.
 
 Connector tools (`mcp__...`) are classified by name the same way.
 
 **Only execution is inspected, never text.** A heredoc into `cat`, a commit
-message, a journal entry -- all of those routinely *mention* `messages().send()`,
+message, a journal entry -- all of those routinely *mention* `sendmail()`,
 and this session's own documentation of the risk was the first false positive
 the old regex produced. Writing a file is not running it, so Write and Edit are
-not hooked at all: the guard, gwrite and the tests all have to name these
+not hooked at all: the guard, pimwrite and the tests all have to name these
 methods to exist.
 
 **It fails open, loudly.** A crash here must not brick every Bash call in every
@@ -75,7 +76,7 @@ except Exception as _exc:  # noqa: BLE001 -- see main(): fail open, but say so
 
 # Herald's own machine-level rules (egress, secrets, destructive git, protected
 # paths, self-protection), loaded the same way and for the same reason. If it
-# fails to load, the Google tiers above still apply; the failure is logged.
+# fails to load, the tiers above still apply; the failure is logged.
 try:
     _sspec = importlib.util.spec_from_file_location(
         "herald_safety", ROOT / "lib" / "herald" / "safety.py")
@@ -87,28 +88,24 @@ except Exception as _exc:  # noqa: BLE001
     _SAFETY_ERROR = f"{type(_exc).__name__}: {_exc}"
 
 # Files that are the door itself. Running them directly is not a bypass.
-DOOR = {(ROOT / "lib" / "herald" / "gwrite.py").resolve(),
+DOOR = {(ROOT / "lib" / "herald" / "pimwrite.py").resolve(),
         (ROOT / "lib" / "herald" / "red.py").resolve()}
 
-GWRITE_FOR = {
-    ("events", "insert"): "gwrite.calendar_insert",
-    ("events", "update"): "gwrite.calendar_update",
-    ("events", "patch"): "gwrite.calendar_patch",
-    ("events", "delete"): "gwrite.calendar_delete_own (events Herald created) "
-                          "or gwrite.calendar_cancel",
-    ("tasks", "insert"): "gwrite.task_create",
-    ("messages", "modify"): "gwrite.gmail_label",
-    ("messages", "trash"): "gwrite.gmail_trash",
-    ("labels", "create"): "gwrite.gmail_label_id(..., create=True)",
-    ("files", "create"): "gwrite.drive_create",
-    ("files", "update"): "gwrite.drive_update (content or name) or gwrite.drive_trash",
-    ("documents", "create"): "gwrite.doc_create",
-    ("documents", "batchUpdate"): "gwrite.doc_batch_update",
-    ("spreadsheets", "create"): "gwrite.sheet_create",
-    ("spreadsheets", "batchUpdate"): "gwrite.sheet_batch_update",
-    ("values", "update"): "gwrite.sheet_batch_update (updateCells)",
-    ("values", "append"): "gwrite.sheet_batch_update (appendCells)",
-    ("people", "updateContact"): "gwrite.contact_set_address (addresses only)",
+DOOR_FOR = {
+    ("imap", "UID STORE"): "pimwrite.mail_label (`herald mail label`) or "
+                           "pimwrite.mail_mark_read (`herald mail read`)",
+    ("imap", "STORE"): "pimwrite.mail_label (`herald mail label`)",
+    ("imap", "UID MOVE"): "pimwrite.mail_move (`herald mail move`) or pimwrite.mail_trash",
+    ("imap", "UID COPY"): "pimwrite.mail_move (`herald mail move`)",
+    ("imap", "MOVE"): "pimwrite.mail_move (`herald mail move`)",
+    ("imap", "COPY"): "pimwrite.mail_move (`herald mail move`)",
+    ("imap", "APPEND"): "pimwrite.mail_draft (`herald mail draft`)",
+    ("imap", "CREATE"): "pimwrite.mail_folder_create (`herald mail folder`)",
+    ("dav", "PUT"): "pimwrite.calendar_insert / calendar_patch / task_create / "
+                    "contact_set_address (`herald amber create|update`, `herald task add`)",
+    ("dav", "DELETE"): "pimwrite.calendar_cancel (`herald amber cancel`), or "
+                       "pimwrite.calendar_delete_own for events Herald created",
+    ("dav", "MKCALENDAR"): "pimwrite.tasklist_create (`herald task list-create`)",
 }
 
 INTERPRETER = re.compile(r"(^|/)(python3?(\.\d+)?|grun)$")
@@ -243,7 +240,7 @@ def decide_private(event: dict) -> tuple[bool, str]:
     """A private session reads and changes nothing. See lib/herald/private.py.
 
     The sandbox that session runs in already refuses every local write. This
-    is for what a read-only mount cannot refuse: a connector, a Google call
+    is for what a read-only mount cannot refuse: a connector, a mailbox or calendar call
     from a script, a command on another machine. It also gives the file tools
     one clear answer in place of an OS error."""
     if os.environ.get("HERALD_PRIVATE") != "1":
@@ -256,7 +253,7 @@ def decide_private(event: dict) -> tuple[bool, str]:
     if tool == "Bash":
         cwd = event.get("cwd") or os.getcwd()
         for label, src in python_sources(tool_input.get("command") or "", cwd):
-            found += [f"{call} in {label} writes to Google" for call in policy.writes(src)]
+            found += [f"{call} in {label} writes to the user's account" for call in policy.writes(src)]
     if safety is not None:
         found += safety.check_private(tool, tool_input)
     if not found:
@@ -269,18 +266,18 @@ def decide_private(event: dict) -> tuple[bool, str]:
 
 
 def decide(event: dict) -> tuple[bool, str]:
-    """(allowed, reason): a private session's rule, the Google tiers, then
+    """(allowed, reason): a private session's rule, the tiers, then
     Herald's safety rules."""
     allowed, reason = decide_private(event)
     if not allowed:
         return allowed, reason
-    allowed, reason = decide_google(event)
+    allowed, reason = decide_tiers(event)
     if not allowed:
         return allowed, reason
     return decide_safety(event)
 
 
-def decide_google(event: dict) -> tuple[bool, str]:
+def decide_tiers(event: dict) -> tuple[bool, str]:
     """(allowed, reason). Pure: no I/O beyond reading scripts to be run."""
     tool = event.get("tool_name") or ""
     tool_input = event.get("tool_input") or {}
@@ -294,8 +291,9 @@ def decide_google(event: dict) -> tuple[bool, str]:
     if tier == policy.AMBER:
         return False, (
             f"Blocked `{tool}`: a connector write is not logged to the actions "
-            f"table, so the digest could never report it. Do the same thing from a "
-            f"script through lib/herald/gwrite.py, which logs before it returns.")
+            f"table, so the digest could never report it. Do the same thing through "
+            f"`herald mail` / `herald amber` / `herald task`, or lib/herald/pimwrite.py, "
+            f"which logs before it returns.")
     if tier == policy.GREEN:
         return True, ""
 
@@ -315,23 +313,22 @@ def decide_google(event: dict) -> tuple[bool, str]:
     listed = "; ".join(f"{c} in {label}" for label, c in found[:4])
     if worst == policy.RED:
         return False, (
-            f"Blocked: this script makes a red Google call ({listed}). Sending, "
-            f"sharing and permanent deletion go through lib/herald/red.py, which puts "
-            f"the exact action on the user's phone and acts only on their tap. For "
-            f"email: `herald act mail-send --to ... --subject ... --body-file ...`. "
-            f"If the user asked for something red that red.py has no kind for, say "
-            f"so rather than working around this.")
-    hints = sorted({GWRITE_FOR.get((c.resource, c.method),
-                                   f"(nothing in gwrite for {c.resource}().{c.method}"
-                                   f"() yet: add a logged function there)")
+            f"Blocked: this script makes a red call ({listed}). Sending mail, "
+            f"sharing, scheduling invitations and permanent deletion go through "
+            f"lib/herald/red.py, which puts the exact action on the user's phone and "
+            f"acts only on their tap. For email: `herald act mail-send --to ... "
+            f"--subject ... --body-file ...`. If the user asked for something red that "
+            f"red.py has no kind for, say so rather than working around this.")
+    hints = sorted({DOOR_FOR.get((c.resource, c.method),
+                                 f"(nothing in pimwrite for {c.resource} {c.method} "
+                                 f"yet: add a logged function there)")
                     for _, c in found})
     return False, (
-        f"Blocked: this script writes to Google directly ({listed}), so the write "
-        f"would never reach the actions table and the digest could not report it. "
-        f"Run it with Herald's venv and use the logged equivalent instead: "
-        f"{'; '.join(hints)}. Pattern: `./venv/bin/python` with "
-        f"`sys.path.insert(0, 'lib')`, `from herald import db, gwrite`, and pass "
-        f"`con` from `db.session()`.")
+        f"Blocked: this script writes to the user's account directly ({listed}), so "
+        f"the write would never reach the actions table and the digest could not "
+        f"report it. Use the logged equivalent instead: {'; '.join(hints)}. From "
+        f"Python: `./venv/bin/python` with `sys.path.insert(0, 'lib')`, "
+        f"`from herald import db, pimwrite`, and pass `con` from `db.session()`.")
 
 
 def main() -> int:

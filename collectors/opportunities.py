@@ -37,7 +37,7 @@ NAME = "opportunities"
 REQUIRES = ()  # Derives from stored mail; does not contact either provider.
 
 # How often this is worth running:
-# derives from gmail facts already in the ledger
+# derives from mail facts already in the ledger
 CADENCE_MINUTES = 30
 
 # Strong signals: if one of these appears, a human would call it an opportunity.
@@ -134,7 +134,7 @@ def _leads(con) -> list[dict]:
             external_id=f"{r['source']}:{r['id']}:{revision}", ts=r["ts"],
             title=r["title"] or "(untitled)", body=r["body"] or "",
             data={"from": sender, "score": score, "reasons": reasons,
-                  "source_fact": r["id"], "list_id": None, "gmail_id": None,
+                  "source_fact": r["id"], "list_id": None, "mail_thread": None,
                   "url": data.get("url"), "private": bool(data.get("private"))},
         ))
     return out
@@ -146,7 +146,7 @@ def collect(con) -> dict:
         SELECT id, source, ts, title, body, data FROM facts
         WHERE source IN {extensions.sql_list(extensions.mail_sources())} AND kind = 'message'
           AND ts >= date('now', '-45 days')
-        ORDER BY CASE source WHEN 'gmail' THEN 0 ELSE 1 END, id
+        ORDER BY CASE source WHEN 'mail' THEN 0 ELSE 1 END, id
     """).fetchall()
 
     candidates = []
@@ -182,7 +182,7 @@ def collect(con) -> dict:
                 "reasons": reasons,
                 "source_fact": r["id"],
                 "list_id": data.get("list_id"),
-                "gmail_id": data.get("thread_id"),
+                "mail_thread": data.get("thread_id"),
             },
         ))
     candidates += _leads(con)

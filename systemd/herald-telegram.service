@@ -14,7 +14,6 @@ Slice=herald-control.slice
 WorkingDirectory={{ROOT}}
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=PYTHONPATH={{GOOGLE}}
 # Without this, Python buffers stdout when it is not a TTY and every log line
 # this service prints sits in the buffer indefinitely -- the journal showed the
 # service starting and nothing else while it was happily answering messages.

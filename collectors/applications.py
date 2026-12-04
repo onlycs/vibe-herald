@@ -65,7 +65,7 @@ def collect(con) -> dict:
         return counts
     since = min(a["created_at"] for a in apps)
     mail = con.execute("""SELECT id, ts, title, body, data FROM facts
-                          WHERE source='gmail' AND kind='message' AND ts >= ?
+                          WHERE source='mail' AND kind='message' AND ts >= ?
                           ORDER BY ts""", (since[:10],)).fetchall()
     for a in apps:
         names = {squash(a["company"])}

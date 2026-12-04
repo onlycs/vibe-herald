@@ -59,7 +59,7 @@ def python_files() -> list[pathlib.Path]:
 
     An extension is someone's own code in their own directory, which is exactly
     why it is checked rather than trusted: the rules it could break (launching
-    an engine directly, writing to Google outside gwrite) are the ones whose
+    an engine directly, writing to the user's account outside pimwrite) are the ones whose
     consequences are silent, and a personal collector is no less capable of
     breaking them than a built-in one.
     """
@@ -113,19 +113,21 @@ def main() -> int:
                           p.read_text())]
     c.check("nothing sets an engine API key", not keyed, ", ".join(keyed))
 
-    # The tiers, held to the program's own files. Amber Google writes go through
-    # gwrite.py, which logs them; red ones go through red.py, which acts only on
-    # the user's tap. The classification lives in lib/herald/policy.py so this,
-    # the runtime guard hook and gwrite all agree on it.
+    # The tiers, held to the program's own files. Amber writes to the mailbox,
+    # calendars, tasks and contacts (IMAP and DAV) go through pimwrite.py, which
+    # logs them; red ones (SMTP sends, scheduling POSTs, mailbox expunges) go
+    # through red.py, which acts only on the user's tap. The classification
+    # lives in lib/herald/policy.py so this, the runtime guard hook and the door
+    # all agree on it.
     #
-    # This used to be a regex that knew Calendar and Gmail and nothing else, so
-    # Drive, Docs and Sheets writes were invisible to it -- the gap an unlogged
-    # Drive upload walked through on 12 Sep 2026. It also matched prose: the
-    # policy scanner parses code, so a docstring or test string that *names* a
-    # dangerous method no longer counts as calling it.
+    # This used to be a regex that knew two services and nothing else, so a
+    # third was invisible to it -- the gap an unlogged upload walked through on
+    # 12 Sep 2026. It also matched prose: the policy scanner parses code, so a
+    # docstring or test string that *names* a dangerous method no longer counts
+    # as calling it.
     from herald import policy  # noqa: PLC0415 -- lib is on the path by now
     red_door = (ROOT / "lib" / "herald" / "red.py").resolve()
-    amber_door = (ROOT / "lib" / "herald" / "gwrite.py").resolve()
+    amber_door = (ROOT / "lib" / "herald" / "pimwrite.py").resolve()
     rogue_red, rogue_amber = [], []
     for p in files:
         where = p.resolve()
@@ -139,8 +141,9 @@ def main() -> int:
             not rogue_red,
             "; ".join(rogue_red[:3]) + ". Red actions go through red.py, which "
             "acts only on the user's tap.")
-    c.check("only lib/herald/gwrite.py makes other Google writes", not rogue_amber,
-            "; ".join(rogue_amber[:3]) + ". Route it through gwrite so it is logged.")
+    c.check("only lib/herald/pimwrite.py writes to the mailbox, calendars and contacts",
+            not rogue_amber,
+            "; ".join(rogue_amber[:3]) + ". Route it through pimwrite so it is logged.")
 
     # The runtime half. check.py can only see tracked files; a script a session
     # writes and runs is caught by tools/guard.py as a PreToolUse hook, and a
@@ -174,7 +177,7 @@ def main() -> int:
     # failure turned up in testing on 12 Sep 2026, before the hook was live. So
     # run it for real against a red call and require it to block.
     probe = {"tool_name": "Bash", "cwd": str(ROOT), "tool_input": {
-        "command": "python3 -c 's.users().messages().send(userId=1, body=2).execute()'"}}
+        "command": "python3 -c 'import smtplib; s.sendmail(1, 2, 3)'"}}
     # Aliased locally: main() imports some of these again further down, which
     # makes the bare names local to the whole function and unbound up here.
     # That crashed check.py outright on the first run of this probe.
@@ -549,7 +552,7 @@ def main() -> int:
 
     print("\n\033[1minstalled units match the repo\033[0m")
     dest = pathlib.Path.home() / ".config" / "systemd" / "user"
-    # Units are templates: {{ROOT}} and {{GOOGLE}} are filled in at install
+    # Units are templates: {{ROOT}} is filled in at install
     # time, so the installed copy is compared against the rendered source
     # rather than the raw one.
     sys.path.insert(0, str(ROOT))

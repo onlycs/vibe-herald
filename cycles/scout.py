@@ -134,7 +134,7 @@ SCHEMA = {
                                     "description": "One or two lines. Who is hosting, what it is."},
                     "url": {"type": "string"},
                     "source_message_id": {"type": "string",
-                                          "description": "The gmail message id it came from."},
+                                          "description": "The mail fact external_id it came from."},
                 },
                 "required": ["title", "start"],
             },
@@ -180,7 +180,7 @@ each. But read all
 of it, and do not read it only for opportunities: if something in there is a
 person waiting on a reply, a bill, a deadline buried in a listserv digest, or
 a status change on something {THEY} already applied to, say so in `summary` so
-it reaches the digest. You have the `herald-ledger` and `google-workspace`
+it reaches the digest. You have the `herald-ledger` and `mail-calendar`
 skills, and use web search when a posting has a deadline you cannot see.
 
 **Every message arrives whole, and every one gets a decision.** You are not
@@ -396,9 +396,8 @@ class _MailReader:
         self.dir = self.root / f"{now:%Y%m%d-%H%M}"
         self.seen = mailimages.Seen(self.root / "seen.json")
         self.left = self.settings["per_pass"]
-        self.svc = None
         self.unavailable: str | None = None
-        self.shown: set[str] = set()          # Gmail message ids already printed
+        self.shown: set[str] = set()          # mail fact ids already printed
         self._prune(now)
 
     def _prune(self, now: dt.datetime) -> None:
@@ -413,17 +412,8 @@ class _MailReader:
         except OSError as e:
             print(f"  image cache cleanup failed: {e}", file=sys.stderr)
 
-    def _service(self):
-        if self.svc is None and self.unavailable is None:
-            try:
-                from herald import google  # noqa: PLC0415
-                self.svc = google.service("gmail", "v1")
-            except Exception as e:                         # noqa: BLE001
-                self.unavailable = str(e)[:120]
-        return self.svc
-
     def message(self, candidate_id: str):
-        """The stored gmail fact behind an `opportunities/candidate` row."""
+        """The stored mail fact behind an `opportunities/candidate` row."""
         if not candidate_id.startswith(tuple(s + ":" for s in extensions.mail_sources())):
             return None
         return self.con.execute(
@@ -431,29 +421,11 @@ class _MailReader:
             (candidate_id.split(":", 1)[1], candidate_id.split(":", 1)[0])).fetchone()
 
     def images(self, message_id: str) -> tuple[list[dict], dict]:
-        want = self.settings
-        if not (want["attachments"] or want["remote"]) or self.left <= 0:
-            return [], ({"over_limit": 1} if self.left <= 0 else {})
-        svc = self._service()
-        if svc is None:
-            return [], {}
-        try:
-            msg = svc.users().messages().get(userId="me", id=message_id,
-                                             format="full").execute()
-        except Exception:                                  # noqa: BLE001
-            return [], {"failed": 1}
-        found = mailtext.images(msg.get("payload") or {})
-        if not want["attachments"]:
-            found = [f for f in found if f["kind"] != "part"]
-
-        def _attachment(att_id: str) -> bytes:
-            got = svc.users().messages().attachments().get(
-                userId="me", messageId=message_id, id=att_id).execute()
-            return mailimages._b64(got["data"])
-
-        saved, skipped = mailimages.collect(
-            found, self.dir / message_id, seen=self.seen, remote=want["remote"],
-            limit=min(want["per_message"], self.left), fetch_attachment=_attachment)
+        """Pictures from the raw copy the mail collector cached. No network
+        unless linked images are allowed (`scout.mail_images.remote`)."""
+        from herald import pim  # noqa: PLC0415
+        saved, skipped = pim.images(message_id, self.dir / message_id, self.seen,
+                                    self.settings, self.left)
         self.left -= len(saved)
         return saved, skipped
 
@@ -470,12 +442,12 @@ class _MailReader:
         if images:
             try:
                 fetch = (extensions.source_function(fact["source"], "images")
-                         if fact["source"] != "gmail" else None)
+                         if fact["source"] != "mail" else None)
                 if fetch:
                     saved, skipped = fetch(mid, self.dir / mid, self.seen,
                                            self.settings, self.left)
                     self.left -= len(saved)
-                elif fact["source"] == "gmail":
+                elif fact["source"] == "mail":
                     saved, skipped = self.images(mid)
                 else:
                     saved, skipped = [], {}
@@ -676,20 +648,19 @@ def build_snapshot(con, fresh: set[str]) -> tuple[str, set[str]]:
         out.append(f"\n(Images could not be read this pass: {reader.unavailable})")
 
     # --- campus mail, for the calendar ----------------------------------
-    # The labels the user applies themselves (a Gmail filter does most of it). Message
-    # rows carry label ids; the gmail collector keeps the id -> name map.
+    # The labels the user applies themselves (a server-side filter does most of
+    # it). A message's `labels` are its IMAP keywords and the folders it is in,
+    # by name, so a filter that files into a folder works as well as one that
+    # sets a keyword.
     labels = _event_mail_labels()
-    label_ids = []
-    if labels:
-        marks = ",".join("?" for _ in labels)
-        label_ids = [r[0] for r in con.execute(
-            "SELECT external_id FROM facts WHERE source='gmail' AND kind='label'"
-            f" AND title IN ({marks})", labels)]
+    # A keyword cannot hold a space, so pimwrite.keyword wrote "Campus Events"
+    # as "Campus_Events"; match either spelling.
+    label_ids = list(labels) + [re.sub(r"\s+", "_", label) for label in labels]
     since = con.execute("SELECT MAX(ts) FROM runs WHERE label = ?", (LABEL,)).fetchone()[0]
     mail = []
     if label_ids:
         rows = con.execute("""
-            SELECT * FROM facts WHERE source='gmail' AND kind='message'
+            SELECT * FROM facts WHERE source='mail' AND kind='message'
               AND ts > COALESCE(?, datetime('now', '-3 days'))
             ORDER BY ts DESC LIMIT 60
         """, (since,)).fetchall()
@@ -710,7 +681,7 @@ def build_snapshot(con, fresh: set[str]) -> tuple[str, set[str]]:
             else:
                 out.extend(reader.render(r))
         on_cal = con.execute("""
-            SELECT ts, title FROM facts WHERE source='gcal' AND kind='event'
+            SELECT ts, title FROM facts WHERE source='calendar' AND kind='event'
               AND json_extract(data,'$.calendar') = ?
               AND ts >= date('now') ORDER BY ts LIMIT 400
         """, (_event_calendar(),)).fetchall()
@@ -753,16 +724,16 @@ def _event_calendar() -> str:
 def _write_calendar_events(events: list[dict]) -> int:
     """Put email-derived events on the event calendar, skipping any that a
     live event already covers by title and start."""
-    from herald import calsync, gwrite  # noqa: PLC0415
+    from herald import calsync, pimwrite  # noqa: PLC0415
     cal_name = _event_calendar()
-    cal_id = gwrite.calendar_id(cal_name)
+    cal_id = pimwrite.calendar_id(cal_name)
     if not cal_id:
         print(f"  no calendar named {cal_name!r}; dropping {len(events)} events",
               file=sys.stderr)
         return 0
     tz = config.tz()
     lo = dt.datetime.now(tz) - dt.timedelta(days=1)
-    live = gwrite.calendar_window(cal_id, lo, lo + dt.timedelta(days=120))
+    live = pimwrite.calendar_window(cal_id, lo, lo + dt.timedelta(days=120))
     written = 0
     with db.session() as con:
         shown = calsync.covered_elsewhere(con)
@@ -774,7 +745,7 @@ def _write_calendar_events(events: list[dict]) -> int:
                     raise ValueError("event title is empty")
                 slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]
                 key = f"email:{slug}-{start[:10]}"
-                body = gwrite.build_event(
+                body = pimwrite.build_event(
                     summary=title, start=start, end=end,
                     all_day=all_day, location=ev.get("location") or "",
                     description=(ev.get("description") or "").strip()
@@ -787,14 +758,14 @@ def _write_calendar_events(events: list[dict]) -> int:
             # Already on a calendar the user displays (calendars.already_shown).
             if shown(title, start):
                 continue
-            nt = gwrite.norm_title(title)
-            if any(gwrite.norm_title(e["summary"]) == nt
-                   and gwrite.same_start(e["start"], start) for e in live):
+            nt = pimwrite.norm_title(title)
+            if any(pimwrite.norm_title(e["summary"]) == nt
+                   and pimwrite.same_start(e["start"], start) for e in live):
                 continue
             if any(e["syncKey"] == key for e in live):
                 continue
             try:
-                gwrite.calendar_insert(con, actor=LABEL, cal_id=cal_id,
+                pimwrite.calendar_insert(con, actor=LABEL, cal_id=cal_id,
                                        cal_name=cal_name, body=body)
                 written += 1
                 # Two emails about one event arrive in the same batch often
@@ -893,7 +864,7 @@ def main() -> int:
                        "Bash(herald fact *)", "Bash(herald search *)",
                        "Bash(herald exa *)",
                        "Bash(herald obligation *)", "Bash(herald deadline *)",
-                       f"Bash({config.ROOT / 'skills' / 'google-workspace' / 'scripts' / 'grun'} *)",
+                       "Bash(herald mail list *)", "Bash(herald mail show *)",
                        *amber.CYCLE_TOOLS],
         # The saved pictures live in the ledger's cache, outside the checkout.
         add_dirs=[str(config.RAW / "scout-images")],
@@ -931,7 +902,7 @@ def main() -> int:
                     priority="high", tags="dart")
 
     # Calendar events the session pulled out of campus mail. Python owns the
-    # write, through gwrite, so each one is logged for the digest; the campus
+    # write, through pimwrite, so each one is logged for the digest; the campus
     # calendar sync later adopts any of these that a scraped feed also carries.
     events = (payload.get("calendar_events") or []) if _event_mail_labels() else []
     written = 0

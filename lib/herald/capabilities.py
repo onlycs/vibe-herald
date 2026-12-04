@@ -8,9 +8,9 @@ at things they never asked for.
 
 So a collector declares what it needs:
 
-    NAME = "gcal"
+    NAME = "calendars"
     CADENCE_MINUTES = 30
-    REQUIRES = ("google",)
+    REQUIRES = ("calendar",)
 
 and a capability is available when the user turned it on *and* the credentials
 it names are actually present. Unavailable is not failure: the collector is
@@ -42,7 +42,7 @@ class Capability:
     #: dotted paths into the merged config that must exist and be non-empty
     settings: tuple[str, ...] = ()
     #: files that must exist; "~" is expanded, and a config path in braces is
-    #: substituted, e.g. "{google.credentials_dir}/token.json"
+    #: substituted, e.g. "{browser.profile_dir}/Local State"
     files: tuple[str, ...] = ()
     #: the extension that provides it, or None for the built-ins
     extension: str | None = None
@@ -51,12 +51,28 @@ class Capability:
 
 BUILTIN: tuple[Capability, ...] = (
     Capability(
-        key="google",
-        title="Google account",
-        summary="Mail, calendars, tasks and contacts. The spine of everything "
+        key="mail",
+        title="Mail",
+        summary="Your mailbox over IMAP (Purelymail by default): recent mail, "
+                "and which threads are waiting on you. The spine of everything "
                 "else: without it Herald knows nothing about your days.",
-        files=("{google.credentials_dir}/token.json",),
-        setup_hint="herald setup --step google",
+        secrets=("purelymail.username", "purelymail.password"),
+        setup_hint="herald setup --step mail",
+    ),
+    Capability(
+        key="calendar",
+        title="Calendars and tasks",
+        summary="Your calendars and task lists over CalDAV, on the same account.",
+        secrets=("purelymail.username", "purelymail.password"),
+        setup_hint="herald setup --step mail",
+    ),
+    Capability(
+        key="contacts",
+        title="Contacts",
+        summary="Your address book over CardDAV, so mail is from a person, "
+                "not an address.",
+        secrets=("purelymail.username", "purelymail.password"),
+        setup_hint="herald setup --step mail",
     ),
     Capability(
         key="telegram",
