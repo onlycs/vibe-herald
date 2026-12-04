@@ -45,13 +45,16 @@ class Providers(unittest.TestCase):
     def choose(self, provider, **answers):
         return providers.apply(self.state, {'providers': provider, **answers})
 
-    def test_fresh_install_never_selects_a_provider_for_you(self):
-        self.assertIsNone(config.get('engines.default_engine'))
-        self.assertEqual(providers.status(self.state)[0], 'todo')
-        self.assertEqual(providers.prompt(self.state).fields[0].default, 'Choose providers')
+    def test_fresh_install_uses_the_opencode_server(self):
+        # This fork ships one provider, the in-cluster OpenCode server, and
+        # selects it; upstream's "never select a provider for you" does not
+        # apply when there is only one and it needs no login on this machine.
+        self.assertEqual(config.get('engines.default_engine'), 'opencode')
+        self.assertEqual(config.enabled_engines(), ('opencode',))
+        self.assertEqual(providers.status(self.state)[0], 'done')
+        self.assertEqual(providers.prompt(self.state).fields[0].default, 'OpenCode server')
         self.assertFalse(self.choose('Choose providers').ok)
-        with self.assertRaises(ValueError):
-            think.resolve_engine(None)
+        self.assertEqual(think.resolve_engine(None), 'opencode')
         for provider in config.ENGINE_NAMES:
             self.assertIsNone(config.engine_settings(provider)['model'])
             self.assertIsNone(config.engine_settings(provider)['effort'])
@@ -147,8 +150,9 @@ class Providers(unittest.TestCase):
         self.assertEqual(config.get('engines.claude.model'), 'updated')
 
     def test_terminal_launches_either_cli_with_its_own_settings(self):
-        for provider in config.ENGINE_NAMES:
-            self.choose({'claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
+        # opencode has no terminal CLI here; interactive() says so and returns 1.
+        for provider in [e for e in config.ENGINE_NAMES if e != 'opencode']:
+            self.choose({'opencode':'OpenCode server','claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
             with mock.patch.object(think.subprocess, 'call', return_value=0) as call:
                 self.assertEqual(think.interactive(), 0)
             args = call.call_args.args[0]
@@ -168,7 +172,7 @@ class Providers(unittest.TestCase):
     def test_telegram_catalog_only_asks_enabled_provider(self):
         tg = load(ROOT / 'bin' / 'herald-telegram', 'tg_providers_catalog')
         for provider in config.ENGINE_NAMES:
-            self.choose({'claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
+            self.choose({'opencode':'OpenCode server','claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
             with mock.patch.object(think, 'available_models', return_value=[]) as catalog:
                 rows, errors = tg._model_catalog()
             self.assertEqual(errors, [])
@@ -183,7 +187,7 @@ class Providers(unittest.TestCase):
         working = mock.MagicMock()
         working.__enter__.return_value.elapsed = 0
         for provider in config.ENGINE_NAMES:
-            self.choose({'claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
+            self.choose({'opencode':'OpenCode server','claude':'Claude only','codex':'Codex only','kiro':'Kiro only'}[provider])
             with mock.patch.object(tg.config, 'secret', return_value=42), \
                     mock.patch.object(tg, 'send', return_value=[]), \
                     mock.patch.object(tg, 'delta_for', return_value=''), \
@@ -240,8 +244,7 @@ class Providers(unittest.TestCase):
         # That choice is now stored in the person's config, never shipped.
         config.CONFIG_PATH.unlink()
         config.reload()
-        with self.assertRaises(ValueError):
-            config.default_engine()
+        self.assertEqual(config.default_engine(), 'opencode')
 
 
     def test_upgrade_preserves_choices_and_is_idempotent(self):

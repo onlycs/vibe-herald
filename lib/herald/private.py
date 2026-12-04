@@ -127,11 +127,26 @@ def new_scratch(owner: str = "once") -> pathlib.Path:
     return pathlib.Path(tempfile.mkdtemp(prefix=f"{owner}-", dir=root))
 
 
+def _forget_remote(path: pathlib.Path) -> None:
+    """A private session on the opencode engine keeps its transcript on the
+    OpenCode server, not in the scratch. The scratch lists those sessions;
+    delete them there before the list goes. Imported lazily: the guard imports
+    this module and must stay standard-library only."""
+    if not (path / "opencode-sessions").exists():
+        return
+    try:
+        from . import think  # noqa: PLC0415
+        think.forget_opencode_sessions(path)
+    except Exception:  # noqa: BLE001 -- the local half still goes
+        pass
+
+
 def destroy(scratch) -> None:
     """End a private session: its transcript and attachments are gone."""
     root = _ram_root()
     path = pathlib.Path(scratch)
     if root is not None and path.parent == root:
+        _forget_remote(path)
         shutil.rmtree(path, ignore_errors=True)
 
 
@@ -144,6 +159,7 @@ def sweep(owner: str) -> int:
         return 0
     found = [p for p in root.iterdir() if p.is_dir() and p.name.startswith(f"{owner}-")]
     for p in found:
+        _forget_remote(p)
         shutil.rmtree(p, ignore_errors=True)
     return len(found)
 
