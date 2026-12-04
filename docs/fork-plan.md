@@ -123,3 +123,13 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 ## Needs from Angad
 
 - (filled in as work proceeds)
+
+## PIM: progress (branch wip/pim)
+
+- Done: `pim.py` (IMAP/SMTP), `dav.py` (read-only CalDAV/CardDAV), `ical.py`,
+  `pimwrite.py` (the door), collectors `mail`, `calendars`, `tasks`,
+  `contacts`; red `mail.send` over SMTP + Sent APPEND; policy/guard/check
+  police IMAP/SMTP/DAV; setup step `mail`; `herald mail|task|contact`; Google
+  code, skill, setup and tests removed. Suite and check green.
+- Next: tests with fake IMAP/SMTP/DAV; merge main + umd `TODO(pim-merge)`;
+  docs (architecture, README, skill `mail-calendar`); decisions below.
