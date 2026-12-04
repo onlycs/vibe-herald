@@ -132,17 +132,26 @@ registers its MCP server at its own location on each turn. The OpenCode pod
 must be able to open TCP to `herald:8790`.
 
 **Signal (primary).** signal-cli runs inside this container as the
-supervisor's `signal` job (`signal-cli --config $HERALD_HOME/signal-cli -a
-<account> daemon --http 127.0.0.1:8080`). The bot account (`theangadbot.01`)
+supervisor's `com.herald.signal` job (`herald chat signal-daemon`, which execs
+`signal-cli --data-dir $HERALD_HOME/signal-cli -a <account> daemon --http
+127.0.0.1:8080 --receive-mode on-start --no-receive-stdout`), started before
+the chat bridge (`com.herald.chat`). Both jobs appear only once Signal is
+configured. The bot account (`theangadbot.01`)
 is registered once at deploy time, headless, into the volume:
 
 ```bash
 kubectl -n assistant exec -it deploy/herald -- \
-  signal-cli --config /home/herald/.herald/signal-cli -a <ACI> register --recovery-key ...
+  signal-cli --data-dir /home/herald/.herald/signal-cli -a <ACI> register --recovery-key ...
 ```
 
-Then set `signal.account` and `signal.owner`, and restart the pod (or wait
-for the supervisor to start the job).
+Then set `signal.account` (the same ACI) and `signal.owner` (Angad's ACI or
+phone number; Signal never reports usernames, so a username will not work),
+and restart the pod. `herald chat status` shows what the bridge sees.
+
+Conversations: the direct chat is "General"; `/topic <name>` creates a Signal
+group with just Angad and the bot as another conversation. Approvals and
+questions arrive as cards with a code (`A7`); answer `yes A7`, quote the card,
+or react 👍/👎.
 
 **Matrix (fallback).** Homeserver URL, bot MXID, owner MXID, bot access token.
 Rooms must be unencrypted (E2EE is not implemented).
@@ -151,11 +160,20 @@ Rooms must be unencrypted (E2EE is not implemented).
 `purelymail.password` (an app password). Defaults: IMAP
 `imap.purelymail.com:993`, SMTP `smtp.purelymail.com:465`, DAV discovery from
 `https://purelymail.com` (`/.well-known/caldav`, `/.well-known/carddav`);
-override under `mail.*` and `dav.*`.
+override under `mail.*` and `dav.*` (Purelymail shows the exact per-user URLs
+at purelymail.com/manage/calDavUrl and /manage/cardDavUrl). Purelymail has no
+calendar screen: create calendars with `herald calendar create NAME`. Mark
+which calendars are Angad's own with `calendars.roles` (`mine`), or `herald
+amber` refuses to write to them. `herald setup --step mail` tests all four
+protocols. Leave `purelymail.address` unset unless you want the purelymail
+extension's admin/catch-all features; its mailbox collector would otherwise
+read the same mail the core one does.
 
 **Extensions** (bundled, on by default): canvas needs `canvas.token`; transit
-needs `transit.wmata_api_key`; umd needs `umd.contact_email` and a CalDAV
-calendar named "UMD Campus Events" (`calendars.write.campus_event`).
+needs `transit.wmata_api_key`; umd needs `umd.contact_email`, a CalDAV
+calendar named "UMD Campus Events" (`calendars.write.campus_event`;
+`herald calendar create "UMD Campus Events"`), and the folder campus mail is
+filed into added to `mail.folders`.
 
 ## First start
 
