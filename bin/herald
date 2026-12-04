@@ -48,7 +48,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # in-process. The first in-process import of a venv-only package (the setup
 # wizard's account step) is what finally surfaced it.
 _VENV_PY = ROOT / "venv" / "bin" / "python"
-if _VENV_PY.exists() and pathlib.Path(sys.prefix).resolve() != (ROOT / "venv").resolve():
+# Only when run as a program: a test that loads this file as a module must not
+# have its own process replaced (under another interpreter it silently became
+# `herald <pytest's arguments>` and the run stopped at an argparse error).
+if (__name__ == "__main__" and _VENV_PY.exists()
+        and pathlib.Path(sys.prefix).resolve() != (ROOT / "venv").resolve()):
     _self = str(pathlib.Path(__file__).resolve())
     os.execv(str(_VENV_PY), [str(_VENV_PY), _self, *sys.argv[1:]])
 

@@ -34,7 +34,11 @@ jobs:
         # HERALD_HOME with upstream's engine settings (see that file).
         run: |
           ./venv/bin/pip install --quiet pytest
-          ./venv/bin/python -m pytest -q -p no:cacheprovider tests
+          ./venv/bin/python -m pytest -q -p no:cacheprovider --junitxml=report.xml tests
+      - name: Annotate failed tests
+        # Logs need auth to read; annotations are public.
+        if: failure()
+        run: python3 tools/junit_annotations.py report.xml
 
       - name: Bundled extension tests
         # These ship to everyone, so they are tested whether or not any given
