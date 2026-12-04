@@ -433,7 +433,8 @@ def fulfil_chat(req: dict, raw: str) -> tuple[bool, str]:
     if len(value.encode()) > MAX_VALUE:
         return False, f"That is longer than {MAX_VALUE // 1024} KB."
     if req.get("handler"):
-        env = dict(os.environ, HERALD_SECRET_PATH=req["path"], HERALD_SECRET_REQUEST=req["id"])
+        env = dict(os.environ, HERALD_SECRET_PATH=req["path"], HERALD_SECRET_REQUEST=req["id"],
+                   HERALD_ROOT=str(config.ROOT), HERALD_HOME=str(config.HOME))
         try:
             r = subprocess.run(req["handler"], input=value, text=True, capture_output=True,
                                timeout=HANDLER_TIMEOUT, env=env)

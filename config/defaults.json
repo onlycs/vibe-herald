@@ -249,15 +249,15 @@
     "review_port": 8794
   },
   "bridge": {
-    "_comment": "The browser bridge (bin/herald-bridge, lib/herald/browserbridge.py): port 8791, the one Herald port meant to be published through an ingress. A browser extension posts session cookies to it, and browsers subscribed at /push/ get a Web Push when Herald needs a login. url is its public address (env HERALD_BRIDGE_URL), shown with /pair codes. integrations: per service, the cookie hosts it accepts ({setting} placeholders allowed), the program in an extension's bin/ that checks and keeps them, the page a push opens, and its title.",
+    "_comment": "The browser bridge (bin/herald-bridge, lib/herald/browserbridge.py): port 8791, the one Herald port meant to be published through an ingress. A browser extension posts session cookies to it, and browsers subscribed at /push/ get a Web Push when Herald needs a login. url is its public address (env HERALD_BRIDGE_URL), shown with /pair codes. integrations: per service, the cookie hosts it accepts ({setting} or {setting|fallback} placeholders), the program in an extension's bin/ that checks and keeps them, the page a push opens, and its title.",
     "enabled": true,
     "port": 8791,
     "url": null,
     "integrations": {
       "canvas": {
-        "domains": ["{canvas.base_url}"],
+        "domains": ["{canvas.base_url|https://umd.instructure.com}"],
         "handler": "herald-canvas connect --cookies-json",
-        "login": "{canvas.base_url}/login",
+        "login": "{canvas.base_url|https://umd.instructure.com}/login",
         "title": "Herald needs Canvas"
       }
     },

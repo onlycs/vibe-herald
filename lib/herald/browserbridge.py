@@ -155,8 +155,12 @@ def _audit(kind: str, target: str, summary: str, ref: str | None = None) -> None
 # Integrations
 
 def _expand(value: str) -> str:
-    """`{canvas.base_url}`-style placeholders, filled from config."""
-    return re.sub(r"\{([A-Za-z0-9_.-]+)\}", lambda m: str(config.get(m[1]) or ""), str(value))
+    """`{canvas.base_url}` placeholders filled from config; `{key|fallback}`
+    uses the fallback when the setting is empty."""
+    def fill(m):
+        key, _, fallback = m[1].partition("|")
+        return str(config.get(key) or fallback)
+    return re.sub(r"\{([A-Za-z0-9_.-]+(?:\|[^{}]*)?)\}", fill, str(value))
 
 
 def _host(value: str) -> str:
@@ -398,7 +402,8 @@ def deliver(device: str, integration: str, body: dict) -> tuple[int, dict]:
     try:
         r = subprocess.run(_handler(spec), input=json.dumps(cookies), text=True,
                            capture_output=True, timeout=60,
-                           env=dict(os.environ, HERALD_BRIDGE_DEVICE=device))
+                           env=dict(os.environ, HERALD_BRIDGE_DEVICE=device,
+                                    HERALD_ROOT=str(config.ROOT), HERALD_HOME=str(config.HOME)))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return 500, {"error": f"handler failed ({type(exc).__name__})"}
     line = next((ln.strip() for ln in (r.stdout or r.stderr or "").splitlines() if ln.strip()), "")
