@@ -420,6 +420,88 @@ class EncryptedChatTests(unittest.TestCase):
         owner_dev = bot.client.device_store[OWNER][self.owner.device_id]
         self.assertTrue(owner_dev.verified)
 
+    def test_in_room_emoji_verification_like_element(self):
+        """Element verifies another user in their DM: every step is an
+        encrypted room event relating to the request."""
+        from nio import ToDeviceEvent
+        from nio.crypto import Sas
+        bot, room = self.start_bot_room()
+        bot_device = bot.client.device_id
+        o = self.owner
+
+        async def owner_room_send(etype, content):
+            await o.sync(timeout=100)
+            if o.should_query_keys:
+                await o.keys_query()
+            for dev in o.device_store.active_user_devices(BOT):
+                o.verify_device(dev)
+            return await o.room_send(room, etype, content, ignore_unverified_devices=True)
+
+        def to_room(content, req):
+            c = {k: v for k, v in content.items() if k != "transaction_id"}
+            c["m.relates_to"] = {"rel_type": "m.reference", "event_id": req}
+            return c
+
+        def owner_events(kind):
+            resp = self.owner_loop.run(o.sync(timeout=100, full_state=True, since=None))
+            out = []
+            for ev in resp.rooms.join[room].timeline.events:
+                src = getattr(ev, "source", {}) or {}
+                if src.get("type") == kind and src.get("sender") == BOT:
+                    out.append(src)
+            return out
+
+        req = self.owner_loop.run(owner_room_send("m.room.message", {
+            "msgtype": "m.key.verification.request", "body": "verify", "to": BOT,
+            "from_device": o.device_id, "methods": ["m.sas.v1"]})).event_id
+        self.receive_until(bot, lambda ev: False, timeout=2)
+        self.assertTrue(owner_events("m.key.verification.ready"))
+        bot_olm_device = o.device_store[BOT][bot_device]
+        sas = Sas(OWNER, o.device_id, o.olm.account.identity_keys["ed25519"], bot_olm_device, req)
+        start = to_room(sas.start_verification().content, req)
+        # nio's own Sas checks the commitment against its to-device start
+        # content; Element (and the bot) use the content as sent in the room.
+        from hashlib import sha256
+        from nio import Api
+        sas._check_commitment = lambda key: sas.commitment == sha256(
+            key.encode() + Api.to_canonical_json(start).encode()).hexdigest()
+        self.owner_loop.run(owner_room_send("m.key.verification.start", start))
+        self.receive_until(bot, lambda ev: False, timeout=2)
+        accept = owner_events("m.key.verification.accept")[-1]
+        sas.receive_accept_event(ToDeviceEvent.parse_event({
+            "type": "m.key.verification.accept", "sender": BOT,
+            "content": {**accept["content"], "transaction_id": req}}))
+        self.owner_loop.run(owner_room_send("m.key.verification.key", to_room(sas.share_key().content, req)))
+        self.receive_until(bot, lambda ev: False, timeout=2)
+        key = owner_events("m.key.verification.key")[-1]
+        sas.receive_key_event(ToDeviceEvent.parse_event({
+            "type": "m.key.verification.key", "sender": BOT,
+            "content": {**key["content"], "transaction_id": req}}))
+        prompt = next(f for f in self.flags if "emoji match" in f)
+        for emoji, name in sas.get_emoji():
+            self.assertIn(f"{emoji} {name}", prompt)
+        sas.accept_sas()
+        self.owner_loop.run(owner_room_send("m.key.verification.mac", to_room(sas.get_mac().content, req)))
+        self.assertIn("Confirmed", bot.answer_verification(True))
+        self.receive_until(bot, lambda ev: False, timeout=2)
+        mac = owner_events("m.key.verification.mac")[-1]
+        sas.receive_mac_event(ToDeviceEvent.parse_event({
+            "type": "m.key.verification.mac", "sender": BOT,
+            "content": {**mac["content"], "transaction_id": req}}))
+        self.assertTrue(sas.verified)
+        for _ in range(25):
+            done = owner_events("m.key.verification.done")
+            if done:
+                break
+            time.sleep(0.2)
+        self.assertTrue(done)
+        master = mc.key_of(self.hs.cross[BOT]["master"])
+        self.assertIn(f"ed25519:{master}", mac["content"]["mac"])
+        self.assertTrue(bot.client.device_store[OWNER][o.device_id].verified)
+        # None of it travelled in plaintext.
+        steps = [e for _, r, e in self.hs.stream if r == room and e["type"].startswith("m.key.verification")]
+        self.assertEqual(steps, [])
+
     def test_a_verification_request_gets_ready(self):
         bot, room = self.start_bot_room()
         from nio.event_builders import ToDeviceMessage

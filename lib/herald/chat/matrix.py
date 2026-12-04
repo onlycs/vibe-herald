@@ -656,8 +656,14 @@ class MatrixTransport(Transport):
     async def _finish_sas(self, sas, their_macs: dict) -> None:
         from nio.event_builders import ToDeviceMessage  # noqa: PLC0415
         c = self.client
-        await c.to_device(ToDeviceMessage("m.key.verification.done", sas.other_olm_device.user_id,
-                                          sas.other_olm_device.id, {"transaction_id": sas.transaction_id}))
+        room_id = (self._sas.get(sas.transaction_id) or {}).get("room")
+        if room_id:
+            await self._encrypted_put(room_id, "m.key.verification.done", {"m.relates_to": {
+                "rel_type": "m.reference", "event_id": sas.transaction_id}}, uuid.uuid4().hex)
+        else:
+            await c.to_device(ToDeviceMessage("m.key.verification.done", sas.other_olm_device.user_id,
+                                              sas.other_olm_device.id,
+                                              {"transaction_id": sas.transaction_id}))
         self._sas.pop(sas.transaction_id, None)
         # Their MAC over their master key, checked here (nio checks only the
         # device): a verified master key settles an identity change.
@@ -688,12 +694,28 @@ class MatrixTransport(Transport):
             self._sas.pop(tx, None)
             return "That verification was cancelled."
 
+        room_id = self._sas[tx].get("room")
+
         async def go():
             if not yes:
-                await c.cancel_key_verification(tx, reject=True)
+                if room_id:
+                    sas.reject_sas()
+                    msg = sas.get_cancellation()
+                    await self._encrypted_put(room_id, msg.type, {
+                        **{k: v for k, v in msg.content.items() if k != "transaction_id"},
+                        "m.relates_to": {"rel_type": "m.reference", "event_id": tx}}, uuid.uuid4().hex)
+                    self._sas.pop(tx, None)
+                else:
+                    await c.cancel_key_verification(tx, reject=True)
                 return "Verification cancelled: the emoji did not match."
             sas.accept_sas()
-            await c.to_device(self._mac_with_master(sas))
+            mac = self._mac_with_master(sas)
+            if room_id:
+                await self._encrypted_put(room_id, mac.type, {
+                    **{k: v for k, v in mac.content.items() if k != "transaction_id"},
+                    "m.relates_to": {"rel_type": "m.reference", "event_id": tx}}, uuid.uuid4().hex)
+            else:
+                await c.to_device(mac)
             self._sas[tx]["state"] = "confirmed"
             if sas.verified:
                 await self._finish_sas(sas, {})
@@ -822,7 +844,100 @@ class MatrixTransport(Transport):
                        "device it does not trust. Verify that device from your other session (or "
                        "verify Herald with emoji), then send it again.")
             return None
+        content = src.get("content") or {}
+        if etype == "m.room.message" and content.get("msgtype") == "m.key.verification.request":
+            if src.get("sender") == self.owner() and content.get("to") in (None, self.me()):
+                self._inroom_request(room_id, src)
+            return None
+        if (etype or "").startswith("m.key.verification."):
+            if src.get("sender") == self.owner():
+                self._inroom_event(room_id, src)
+            return None
         return self.parse(room_id, src)
+
+    # -- emoji verification inside a room ------------------------------------
+    #
+    # Element verifies another *user* (the bot) in their shared room: the
+    # request is an m.room.message with msgtype m.key.verification.request and
+    # every later step is an (encrypted) room event that points back at it with
+    # an m.reference relation. The protocol is the same SAS as over to-device,
+    # with the request's event id as the transaction id, so nio's Sas does the
+    # cryptography; only the transport differs.
+
+    def _fire(self, coro) -> None:
+        """Run `coro` on the Matrix loop without waiting (callable from the
+        loop itself, where waiting would deadlock)."""
+        fut = asyncio.run_coroutine_threadsafe(coro, self._lp.loop)
+        fut.add_done_callback(lambda f: f.exception() and print(
+            f"matrix: verification step failed ({type(f.exception()).__name__}: {f.exception()})",
+            file=sys.stderr, flush=True))
+
+    def _inroom_send(self, room_id: str, request_id: str, event_type: str, content: dict) -> None:
+        content = {k: v for k, v in content.items() if k != "transaction_id"}
+        content["m.relates_to"] = {"rel_type": "m.reference", "event_id": request_id}
+        self._fire(self._encrypted_put(room_id, event_type, content, uuid.uuid4().hex))
+
+    def _flush_inroom(self, request_id: str) -> None:
+        """Take nio's queued verification messages for this request off the
+        to-device queue and send them into the room instead."""
+        info = self._sas.get(request_id) or {}
+        room_id = info.get("room")
+        if not room_id:
+            return
+        olm = self.client.olm
+        mine = [m for m in olm.outgoing_to_device_messages
+                if (m.content or {}).get("transaction_id") == request_id]
+        for m in mine:
+            olm.outgoing_to_device_messages.remove(m)
+            self._inroom_send(room_id, request_id, m.type, m.content)
+
+    def _inroom_request(self, room_id: str, src: dict) -> None:
+        content = src.get("content") or {}
+        if "m.sas.v1" not in (content.get("methods") or []):
+            return
+        request_id = src.get("event_id")
+        self._sas[request_id] = {"room": room_id, "device": content.get("from_device"), "state": "ready"}
+        self._inroom_send(room_id, request_id, "m.key.verification.ready",
+                          {"from_device": self.client.device_id, "methods": ["m.sas.v1"]})
+
+    def _inroom_event(self, room_id: str, src: dict) -> None:
+        from nio import (KeyVerificationKey, KeyVerificationMac,  # noqa: PLC0415
+                         KeyVerificationStart, ToDeviceEvent)
+        content = src.get("content") or {}
+        request_id = ((content.get("m.relates_to") or {}).get("event_id"))
+        etype = src.get("type")
+        if not request_id or request_id not in self._sas:
+            return
+        if etype in ("m.key.verification.ready", "m.key.verification.done"):
+            return
+        c, info = self.client, self._sas[request_id]
+        if etype == "m.key.verification.start" and "from_device" in content:
+            info["device"] = content["from_device"]
+        ev = ToDeviceEvent.parse_event({"type": etype, "sender": src.get("sender"),
+                                        "content": {**content, "transaction_id": request_id}})
+        if ev is None or not hasattr(ev, "transaction_id"):
+            return
+        # The start commitment is over the content as it was sent.
+        ev.source = {"type": etype, "sender": src.get("sender"), "content": content}
+        if isinstance(ev, KeyVerificationStart) and not ev.from_device:
+            ev.from_device = info.get("device")
+        c.olm.handle_key_verification(ev)
+        sas = c.key_verifications.get(request_id)
+        if isinstance(ev, KeyVerificationStart) and sas and not sas.canceled:
+            info["state"] = "started"
+            self._inroom_send(room_id, request_id, "m.key.verification.accept",
+                              sas.accept_verification().content)
+        self._flush_inroom(request_id)
+        if isinstance(ev, KeyVerificationKey) and sas and getattr(sas, "their_sas_key", None) \
+                and info.get("state") != "shown":
+            info["state"] = "shown"
+            emoji = "  ".join(f"{e} {name}" for e, name in sas.get_emoji())
+            self._flag(f"sas:{request_id}",
+                       f"Element wants to verify Herald on Matrix. Do these emoji match what "
+                       f"Element shows?\n\n{emoji}\n\nSend `/matrix yes` if they match, "
+                       f"`/matrix no` if not.", every=True)
+        if isinstance(ev, KeyVerificationMac) and sas and sas.verified:
+            self._fire(self._finish_sas(sas, ev.mac))
 
     async def _housekeep(self, resp) -> list[Event]:
         """After each sync: keys, trust, verification, retried decryptions."""
