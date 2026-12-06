@@ -25,12 +25,18 @@ class FakeTransport(Transport):
         self.can_edit = can_edit
         self.edit_interval = 0.0
         self.typing_ttl = 0.0
+        # Signal: one reaction per sender, removed by emoji. Matrix: each
+        # reaction is an event, removed by redacting it (delete).
+        self.replaces_reactions = name == "signal"
         self._home = home
         self.sent: list[tuple[str, str, str]] = []
         self.edits: list[tuple[str, str, str]] = []
         self.files: list[tuple[str, str, str | None]] = []
         self.reactions: list[tuple[str, str, str]] = []
         self.deleted: list[tuple[str, str]] = []
+        self.unreacted: list[tuple[str, str, str]] = []           # removed by emoji (Signal)
+        self.reaction_ids: dict[str, tuple[str, str, str]] = {}  # reaction event id -> what
+        self.reaction_log: list[tuple] = []
         self.reply_to: dict[str, str | None] = {}       # sent message id -> what it replied to
         self.typing_calls: list[tuple[str, bool]] = []
         self.created: list[str] = []
@@ -77,6 +83,7 @@ class FakeTransport(Transport):
 
     def delete(self, conversation, message_id):
         self.deleted.append((conversation, message_id))
+        self.reaction_log.append(("redact", conversation, None, None, message_id))
         return Sent(ok=True)
 
     def send_file(self, conversation, path, *, caption=None):
@@ -88,8 +95,38 @@ class FakeTransport(Transport):
         return Sent(ok=True, message_ids=[mid])
 
     def react(self, conversation, message_id, emoji, *, author=None, remove=False):
+        if remove:
+            self.unreacted.append((conversation, message_id, emoji))
+            self.reaction_log.append(("remove", conversation, message_id, emoji, None))
+            return Sent(ok=True)
         self.reactions.append((conversation, message_id, emoji))
-        return Sent(ok=True)
+        rid = f"r{next(_ids)}"
+        self.reaction_ids[rid] = (conversation, message_id, emoji)
+        self.reaction_log.append(("react", conversation, message_id, emoji, rid))
+        return Sent(ok=True, message_ids=[rid])
+
+    def unreact(self, conversation, message_id, emoji, *, author=None, reaction_id=None):
+        if self.replaces_reactions:
+            return self.react(conversation, message_id, emoji, author=author, remove=True)
+        return super().unreact(conversation, message_id, emoji, author=author, reaction_id=reaction_id)
+
+    def shown(self, conversation, message_id):
+        """Herald's reactions on a message as the owner sees them now, from
+        the ordered log of reacts, removals and redactions."""
+        now: dict[str, str] = {}                   # reaction id or emoji -> emoji
+        for op, conv, mid, emoji, rid in self.reaction_log:
+            if op == "redact":
+                now.pop(rid, None)
+                continue
+            if (conv, mid) != (conversation, message_id):
+                continue
+            if op == "remove":
+                now = {k: v for k, v in now.items() if v != emoji}
+            elif self.replaces_reactions:
+                now = {emoji: emoji}
+            else:
+                now[rid] = emoji
+        return sorted(now.values())
 
     def typing(self, conversation, on=True):
         self.typing_calls.append((conversation, on))

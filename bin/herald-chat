@@ -405,6 +405,9 @@ def _acquire_slot(req: Request | None) -> str:
             req.show(THINK)
             return "bypass"
         if _model_slots.acquire(timeout=0.5):
+            if req and req.steered_into is not None:
+                _model_slots.release()      # ‼️ folded it in while this waited
+                return "steered"
             if req:
                 req.show(THINK)
             return "slot"
@@ -2553,14 +2556,19 @@ def _dispatch(update: dict, state: dict) -> None:
             finally:
                 _request_for(event).clear()
         else:
-            with _lock_for(key):
-                try:
-                    handle(update, state)
-                except Exception as e:  # noqa: BLE001
-                    print(f"handler error: {type(e).__name__}: {e}", file=sys.stderr)
-                    _failed_turn(key, e)
-                finally:
-                    _request_for(event).clear()
+            lock = _lock_for(key)
+            if not lock.acquire(blocking=False):
+                if not command_word(event.text or ""):
+                    _request_for(event).show(WAIT)      # behind this topic's current turn
+                lock.acquire()
+            try:
+                handle(update, state)
+            except Exception as e:  # noqa: BLE001
+                print(f"handler error: {type(e).__name__}: {e}", file=sys.stderr)
+                _failed_turn(key, e)
+            finally:
+                lock.release()
+                _request_for(event).clear()
     finally:
         turns.acknowledge(update)
         _checkpoint(state)
