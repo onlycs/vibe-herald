@@ -391,10 +391,15 @@ def mcp_jobs() -> dict[str, dict]:
     """Herald's MCP server, which is how OpenCode sessions reach this
     machine's files and shell. Run whenever the opencode engine is enabled;
     it refuses to start without a token (setup/container_defaults.py makes one)."""
+    import os  # noqa: PLC0415
     try:
         if "opencode" not in config.enabled_engines():
             return {}
     except ValueError:
+        return {}
+    # Run elsewhere (a sidecar container that never gets the OpenCode
+    # password): HERALD_MCP_SUPERVISE=0 or mcp.supervise false.
+    if os.environ.get("HERALD_MCP_SUPERVISE") == "0" or config.get("mcp.supervise") is False:
         return {}
     label = f"{LABEL_PREFIX}.mcp"
     return {label: _plist(label, [config.python(), str(config.ROOT / "bin" / "herald-mcp")],

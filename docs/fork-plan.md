@@ -521,6 +521,20 @@ MM5. **Gmail and From.** Gmail rewrites From to the login unless it is a
      `send_as_verified` overrides the detection.
 MM6. **Calendar and contacts for the UMD account: out of scope** (mail only).
 
+### Security: engine credentials out of the shell (wip/scrub-env)
+
+S1. herald-mcp re-execs with `config.tool_env()` (allowlist; drops
+    `OPENCODE_SERVER_PASSWORD`, MCP and Matrix tokens and anything named
+    `*_PASSWORD/_TOKEN/_SECRET/_KEY/...`; keeps only its own listening tokens);
+    tool subprocesses get the allowlist only.
+S2. `secrets` guard rule always (not removable by settings) covers
+    `/proc/*/environ`, `/etc/herald-secrets`, the overlay file, and
+    `$HERALD_HOME/secrets.json`; recursive greps over a parent and commands
+    naming the OpenCode password / MCP tokens are blocked; grep/glob tools skip
+    secret paths.
+S3. Same-uid limit documented; hard boundary = herald-mcp as a sidecar
+    container without the password (`HERALD_MCP_SUPERVISE=0` in the main one).
+
 ## Needs from Angad
 
 - UMD Gmail (done on the deployment): config `mail.accounts` with
