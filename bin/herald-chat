@@ -1290,6 +1290,7 @@ def handle(update: dict, state: dict) -> None:
             with _lock_for(key):
                 return handle(update, state)
         side["session"] = fork
+        side.setdefault("parent", real_ts.get("session_id"))
         ts["session_id"] = fork
         reason = None
     elif pv is not None:
@@ -1375,6 +1376,7 @@ def handle(update: dict, state: dict) -> None:
                     effort=effort if effort is not None else config.get(f"engines.{engine}.effort"))
         if side:
             snap["side"] = True
+            snap["parent"] = side.get("parent")
         snap.update(extra)
         return snap
 
@@ -1508,7 +1510,7 @@ def handle(update: dict, state: dict) -> None:
             _checkpoint(state)
         if pv is None:
             _remember_turn(key, result.session_id or resume, ts, posted, turns_=ts.get("turns", 0))
-        if side and result.ok:
+        if side and result.ok and real_ts.get("session_id") == side.get("parent"):
             # Fold back: the topic's next main turn hears what was answered here,
             # and a reply to this answer resumes the fork (chat_messages).
             notes = real_ts.setdefault("side_notes", [])
@@ -2698,7 +2700,7 @@ def _recover_turns(state: dict) -> list[threading.Thread]:
                 if snap.get("side") and current["session_id"]:
                     # A parallel turn resumes its own fork, never the topic's session.
                     update["_side"] = {"cancel": f"{key}#side-{next(_side_counter)}",
-                                       "session": current["session_id"]}
+                                       "session": current["session_id"], "parent": snap.get("parent")}
                 handle(update, state)
         except Exception as exc:  # noqa: BLE001
             print(f"recovery failed ({type(exc).__name__}: {exc}) [{key}]", file=sys.stderr)

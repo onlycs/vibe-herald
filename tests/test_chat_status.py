@@ -226,6 +226,17 @@ class Parallel(StatusCase):
         self.assertIn("what's the weather?", self.calls[-1]["prompt"])
         self.assertNotIn("side_notes", self.state["threads"][DM])
 
+    def test_a_side_answer_after_new_is_not_folded_into_the_new_conversation(self):
+        self.block = True
+        self.start("first")
+        until(lambda: len(self.calls) == 1, what="the main turn")
+        b = self.start("second")
+        until(lambda: len(self.calls) == 2, what="the side turn")
+        self.state["threads"][DM]["session_id"] = "sess-after-new"     # what /new leaves
+        self.gates[1].set()
+        until(lambda: self.reply_of(b) and self.shown(b) == [], what="the side turn's end")
+        self.assertNotIn("side_notes", self.state["threads"][DM])
+
     def test_quoting_the_running_request_steers_it(self):
         self.block = True
         a = self.start("draft the report")
