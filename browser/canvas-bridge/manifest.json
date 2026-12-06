@@ -1,12 +1,13 @@
 {
   "manifest_version": 2,
   "name": "Herald Canvas Bridge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Hands your Canvas (ELMS) browser session to your own Herald server whenever it changes, so Herald can read Canvas without an API token.",
   "homepage_url": "https://github.com/onlycs/vibe-herald/tree/main/browser/canvas-bridge",
   "browser_specific_settings": {
     "gecko": {
       "id": "canvas-bridge@vibe-herald.onlycs",
+      "update_url": "https://github.com/onlycs/vibe-herald/releases/latest/download/updates.json",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": [

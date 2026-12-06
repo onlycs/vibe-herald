@@ -37,3 +37,7 @@ secrets/
 # Each project is its own repository.
 projects/*/
 !projects/README.md
+
+# tools/ext_release.py stage / web-ext build output
+/build/
+/dist/

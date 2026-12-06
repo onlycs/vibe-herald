@@ -398,6 +398,23 @@ C3. **The canvas-bridge extension** (`browser/canvas-bridge/`, MV2 with a
     (with `firstPartyDomain: null` and `partitionKey: {}` for LibreWolf's FPI
     and dFPI), never opens a tab, sends nothing until paired. Herald keeps any
     fresh verified cookie, asked for or not.
+C3a. **Distribution: unsigned, from GitHub releases, never AMO** (Angad: no
+    listing and no AMO signing). Zen (built with MOZ_REQUIRE_SIGNING off) and
+    LibreWolf install it with `xpinstall.signatures.required=false`, which
+    must stay false. CI on main: version `1.0.<commit count of main>`
+    (tools/ext_release.py), web-ext lint `--self-hosted` + build, release
+    `canvas-bridge-v<version>` marked latest with the versioned .xpi,
+    `canvas-bridge.xpi` and `updates.json` (update_link = versioned URL, plus
+    update_hash sha256). `update_url` =
+    `https://github.com/onlycs/vibe-herald/releases/latest/download/updates.json`
+    directly, not a Herald mirror: Firefox's AddonUpdateChecker fetches it
+    with a ServiceRequest (XHR, follows redirects) whose BadCertHandler allows
+    redirects and, where `extensions.update.requireBuiltInCerts` is true (the
+    default without MOZ_REQUIRE_SIGNING), only requires built-in roots, which
+    github.com and release-assets.githubusercontent.com have; the .xpi
+    download (XPIInstall DownloadAddonInstall) handles redirects the same way.
+    Consequences: these must stay the repo's only releases, and the gecko id
+    never changes. Permission-widening updates prompt the owner (deliberate).
 C4. **Login pings are Web Push, from a page, not the extension.** Firefox
     ships `extensions.serviceWorkerRegister.allowed=false` and
     `extensions.backgroundServiceWorker.enabled=false`, so an extension cannot
@@ -652,11 +669,9 @@ R6. Recovery. Side turns are journaled like any turn (`turns.begin`), with
   notifications (LibreWolf: `dom.push.enabled` and
   `dom.push.connection.enabled` true first). Without the extension, paste the
   `canvas_session` cookie when Herald asks in chat.
-- An **AMO API key** (addons.mozilla.org > Developer Hub > Manage API Keys)
-  as repository secrets `AMO_JWT_ISSUER` and `AMO_JWT_SECRET`, so CI signs the
-  extension (unlisted) and attaches the .xpi to a `canvas-bridge-v*` release.
-  Zen needs a signed build; LibreWolf can use the unsigned artifact with
-  `xpinstall.signatures.required=false`.
+- In Zen and LibreWolf, `xpinstall.signatures.required` = `false` in
+  `about:config` (and kept false), then install `canvas-bridge.xpi` from the
+  latest GitHub release.
 - WMATA API key (developer.wmata.com, Default Tier) -> secret
   `transit.wmata_api_key`.
 - `umd.contact_email` (UMD address for the scrapers' User-Agent) and
