@@ -57,11 +57,14 @@ Add-on* in any Firefox (gone at restart).
 
 ### Fallback: the unsigned build
 
-Only for when signing failed. CI then publishes a pre-release named
-"Canvas Bridge <version> (UNSIGNED: signing failed)", tag
+Only for when there is no signed build: signing failed, or Mozilla has not
+approved the version yet (a new add-on's first versions can wait for a human
+reviewer). CI then publishes a pre-release named "Canvas Bridge <version>
+(UNSIGNED: signing failed)" or "(UNSIGNED: awaiting Mozilla's approval)", tag
 `canvas-bridge-v<version>-unsigned`, with `canvas-bridge-<version>-unsigned.xpi`
 (every run's unsigned build is also a workflow artifact). It never becomes the
-latest release, so installed copies are not updated to it.
+latest release, so installed copies are not updated to it, and it is deleted
+once a signed release of that version or a later one exists.
 
 To install it, the browser must accept unsigned add-ons: in `about:config` set
 `xpinstall.signatures.required` to `false`.
@@ -89,13 +92,26 @@ next signed release by itself; after that the pref can go back to `true`.
    every submission, re-runs included, gets a new, higher one.
 2. web-ext lint (`--self-hosted`), the unit tests, web-ext build.
 3. `web-ext sign --channel=unlisted` with the AMO API key (repository
-   secrets `AMO_JWT_ISSUER`, `AMO_JWT_SECRET`), waiting up to 30 minutes for
+   secrets `AMO_JWT_ISSUER`, `AMO_JWT_SECRET`), waiting up to 15 minutes for
    the signature. Never `--channel=listed`.
-4. Release `canvas-bridge-v<version>`, marked latest, with
+4. Signed in time: release `canvas-bridge-v<version>`, marked latest, with
    `canvas-bridge-<version>.xpi`, `canvas-bridge.xpi` (same file, stable
    name) and `updates.json` (Firefox's update manifest, `update_link` = that
-   release's versioned .xpi). If signing failed, the unsigned pre-release
-   above instead, and the run fails.
+   release's versioned .xpi, plus its SHA-256).
+   - Still awaiting approval: the unsigned pre-release above, and the run
+     passes. The workflow's `collect` job (every 30 minutes, and on manual
+     runs) asks AMO about each pending version (`GET
+     /api/v5/addons/addon/<id>/versions/v<version>/`); once it is approved
+     it downloads the signed file, checks it (Mozilla signature, version, id,
+     update_url) and publishes the signed release as in 4. A rejection
+     renames the pre-release "(UNSIGNED: rejected by Mozilla)".
+   - Signing failed: the unsigned pre-release, and the run fails, with AMO's
+     answer as an error annotation.
+
+The collect job also keeps "latest" on the highest signed release. GitHub
+pauses scheduled workflows in a repository with no activity for 60 days; a
+manual run of the workflow (Actions > canvas-bridge > Run workflow) collects
+too.
 
 The `version` in `manifest.json` in the repository is a placeholder. Rules
 that keep updates working:

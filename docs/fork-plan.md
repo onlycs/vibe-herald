@@ -408,9 +408,18 @@ C3a. **Distribution: signed unlisted, from GitHub releases** (Angad). CI
     with every run including re-runs (it supersedes the first, unsigned
     `1.0.369`). On main: release `canvas-bridge-v<version>` marked latest with
     the signed versioned .xpi, `canvas-bridge.xpi` and `updates.json`
-    (update_link = versioned URL, update_hash sha256). If signing fails: the
-    unsigned build as pre-release `canvas-bridge-v<version>-unsigned`, never
-    latest, and the run fails; that fallback needs the pref false.
+    (update_link = versioned URL, update_hash sha256). The push run waits 15
+    min for approval. The first real submissions (1.371.3, 1.372.4) were
+    accepted and validated but not approved within 30 min (a new unlisted
+    add-on can wait for a human), so a pending version is published as an
+    unsigned pre-release `canvas-bridge-v<version>-unsigned` ("awaiting
+    Mozilla's approval", run green) and the scheduled `collect` job (every 30
+    min; `tools/ext_release.py collect`, stdlib HS256 JWT like web-ext's)
+    polls AMO's version detail and publishes the signed file when
+    `file.status` is `public`, deleting the unsigned releases it supersedes
+    (and the first-scheme 1.0.N ones) and re-marking the highest signed release
+    latest. Signing failure: the same pre-release "signing failed", run red.
+    Pre-releases are never latest; the unsigned fallback needs the pref false.
     `update_url` =
     `https://github.com/onlycs/vibe-herald/releases/latest/download/updates.json`
     directly, not a Herald mirror: Firefox's AddonUpdateChecker fetches it
