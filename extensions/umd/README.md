@@ -90,6 +90,16 @@ mail-role source (the IMAP collector). Packages: `beautifulsoup4`, `lxml`,
 `python collectors/campus_calendar.py --dry-run` (or `--audit`) shows the
 calendar plan and writes nothing.
 
+**Changing the criteria re-judges everything upcoming.** Each verdict records
+a hash of the criteria text it was judged by (`umd.review_criteria`, or the
+preferences section when there is one), and the next review judges again
+every upcoming event whose verdict was made by other criteria. Until then the
+calendar keeps the verdicts it has. The calendar pass the review runs may then
+remove the usual 60 events plus as many as the review newly dropped from the
+calendar, and still refuses anything beyond that. To clear a backlog by hand:
+`herald collect campus_calendar --max-purges N` (the flag needs a named
+collector).
+
 ## Changes from upstream
 
 - **No Google.** Every mail read and every calendar write is in one file,
