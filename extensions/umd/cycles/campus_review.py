@@ -27,7 +27,10 @@ it, or why there are none. Those events become listings and are judged with
 the rest of their day, so nothing from mail reaches the calendar unjudged.
 
 Understand once: an event with a current verdict (`lib/umd_review.py`) is not
-shown again unless its listing changes. A run with nothing new makes no model
+shown again unless its listing or the criteria change. A criteria edit
+re-judges every upcoming event, and the calendar pass this cycle runs gets a
+purge allowance the size of what was newly dropped, so the backlog clears in
+that pass instead of tripping the purge limit. A run with nothing new makes no model
 call. Days are batched up to a few hundred listings per session, because every
 session reloads the project instructions before it reads a single event.
 
@@ -302,8 +305,9 @@ def _host(desc: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def gather(con, live: list[dict]) -> tuple[list[dict], set[str]]:
-    """Listings that need a verdict, and the keys of every current fact."""
+def gather(con, live: list[dict], criteria: str | None = None) -> tuple[list[dict], set[str]]:
+    """Listings that need a verdict (none current by these criteria, a
+    criteria_hash), and the keys of every current fact."""
     have = umd_review.verdicts(con)
     today = dt.datetime.now(config.tz()).date().isoformat()
     todo, facts = [], set()
@@ -314,7 +318,7 @@ def gather(con, live: list[dict]) -> tuple[list[dict], set[str]]:
         facts.add(r["external_id"])
         d = json.loads(r["data"] or "{}")
         h = umd_review.content_hash(r["title"], r["ts"], d, r["body"])
-        if not umd_review.current(have.get(r["external_id"]), h):
+        if not umd_review.current(have.get(r["external_id"]), h, criteria):
             todo.append({"key": r["external_id"], "ts": r["ts"], "title": r["title"],
                          "body": r["body"], "data": d, "hash": h})
     for e in live:
@@ -324,7 +328,7 @@ def gather(con, live: list[dict]) -> tuple[list[dict], set[str]]:
         d = {"location": e.get("location"), "end": e.get("end"), "host": "",
              "all_day": len(e.get("start") or "") == 10}
         h = umd_review.content_hash(e["summary"], e["start"], d, e.get("description"))
-        if not umd_review.current(have.get(k), h):
+        if not umd_review.current(have.get(k), h, criteria):
             todo.append({"key": k, "ts": e["start"], "title": e["summary"],
                          "body": e.get("description"), "data": d, "hash": h})
     return todo, facts
@@ -405,7 +409,9 @@ def resolve(raw: dict, new_ids: dict, ctx_ids: dict, facts: set[str]) -> list[tu
 
 
 def review(con, days: list[str], todo: list[dict], live: list[dict], facts: set[str],
-           rules: str, model: str | None) -> int:
+           rules: str, model: str | None) -> tuple[int, int]:
+    """Judge these days. Returns (listings judged, events on the calendar
+    whose verdict newly turned to drop, which the calendar pass will remove)."""
     have = umd_review.verdicts(con)
     pend = [e for e in todo if (e["ts"] or "")[:10] in days]
     pend_keys = {e["key"] for e in pend}
@@ -445,15 +451,19 @@ def review(con, days: list[str], todo: list[dict], live: list[dict], facts: set[
             raw[v["id"]] = v
     now = dt.datetime.now(config.tz()).isoformat(timespec="seconds")
     used = result.model or model
+    by = umd_review.criteria_hash(rules)
 
+    on_calendar = {e.get("syncKey") for e in live if e.get("syncKey")}
+    dropped = 0
     for key, ts, title, keep, dup, reason, h in resolve(raw, new_ids, ctx_ids, facts):
+        dropped += key in on_calendar and umd_review.newly_dropped(have.get(key), keep)
         db.put_fact(con, umd_review.SOURCE, umd_review.KIND, external_id=key, ts=ts,
                     title=title,
                     data={"keep": keep, "duplicate_of": dup, "reason": reason[:200],
-                          "hash": h, "v": umd_review.VERSION, "model": used,
-                          "reviewed_at": now})
+                          "hash": h, "v": umd_review.VERSION, "criteria": by,
+                          "model": used, "reviewed_at": now})
     con.commit()
-    return len(raw)
+    return len(raw), dropped
 
 
 def main() -> int:
@@ -487,7 +497,11 @@ def main() -> int:
 
     live = (umd_pim.calendar_window(cal_id, lo, lo + dt.timedelta(days=WINDOW_DAYS))
             if cal_id else [])
-    todo, facts = gather(con, live)
+    try:
+        rules = criteria()
+    except RuntimeError:
+        rules = None          # raised again below if anything needs judging
+    todo, facts = gather(con, live, umd_review.criteria_hash(rules) if rules else None)
     plan = batches(todo, limit)
     queued = sum(1 for e in todo if (e["ts"] or "")[:10] in {d for b in plan for d in b})
     print(f"{len(todo)} listing(s) need a verdict; {queued} queued in {len(plan)} session(s)")
@@ -496,28 +510,41 @@ def main() -> int:
             _mark_success(con)
         return 0
 
-    rules = criteria()
-    done = 0
+    rules = rules or criteria()
+    done = dropped = 0
     try:
         for n, days in enumerate(plan, 1):
-            got = review(con, days, todo, live, facts, rules, model)
+            got, newly = review(con, days, todo, live, facts, rules, model)
             done += got
-            print(f"  session {n}: {got} judged ({days[0]} to {days[-1]})")
+            dropped += newly
+            print(f"  session {n}: {got} judged, {newly} newly dropped ({days[0]} to {days[-1]})")
     except Exception as exc:                                         # noqa: BLE001
-        # Whatever was judged is stored; the rest waits for the next run.
-        # Unreviewed events are held off the calendar only while the review
-        # is healthy, so a failure that persists cannot hide new events.
+        # Whatever was judged is stored, and applied below; the rest waits
+        # for the next run. Unreviewed events are held off the calendar only
+        # while the review is healthy, so a failure that persists cannot hide
+        # new events.
         print(f"review failed after {done}: {exc}", file=sys.stderr)
         notify.push("Herald: campus review failed", str(exc)[:300],
                     priority="default", tags="warning")
+        if cal_id and done:
+            apply_calendar(dropped)
         return 1
     _mark_success(con)
 
     # Apply now, so kept events appear and dropped ones go in this pass.
     if cal_id:
-        subprocess.run([str(config.ROOT / "bin" / "herald"), "collect", "campus_calendar"],
-                       cwd=str(config.ROOT))
+        apply_calendar(dropped)
     return 0
+
+
+def apply_calendar(dropped: int) -> None:
+    """Run the calendar pass. When this review turned verdicts to drop (a
+    criteria edit can turn hundreds), that pass may remove that many more than
+    its usual limit, and still refuses anything beyond."""
+    cmd = [str(config.ROOT / "bin" / "herald"), "collect", "campus_calendar"]
+    if dropped:
+        cmd += ["--max-purges", str(umd_review.purge_cap(dropped))]
+    subprocess.run(cmd, cwd=str(config.ROOT))
 
 
 def _mark_success(con) -> None:

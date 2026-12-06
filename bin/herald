@@ -727,6 +727,11 @@ def cmd_collect(args) -> int:
     if reconcile and (not explicit or any(n not in ('mail', 'calendars') for n in names)):
         print('--reconcile requires explicit mail and/or calendars collectors', file=sys.stderr)
         return 2
+    max_purges = getattr(args, "max_purges", None)
+    if max_purges is not None and not explicit:
+        # Lifting a removal limit is for one named pass, never "whatever is due".
+        print("--max-purges requires naming the collector(s) it is for", file=sys.stderr)
+        return 2
     rc, skipped, off = 0, [], []
 
     for n in names:
@@ -754,7 +759,8 @@ def cmd_collect(args) -> int:
                 continue
         print(_c(f"→ {n}", BOLD))
         r = subprocess.run([config.python(), str(available[n])]
-                           + (["--reconcile"] if reconcile else []),
+                           + (["--reconcile"] if reconcile else [])
+                           + (["--max-purges", str(max_purges)] if max_purges is not None else []),
                            cwd=str(config.ROOT), env=_child_env())
         rc = rc or r.returncode
 
@@ -3272,6 +3278,9 @@ def main() -> int:
                    help="run everything, ignoring cadence")
     c.add_argument("--reconcile", action="store_true",
                    help="re-read the whole window for explicit mail/calendars collectors")
+    c.add_argument("--max-purges", type=int, default=None, metavar="N",
+                   help="for the named collectors that guard removals (e.g. campus_calendar): "
+                        "allow up to N removals in this pass")
     c.set_defaults(fn=cmd_collect)
 
     md = sub.add_parser("mode", help="tracking, fork, or maintainer")

@@ -107,8 +107,10 @@ PURGEABLE_PREFIXES = ("terplink:", "calendar:", "clarice:", "careers:",
                       "research:", "recwell:", "journalism:", "cmns:", "honors:", "libraries:", "makerspace:")
 
 # Same reasoning as MAX_CANCELS_PER_PASS: a category filter that suddenly
-# wants to remove half the calendar has a bug, not a mandate.
-MAX_PURGES_PER_PASS = 60
+# wants to remove half the calendar has a bug, not a mandate. The review pass
+# runs this collector with `--max-purges` raised by exactly what it newly
+# dropped (umd_review.purge_cap), so a criteria edit can clear its backlog.
+MAX_PURGES_PER_PASS = umd_review.MAX_PURGES_PER_PASS
 
 # Only a source that publishes its *whole* list can say an event is gone by
 # omission. TerpLink's ICS is complete with stable ids; calendar.umd.edu's
@@ -292,8 +294,10 @@ def collect(con) -> dict:
         print("  campus review has not succeeded in 36h; unreviewed events go on",
               file=sys.stderr)
     ops = umd_pim.plan(live, want, cancelled, VANISH_SOURCES, today, ignored)
-    # `--max-purges N` lifts the cap for one supervised pass, as when a new
-    # rule has a backlog to clear (18 Oct 2026: about 600 recurring meetings).
+    # `--max-purges N` lifts the cap for one pass, as when a new rule has a
+    # backlog to clear (18 Oct 2026: about 600 recurring meetings). The review
+    # pass passes it after re-judging; by hand: `herald collect campus_calendar
+    # --max-purges N`.
     cap = MAX_PURGES_PER_PASS
     if "--max-purges" in sys.argv:
         cap = int(sys.argv[sys.argv.index("--max-purges") + 1])
