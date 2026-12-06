@@ -1966,7 +1966,7 @@ def _opencode_window(client, ref: dict) -> int | None:
 def _opencode_turn(client, sid: str, text: str, *, state: dict, on_progress,
                    cancel_key: str | None, timeout: int, idle_timeout: int,
                    cancelled: threading.Event, steer_queue: queue.Queue,
-                   submitted: list[str] | None = None) -> dict:
+                   submitted: list[str] | None = None, delivery: str = "steer") -> dict:
     """Send `text` into session `sid` and follow it to the end of execution.
 
     Returns {"outcome": succeeded|failed|interrupted|timeout|cancelled,
@@ -2015,7 +2015,7 @@ def _opencode_turn(client, sid: str, text: str, *, state: dict, on_progress,
         nonlocal first_message
         if debug_trace:
             debug_trace.emit("stdin", {"text": message})
-        item = client.prompt(sid, message, delivery="steer")
+        item = client.prompt(sid, message, delivery="steer" if first_message else delivery)
         if item.get("id"):
             ours.add(item["id"])
             first_message = first_message or item["id"]
@@ -2320,6 +2320,112 @@ def _run_opencode(prompt: str, *, model: str | None, effort: str | None, cwd: Pa
         if lean and sid and not resume:
             with contextlib.suppress(Exception):
                 client.delete_session(sid)
+
+
+# --------------------------------------------------------------------------
+# Delegated work: `herald dev` and `herald homelab`
+#
+# A delegated run is not a Herald session. It goes to a long-lived OpenCode
+# session with the server's own (allow-all) permissions and none of Herald's
+# tools or rules, at a location on the OpenCode server (the vibe-herald
+# checkout, the homelab repository), where the access Herald must not have
+# lives. Only the chat bridge calls this, and only inside red.execute after
+# the owner's 👍 (lib/herald/devwork.py). It is here because think.py is the
+# one place that sends a prompt to the OpenCode server.
+# --------------------------------------------------------------------------
+
+def delegate(text: str, *, location: str, session_id: str | None, title: str,
+             model: str | None = None, label: str = "delegate",
+             on_session=None, on_sent=None, timeout: int = 8 * 3600,
+             idle_timeout: int = 3600) -> dict:
+    """Send `text` to a delegated session (made at `location` if `session_id`
+    is None or gone) with delivery "queue", and wait until it is idle again.
+
+    Returns {"ok", "session_id", "text", "error", "rate_limited",
+    "first_message"}. `on_session(sid)` is called when the session is known,
+    `on_sent(sid, message_id)` once the prompt is queued, so a caller can
+    resume waiting after a restart (`delegate_collect`)."""
+    from . import opencode as oc  # noqa: PLC0415
+    client = oc.Client()
+    ref = oc.model_ref(model or oc.default_model())
+    sid = session_id
+    started = time.monotonic()
+    state: dict = {"t0": started, "mark": None, "phases": [], "pending_tools": {}, "round_trips": 0}
+    try:
+        if sid:
+            try:
+                client.session(sid)
+            except oc.OpenCodeError as exc:
+                if exc.status != 404:
+                    raise
+                sid = None
+        if not sid:
+            sid = client.create_session(directory=location, title=title, model=ref,
+                                        metadata={"herald": {"delegate": label}})["id"]
+        if on_session:
+            on_session(sid)
+        sent_hook = {"done": False}
+
+        def progress(p):
+            if p.kind == "session":
+                return
+            return None
+        turn_state = dict(state=state, on_progress=progress, cancel_key=None, timeout=timeout,
+                          idle_timeout=idle_timeout, cancelled=threading.Event(),
+                          steer_queue=queue.Queue(), delivery="queue")
+        submitted: list[str] = []
+        orig_prompt = client.prompt
+
+        def prompt(session, message, **kw):
+            item = orig_prompt(session, message, **kw)
+            if on_sent and not sent_hook["done"] and item.get("id"):
+                sent_hook["done"] = True
+                on_sent(session, item["id"])
+            return item
+        client.prompt = prompt
+        turn = _opencode_turn(client, sid, text, submitted=submitted, **turn_state)
+        if turn["outcome"] == "timeout":
+            return {"ok": False, "session_id": sid, "text": "", "rate_limited": False,
+                    "first_message": turn["first_message"],
+                    "error": f"still running after the wait ({turn['error']}); the session continues"}
+        reply = _opencode_reply(client, sid, _message_before(client, sid, turn["first_message"]))
+        ok = turn["outcome"] == "succeeded"
+        result = {"ok": ok, "session_id": sid, "text": reply["text"],
+                  "rate_limited": bool(state.get("rate_limited") or reply["rate_limited"]),
+                  "first_message": turn["first_message"],
+                  "error": None if ok else (turn["error"] or reply["error"]
+                                            or f"the session ended: {turn['outcome']}")}
+    except oc.OpenCodeError as exc:
+        result = {"ok": False, "session_id": sid, "text": "", "rate_limited": False,
+                  "first_message": None, "error": str(exc)}
+    _record(timing={"phases": state.get("phases"), "round_trips": state.get("round_trips")},
+            label=label, engine="opencode", model=f"{ref['providerID']}/{ref['id']}",
+            session_id=result["session_id"], duration_ms=int((time.monotonic() - started) * 1000),
+            exit_code=0 if result["ok"] else 1, error=(result["error"] or None) and result["error"][:2000])
+    return result
+
+
+def delegate_collect(session_id: str, first_message: str, *, poll: float = 15,
+                     timeout: float = 8 * 3600) -> dict:
+    """Wait for a delegated session that was already sent work (after a
+    bridge restart) to go idle, and read its reply to `first_message`."""
+    from . import opencode as oc  # noqa: PLC0415
+    client = oc.Client()
+    deadline = time.monotonic() + timeout
+    try:
+        while client.busy(session_id) and time.monotonic() < deadline:
+            time.sleep(poll)
+        if client.busy(session_id):
+            return {"ok": False, "session_id": session_id, "text": "", "rate_limited": False,
+                    "error": "still running; the session continues"}
+        info = client.session(session_id)
+        reply = _opencode_reply(client, session_id, _message_before(client, session_id, first_message))
+        ok = info.get("outcome") in (None, "succeeded") and not reply["error"]
+        return {"ok": ok, "session_id": session_id, "text": reply["text"],
+                "rate_limited": reply["rate_limited"],
+                "error": None if ok else (reply["error"] or f"the session ended: {info.get('outcome')}")}
+    except oc.OpenCodeError as exc:
+        return {"ok": False, "session_id": session_id, "text": "", "rate_limited": False, "error": str(exc)}
 
 
 def _message_before(client, sid: str, first: str | None) -> str | None:

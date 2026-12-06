@@ -66,12 +66,33 @@ def _number_from_emoji(emoji: str) -> int | None:
     return None
 
 
+REACT_PREFIX = "react-"
+
+
+def reaction_only(card: dict) -> bool:
+    """A card only the owner's 👍 or 👎 reaction can answer (herald dev and
+    homelab): its options' data start with `react-`."""
+    return bool(card.get("options")) and all(d.startswith(REACT_PREFIX) for _, d in card["options"])
+
+
+def reaction_choice(card: dict, emoji: str) -> int | None:
+    """👍 is yes and 👎 is no, exactly; nothing else answers a reaction-only card."""
+    e = _norm_emoji(emoji)
+    if e == "👍":
+        return int(card["yes"])
+    if e == "👎":
+        return int(card["no"])
+    return None
+
+
 def footer(card: dict) -> str:
     """The instructions under a card, written for what this card accepts."""
     code = card["code"]
     options = card["options"]
     lines: list[str] = []
     yes_no = card.get("yes") is not None and card.get("no") is not None
+    if reaction_only(card):
+        return f"React 👍 to approve or 👎 to reject ({code}). Typed answers do not count."
     if options and not yes_no:
         lines += [f"{i + 1}. {label}" for i, (label, _) in enumerate(options)]
         lines.append("")
