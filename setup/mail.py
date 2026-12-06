@@ -6,7 +6,10 @@ contacts. So this step asks for two things, the full address and an app
 password, and proves each protocol accepts them before saving anything.
 
 The password goes straight to `secrets.json` (mode 600) as
-`purelymail.password`, the address as `purelymail.username`. Nothing about it is
+`purelymail.password`, the address as `purelymail.username`. For another
+account listed in `mail.accounts` (a school Gmail, say) choose it under
+"Account": its login goes to `mail_accounts.<id>.username` and `.password`,
+and only IMAP and SMTP are checked, because only mail comes from it. Nothing about it is
 kept in the wizard's state file. Servers default to Purelymail's documented ones
 (purelymail.com/docs/setup/technical, /docs/webDav) and are ordinary settings
 (`mail.imap_host`, `mail.smtp_host`, `dav.url`, ...) for any other provider.
@@ -35,23 +38,28 @@ sent to your mail provider.
 _status_cache: dict = {}
 
 
-def _probe(user: str, password: str) -> list[tuple[str, bool, str]]:
-    """[(protocol, ok, detail)] for IMAP, SMTP and CalDAV/CardDAV."""
+def _probe(user: str, password: str, acct=None) -> list[tuple[str, bool, str]]:
+    """[(protocol, ok, detail)] for IMAP, SMTP and (default account only)
+    CalDAV/CardDAV."""
     from herald import dav  # noqa: PLC0415
+    a = pim.account(acct)
     creds = (user, password)
     results = []
     try:
-        with pim.imap(creds=creds) as client:
+        with pim.imap(creds=creds, acct=a) as client:
             n = len(pim.folders(client))
-        results.append(("IMAP", True, f"{n} folders"))
+            gm = " with Gmail extensions" if a.gmail and pim.has_gmail_ext(client) else ""
+        results.append(("IMAP", True, f"{n} folders{gm}"))
     except Exception as exc:  # noqa: BLE001
         results.append(("IMAP", False, _plain(exc)))
     try:
-        client = pim.smtp(creds=creds)
+        client = pim.smtp(creds=creds, acct=a)
         client.quit()
         results.append(("SMTP", True, "login accepted"))
     except Exception as exc:  # noqa: BLE001
         results.append(("SMTP", False, _plain(exc)))
+    if not a.default:
+        return results
     for kind, label in (("caldav", "CalDAV"), ("carddav", "CardDAV")):
         try:
             found = dav.Client(username=user, password=password).collections(kind)
@@ -90,7 +98,11 @@ def prompt(state: State) -> Prompt:
         blurb=INTRO + (f"\n\nCurrently connected as **{pim.username()}**. Entering "
                        f"details again replaces them." if pim.available() else ""),
         fields=[
-            Field(key="address", label="Your full email address", required=True,
+            Field(key="account", label="Account", type="choice",
+                  choices=[a.id for a in pim.accounts()], default=pim.DEFAULT_ID,
+                  help="purelymail is the main account (mail, calendars, contacts). Others "
+                       "come from mail.accounts and give mail only."),
+            Field(key="address", label="Login (usually your full email address)", required=True,
                   placeholder="you@example.org",
                   help="The whole address, not just the part before the @."),
             Field(key="password", label="App password", type="secret", required=True,
@@ -102,11 +114,29 @@ def prompt(state: State) -> Prompt:
 def apply(state: State, answers: dict) -> Outcome:
     user = (answers.get("address") or "").strip()
     password = answers.get("password") or ""
+    ident = (answers.get("account") or pim.DEFAULT_ID).strip()
+    try:
+        acct = pim.account(ident)
+    except LookupError as exc:
+        return Outcome(ok=False, message=str(exc))
     if "@" not in user:
         return Outcome(ok=False, message="That is not a full email address.")
     if not password:
         return Outcome(ok=False, message="No app password given.")
-    results = _probe(user, password)
+    results = _probe(user, password, acct)
+    if not acct.default:
+        ok = dict((n, o) for n, o, _ in results)
+        if not ok.get("IMAP"):
+            return Outcome(ok=False, message=f"{acct.id}: the mail server did not accept that.",
+                           detail="; ".join(f"{n}: {d}" for n, o, d in results if not o)
+                           + (". A Google account needs an app password (2-Step Verification on; "
+                              "your school's admin may not allow them)." if acct.gmail else ""))
+        config.set_secret(f"mail_accounts.{acct.id}.username", user)
+        config.set_secret(f"mail_accounts.{acct.id}.password", password)
+        _status_cache.clear()
+        return Outcome(ok=True, message=f"{acct.id}: connected as {user}.",
+                       detail=", ".join(f"{n} {d}" for n, o, d in results if o),
+                       warnings=[f"{n}: {d}" for n, o, d in results if not o])
     by = {name: (ok, detail) for name, ok, detail in results}
     if not by.get("IMAP", (False,))[0]:
         return Outcome(ok=False, message="The mail server did not accept that.",
