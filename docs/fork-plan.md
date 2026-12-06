@@ -481,7 +481,54 @@ M7. Tests: tests/fakematrix.py (an in-memory homeserver) with two real nio
     approval case, TOFU trust and identity change, both emoji verification
     flows. tests/test_matrix_e2ee.py.
 
+### Multi-account mail (branch wip/multi-mail)
+
+MM1. **Accounts** (`pim.Account`, `pim.accounts()`): the default account is
+     id `purelymail`, built from the settings that predate this
+     (`mail.imap_host`..., secrets `purelymail.*`), so nothing changes for it.
+     `mail.accounts` adds others: `{id, provider, address, username, ...}`;
+     login in secrets `mail_accounts.<id>.username` (overrides config
+     `username`, which falls back to `address`) and `.password`. `address` (where
+     mail arrives, what is sent as) and `username` (the login) are separate:
+     the UMD account is `angad@umd.edu` signed in as `angad@terpmail.umd.edu`.
+     Providers fill servers: `gmail` = imap.gmail.com:993 / smtp.gmail.com:465.
+     Bad entries are skipped and reported (`herald doctor`, `herald mail accounts`).
+MM2. **Collector**: one `mail` collector reads every account with a login;
+     cursor `{"accounts": {id: {username, folders}}}` (the old single-account
+     cursor is read as `purelymail`'s). Facts carry `account` and
+     `account_address`. Message and thread keys of the default account are
+     unchanged; other accounts' are salted with the id, so a message in two
+     accounts is two facts. Label facts of other accounts are `<id>:<folder>`.
+     One account failing (bad password) is reported in the pass and marks the
+     sync incomplete; the others still run. Search indexes facts, so it is per
+     account with no change.
+MM3. **Gmail over IMAP/SMTP, app password; no Google APIs, no OAuth.** OAuth
+     (XOAUTH2) was dropped on Angad's word; the account model has room for an
+     `auth` method if it is ever needed. With X-GM-EXT-1 the collector fetches
+     X-GM-MSGID (the message key), X-GM-THRID (the thread) and X-GM-LABELS
+     (into labels); All Mail/Important/Starred are never read; labels written
+     by `herald mail label` are X-GM-LABELS; nothing is appended to Sent.
+MM4. **Replies go from the thread's account**: `mail draft` and
+     `act mail-send` look up the account of `--in-reply-to`; `--account`
+     overrides. `red.prepare_mail` fixes account, From and a From note into the
+     payload before the card is shown; `compose` refuses a From the account
+     does not own. Sending stays red.
+MM5. **Gmail and From.** Gmail rewrites From to the login unless it is a
+     verified Send-mail-as alias. Herald never spoofs: after a send it reads
+     the copy Gmail filed in Sent, records `verified`/`rewritten`
+     (`$HERALD_HOME/run/mail-send-as.json`), reports a rewrite, and later cards
+     use the From recipients will see (the login, with a note). Config
+     `send_as_verified` overrides the detection.
+MM6. **Calendar and contacts for the UMD account: out of scope** (mail only).
+
 ## Needs from Angad
+
+- UMD Gmail (done on the deployment): config `mail.accounts` with
+  `{"id": "umd", "provider": "gmail", "address": "angad@umd.edu",
+  "username": "angad@terpmail.umd.edu"}` and secret
+  `mail_accounts.umd.password` (a Google app password). Optional: make
+  angad@umd.edu a verified "Send mail as" alias in that Gmail, or replies go
+  out from angad@terpmail.umd.edu (the card says which).
 
 - `OPENCODE_SERVER_PASSWORD` in the Herald pod's environment (Secret), and a
   ClusterIP Service `herald` exposing port 8790 that the OpenCode pod can reach
