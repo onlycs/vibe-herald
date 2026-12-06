@@ -541,6 +541,32 @@ OpenCode server, so each moved into Herald:
 - **Extension hooks** (`hooks/hooks.json`) are Claude/Codex hook settings and
   do not run on the opencode engine. Nothing bundled depends on one.
 
+### What a session's shell can see
+
+The bridge process holds the OpenCode server password, and with it anyone
+could open an OpenCode session with the GitHub key and the Claude login. A
+Herald session, perhaps misled by an email, must not get it. So:
+
+- herald-mcp re-executes itself at start with `config.tool_env()`, an
+  allowlist (PATH, HOME, locale, TZ, proxies, CA bundles, HERALD_* settings)
+  minus anything named like a secret (`*_PASSWORD`, `*_TOKEN`, `*_SECRET`,
+  `*_KEY`, ...) and the OpenCode connection settings. Not even its own
+  `/proc/<pid>/environ` holds the password; it keeps only its listening
+  tokens, and its tools' subprocesses get less still.
+- The `secrets` rule always covers `/proc/*/environ` (other processes'
+  environments), `/etc/herald-secrets` and the `HERALD_SECRETS_OVERLAY` file,
+  and `$HERALD_HOME/secrets.json`, for the shell, read, grep and glob tools; a
+  recursive grep over a directory that holds one is refused, and a command that
+  names the OpenCode password or an MCP token is refused.
+
+That is a tripwire, as the rest of the guard is: tool processes run as the
+same Unix user as the bridge. Herald's own `herald` commands still read
+secrets.json (sending mail needs the mail password). The hard boundary is
+running herald-mcp in its own container with `HERALD_MCP_SUPERVISE=0` in the
+main one (deploy/README.md, "Isolating herald-mcp"): a container without the
+password in its environment, and without a shared process namespace, has
+nothing to find.
+
 ### Private sessions
 
 `/mcp-private`, with its own token, serves only `shell`, `read`, `glob` and

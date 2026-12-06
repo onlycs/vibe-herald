@@ -349,6 +349,59 @@ def agent_env() -> dict:
     return env
 
 
+# Environment for anything a session can run (herald-mcp's tools and every
+# process they start). An allowlist: a variable reaches a session's shell only
+# if it is known to be harmless, and never if its name looks like a secret.
+# The OpenCode server password in particular must not: with it a misled
+# session could open an OpenCode session that holds the GitHub key and the
+# Claude login. Only Herald's own engine and bridge code, in-process, use it.
+TOOL_ENV_SAFE = {
+    "PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TERM", "USER", "LOGNAME", "SHELL",
+    "TMPDIR", "PWD", "HOSTNAME", "COLUMNS", "LINES", "NO_COLOR", "EDITOR", "PAGER",
+    "PYTHONUNBUFFERED", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE", "VIRTUAL_ENV",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+}
+TOOL_ENV_DENY = {
+    "OPENCODE_SERVER_PASSWORD", "HERALD_MCP_TOKEN", "HERALD_MCP_PRIVATE_TOKEN",
+    "HERALD_MATRIX_ACCESS_TOKEN", "HERALD_MATRIX_PASSWORD",
+}
+TOOL_ENV_SECRET_SUFFIXES = ("_PASSWORD", "_PASSWD", "_PASS", "_TOKEN", "_SECRET", "_KEY",
+                            "_CREDENTIALS", "_COOKIE", "_AUTH")
+
+
+#: Named like secrets but holding a path or a switch that `herald` needs.
+TOOL_ENV_NOT_SECRET = {"HERALD_SECRETS_OVERLAY", "HERALD_CONFIG_OVERLAY"}
+
+
+def secret_env_name(name: str) -> bool:
+    if name in TOOL_ENV_NOT_SECRET:
+        return False
+    upper = name.upper()
+    return name in TOOL_ENV_DENY or upper.endswith(TOOL_ENV_SECRET_SUFFIXES) \
+        or "PASSWORD" in upper or "SECRET" in upper
+
+
+def tool_env(base: dict | None = None, *, keep: set | frozenset = frozenset()) -> dict:
+    """`base` (default os.environ) with only what a session may see: the
+    allowlist, LC_*, and HERALD_* settings, minus anything named like a secret
+    and the OpenCode connection settings. `keep` names exceptions (herald-mcp
+    keeps its own listening tokens; its tools never get them)."""
+    base = dict(os.environ if base is None else base)
+    out = {}
+    for name, value in base.items():
+        if name in keep:
+            out[name] = value
+            continue
+        if secret_env_name(name):
+            continue
+        if name in TOOL_ENV_SAFE or name.startswith("LC_") or (
+                name.startswith("HERALD_") and not name.startswith(("HERALD_OPENCODE_", "HERALD_MCP_"))):
+            out[name] = value
+    return out
+
+
 ENGINE_NAMES = ("opencode", "claude", "codex", "kiro")
 
 

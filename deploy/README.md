@@ -77,6 +77,7 @@ browser's own push service, not through the ingress).
 | `HERALD_MCP_URL` | no | `http://herald.assistant.svc.cluster.local:8790/mcp` | how the OpenCode server reaches this pod's MCP server |
 | `HERALD_MCP_TOKEN`, `HERALD_MCP_PRIVATE_TOKEN` | no | generated on first start into `secrets.json` | bearer tokens for `/mcp` and `/mcp-private`. Herald serves and registers them itself, so leave unset unless you want them in a Secret |
 | `HERALD_MCP_PORT`, `HERALD_MCP_HOST` | no | `8790`, `0.0.0.0` | MCP listener |
+| `HERALD_MCP_SUPERVISE` | no | `1` | `0`: the supervisor does not start herald-mcp (run it as a sidecar; see "Isolating herald-mcp") |
 | `HERALD_BRIDGE_URL` | recommended | config `bridge.url` | the browser bridge's public https URL (the ingress), shown with `/pair` codes and used as the Web Push contact |
 | `HERALD_BRIDGE_PORT`, `HERALD_BRIDGE_HOST` | no | `8791`, `0.0.0.0` | browser bridge listener |
 | `HERALD_SIGNAL_ACCOUNT` | no | config `signal.account` | the account signal-cli is registered under (the bot's ACI, or its number) |
@@ -275,6 +276,27 @@ needs `transit.wmata_api_key`; umd needs `umd.contact_email`, a CalDAV
 calendar named "UMD Campus Events" (`calendars.write.campus_event`;
 `herald calendar create "UMD Campus Events"`), and the folder campus mail is
 filed into added to `mail.folders`.
+
+## Isolating herald-mcp (recommended)
+
+herald-mcp's shell is what Herald sessions run commands with. It already runs
+with a scrubbed environment and the guard blocks reading process environments
+and the secrets overlay, but it is the same Unix user as the bridge, which
+holds `OPENCODE_SERVER_PASSWORD`. For a hard boundary run it as a second
+container in the pod:
+
+- main container: everything as now, plus `HERALD_MCP_SUPERVISE=0` (the
+  supervisor then does not start herald-mcp);
+- `mcp` container: same image, same volume at `/home/herald`, the secrets
+  overlay mounted, command `["/opt/herald/venv/bin/python",
+  "/opt/herald/bin/herald-mcp"]`, port 8790; **no `OPENCODE_SERVER_PASSWORD`
+  and no Matrix token in its env**, and leave `shareProcessNamespace` off so
+  it cannot see the main container's processes. Keep the same
+  `HERALD_CONFIG_OVERLAY`/`HERALD_SECRETS_OVERLAY` and `TZ`.
+
+Never put the OpenCode password into the secrets overlay or secrets.json:
+those are files herald-mcp's container can read. Keep it as an env var of the
+main container only.
 
 ## First start
 
