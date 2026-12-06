@@ -120,6 +120,9 @@ class FakeIMAP:
         raise AssertionError("Herald must never EXPUNGE a whole mailbox")
 
     def uid(self, command, *args):
+        return self._uid(command, *args)
+
+    def _uid(self, command, *args):
         command = command.upper()
         box = self.selected
         self.log.append(("UID", command, *args))
@@ -207,7 +210,7 @@ class FakeGmail(FakeIMAP):
             self.boxes["[Gmail]/All Mail"].msgs[self.boxes["[Gmail]/All Mail"].add(raw, flags)] = m
         return uid
 
-    def uid(self, command, *args):
+    def _uid(self, command, *args):
         command = command.upper()
         box = self.selected
         if command == "FETCH" and "X-GM" in args[1] or command == "FETCH" and "HEADER]" in args[1]:
@@ -239,7 +242,7 @@ class FakeGmail(FakeIMAP):
             m["gm_labels"] = (m.get("gm_labels") or set()) | labels if op.startswith("+") \
                 else (m.get("gm_labels") or set()) - labels
             return "OK", [b""]
-        return super().uid(command, *args)
+        return super()._uid(command, *args)
 
 
 class FakeGmailSMTP:
