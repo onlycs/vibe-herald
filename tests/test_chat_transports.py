@@ -256,6 +256,35 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(got, [("a", "7"), ("b", "8")])
         self.assertEqual(self.cli.headers[0]["Last-Event-ID"], "6")
 
+    def test_event_stream_is_utf8_without_a_charset(self):
+        # The real daemon says only "text/event-stream". requests then defaults
+        # to ISO-8859-1, which turned a 👍 reaction into mojibake, so approval
+        # taps never matched. Feed a real requests.Response with raw bytes.
+        import io
+        import requests
+        reaction = {"envelope": {"sourceUuid": OWNER, "timestamp": 3, "dataMessage": {
+            "timestamp": 3, "reaction": {"emoji": "👍", "targetAuthorUuid": BOT,
+                                         "targetSentTimestamp": 2, "isRemove": False}}}}
+        message = {"envelope": {"sourceUuid": OWNER, "timestamp": 4, "dataMessage": {
+            "timestamp": 4, "message": "I’d like that, café ☕"}}}
+        body = ("id: 1\ndata: " + json.dumps(reaction, ensure_ascii=False) + "\n\n"
+                "id: 2\ndata: " + json.dumps(message, ensure_ascii=False) + "\n\n").encode("utf-8")
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "text/event-stream"
+        response.raw = io.BytesIO(body)
+        self.cli.get = lambda url, headers=None, stream=False, timeout=None: response
+
+        stop = threading.Event()
+        got = []
+        for event in self.t.receive(None, stop):
+            got.append(event)
+            if len(got) == 2:
+                stop.set()
+                break
+        self.assertEqual((got[0].kind, got[0].text), ("reaction", "👍"))
+        self.assertEqual(got[1].text, "I’d like that, café ☕")
+
 
 # Matrix is end-to-end encrypted and tested with real matrix-nio clients
 # against a fake homeserver: tests/test_matrix_e2ee.py.
