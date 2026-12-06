@@ -9,18 +9,23 @@
 # manifest (tools/ext_release.py: 1.<commits on main>.<run number>[.<attempt>],
 # new and higher for every submission, as AMO requires), web-ext lint
 # (self-hosted), the unit tests, and an unsigned build kept as an artifact.
-# On main:
-#   signed   release canvas-bridge-v<version>, marked latest, with
-#              canvas-bridge-<version>.xpi  (updates.json links here)
-#              canvas-bridge.xpi            (same file, stable name)
-#              updates.json                 (Firefox's update manifest)
-#            The manifest's update_url is releases/latest/download/updates.json,
-#            so installed copies update themselves.
-#   failed   signing failed: release canvas-bridge-v<version>-unsigned, a
-#            PRE-RELEASE (never latest, so nothing updates to it) holding the
-#            unsigned build for the fallback route, and the run fails.
-# These must be the only releases in the repository: another release marked
-# latest would break update checks.
+# On main, after `web-ext sign --channel=unlisted` (waits up to 15 minutes):
+#   signed    release canvas-bridge-v<version>, marked latest, with
+#               canvas-bridge-<version>.xpi  (updates.json links here)
+#               canvas-bridge.xpi            (same file, stable name)
+#               updates.json                 (Firefox's update manifest)
+#             The manifest's update_url is releases/latest/download/updates.json,
+#             so installed copies update themselves.
+#   pending   AMO accepted it but has not approved it yet (a new add-on's first
+#             versions can wait for a human): the unsigned build as
+#             PRE-RELEASE canvas-bridge-v<version>-unsigned, "awaiting
+#             Mozilla's approval". The collect job (every 30 minutes) publishes
+#             the signed release once AMO approves it.
+#   failed    signing failed: the same pre-release, "signing failed", and the
+#             run fails.
+# Pre-releases are never latest, so installed copies are never offered an
+# unsigned build. These must be the only releases in the repository: another
+# release marked latest would break update checks.
 name: canvas-bridge
 
 on:
@@ -29,23 +34,27 @@ on:
     paths: ["browser/canvas-bridge/**", ".github/workflows/canvas-bridge.yml", "tools/ext_release.py"]
   pull_request:
     paths: ["browser/canvas-bridge/**", ".github/workflows/canvas-bridge.yml", "tools/ext_release.py"]
+  schedule:
+    - cron: "7,37 * * * *"      # collect versions AMO approved after their run stopped waiting
   workflow_dispatch:
 
 permissions:
   contents: write
-
-# Releases one at a time, so "latest" always ends at the highest version.
-concurrency:
-  group: canvas-bridge-${{ github.ref }}
-  cancel-in-progress: false
 
 env:
   SRC: browser/canvas-bridge
 
 jobs:
   build:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # One build per branch at a time. Its own group, so a scheduled collect
+    # never cancels a queued build; collect re-marks the highest signed
+    # release latest, which settles any race between the two.
+    concurrency:
+      group: canvas-bridge-build-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,64 +97,83 @@ jobs:
           WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
           if [ -z "$WEB_EXT_API_KEY" ] || [ -z "$WEB_EXT_API_SECRET" ]; then
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "state=failed" >> "$GITHUB_OUTPUT"
             echo "reason=the repository has no AMO_JWT_ISSUER / AMO_JWT_SECRET" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           set +e
           web-ext sign --channel=unlisted --source-dir build/src --artifacts-dir signed \
-            --timeout 1800000 --approval-timeout 1800000 2>&1 | tee sign.log
+            --timeout 900000 --approval-timeout 900000 2>&1 | tee sign.log
           rc=${PIPESTATUS[0]}
           set -e
           xpi=$(ls signed/*.xpi 2>/dev/null | head -1)
-          if [ "$rc" -ne 0 ] || [ -z "$xpi" ]; then
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -eq 0 ] && [ -n "$xpi" ]; then
+            echo "state=signed" >> "$GITHUB_OUTPUT"
+            echo "xpi=$xpi" >> "$GITHUB_OUTPUT"
+          elif grep -q "Approval: timeout exceeded" sign.log; then
+            echo "state=pending" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Awaiting Mozilla's approval::AMO accepted $VERSION but has not signed it yet; the collect job publishes it when it does."
+          else
+            echo "state=failed" >> "$GITHUB_OUTPUT"
             echo "reason=web-ext sign --channel=unlisted exited $rc" >> "$GITHUB_OUTPUT"
             # AMO's answer, as an annotation (readable without access to the log)
             tail -n 25 sign.log | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}' > sign.tail
             echo "::error title=web-ext sign failed::$(cat sign.tail)"
-            exit 0
           fi
-          unzip -l "$xpi" | grep -q "META-INF/mozilla.rsa" || { echo "signed=false" >> "$GITHUB_OUTPUT";
-            echo "reason=the downloaded file carries no Mozilla signature" >> "$GITHUB_OUTPUT"; exit 0; }
-          got=$(unzip -p "$xpi" manifest.json | jq -r .version)
-          [ "$got" = "$VERSION" ] || { echo "signed=false" >> "$GITHUB_OUTPUT";
-            echo "reason=signed file is version $got, not $VERSION" >> "$GITHUB_OUTPUT"; exit 0; }
-          cp "$xpi" "dist/canvas-bridge-$VERSION.xpi"
-          cp "$xpi" dist/canvas-bridge.xpi
-          python3 tools/ext_release.py updates "$VERSION" "dist/canvas-bridge-$VERSION.xpi" \
-            build/src/manifest.json dist/updates.json
-          cat dist/updates.json
-          echo "signed=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        if: steps.sign.outputs.signed == 'true'
-        with:
-          name: canvas-bridge-${{ steps.v.outputs.version }}-signed
-          path: |
-            dist/canvas-bridge-${{ steps.v.outputs.version }}.xpi
-            dist/updates.json
 
       - name: Publish the signed release (latest)
-        if: steps.sign.outputs.signed == 'true'
+        if: steps.sign.outputs.state == 'signed'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.v.outputs.version }}
+          XPI: ${{ steps.sign.outputs.xpi }}
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
-          gh release create "canvas-bridge-v$VERSION" \
-            "dist/canvas-bridge-$VERSION.xpi" dist/canvas-bridge.xpi dist/updates.json \
-            --target "$GITHUB_SHA" --latest --title "Canvas Bridge $VERSION" \
-            --notes "Signed by Mozilla (unlisted: not listed on addons.mozilla.org). Install: open canvas-bridge.xpi in Firefox, Zen or LibreWolf; no about:config change needed. Installed copies update themselves from updates.json."
+          python3 tools/ext_release.py publish "$VERSION" "$XPI" release
+          cat release/updates.json
+          python3 tools/ext_release.py collect collect      # drop superseded unsigned releases
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outputs.state == 'signed'
+        with:
+          name: canvas-bridge-${{ steps.v.outputs.version }}-signed
+          path: release/*
 
-      - name: Signing failed; publish the unsigned build as a marked pre-release
-        if: steps.sign.outcome == 'success' && steps.sign.outputs.signed != 'true'
+      - name: Not signed yet; publish the unsigned build as a marked pre-release
+        if: steps.sign.outputs.state == 'pending' || steps.sign.outputs.state == 'failed'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.v.outputs.version }}
+          STATE: ${{ steps.sign.outputs.state }}
           REASON: ${{ steps.sign.outputs.reason }}
         run: |
+          if [ "$STATE" = pending ]; then
+            title="Canvas Bridge $VERSION (UNSIGNED: awaiting Mozilla's approval)"
+            why="Mozilla has not signed it yet (unlisted signing is awaiting approval). The signed release is published automatically once it is approved"
+          else
+            title="Canvas Bridge $VERSION (UNSIGNED: signing failed)"
+            why="Mozilla signing failed ($REASON)"
+          fi
           gh release create "canvas-bridge-v$VERSION-unsigned" "dist/canvas-bridge-$VERSION-unsigned.xpi" \
-            --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Canvas Bridge $VERSION (UNSIGNED: signing failed)" \
-            --notes "UNSIGNED fallback build: Mozilla signing failed ($REASON). Installs only where xpinstall.signatures.required is false (see browser/canvas-bridge/README.md). Not the latest release, so installed copies are not updated to it; the next signed release supersedes it."
-          echo "::error::Signing failed ($REASON); published the unsigned build as a pre-release only."
-          exit 1
+            --target "$GITHUB_SHA" --prerelease --latest=false --title "$title" \
+            --notes "UNSIGNED build. $why. Installs only where xpinstall.signatures.required is false (see browser/canvas-bridge/README.md). Not the latest release, so installed copies are not updated to it."
+          if [ "$STATE" = failed ]; then
+            echo "::error::Signing failed ($REASON); published the unsigned build as a pre-release only."
+            exit 1
+          fi
+
+  collect:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: canvas-bridge-collect
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish versions AMO has approved since
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: python3 tools/ext_release.py collect collect
