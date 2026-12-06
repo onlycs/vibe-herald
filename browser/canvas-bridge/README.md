@@ -29,18 +29,68 @@ service worker, which Web Push requires, so that part is a page Herald serves.
 
 ## Install
 
-Release builds of Firefox and Zen install only signed add-ons.
+The extension is not on addons.mozilla.org and is not signed by Mozilla. It
+is distributed unsigned from this repository's GitHub releases and updates
+itself from there.
 
-- **Signed:** download `herald_canvas_bridge-<version>.xpi` from the
-  repository's `canvas-bridge-v<version>` release and open it in the browser.
-  CI signs it (unlisted, so it is not on the public add-on site) when the
-  repository has AMO API credentials; see `.github/workflows/canvas-bridge.yml`.
-- **Unsigned:** the `canvas-bridge-unsigned` artifact of the workflow run. In
-  LibreWolf (or Firefox Developer Edition / Nightly) set
-  `xpinstall.signatures.required` to `false` in `about:config`, then install
-  it from `about:addons` > gear > *Install Add-on From File*. For a quick try
-  in any Firefox, `about:debugging` > *Load Temporary Add-on* (gone at
-  restart). For Zen, use the signed build.
+**1. Allow unsigned add-ons, once per browser.** In `about:config` set
+
+    xpinstall.signatures.required = false
+
+- **Zen:** set it in `about:config` (Zen is built with `MOZ_REQUIRE_SIGNING`
+  off, so the pref is honoured).
+- **LibreWolf:** set it in `about:config`, or put
+  `defaultPref("xpinstall.signatures.required", false);` in
+  `librewolf.overrides.cfg` so a profile reset keeps it.
+
+It must **stay `false`** afterwards. If it is ever set back to `true` (or a
+new profile starts without it), the browser disables the add-on as unsigned
+at its next signature check; set it to `false` again and re-enable it in
+`about:addons`.
+
+**2. Install.** Download `canvas-bridge.xpi` from the latest release,
+<https://github.com/onlycs/vibe-herald/releases/latest/download/canvas-bridge.xpi>,
+and open it in the browser: drag the file into a window, or `about:addons` >
+gear > *Install Add-on From File*. Confirm the permissions prompt.
+
+**Updates are automatic.** The manifest's `update_url` is
+`https://github.com/onlycs/vibe-herald/releases/latest/download/updates.json`;
+the browser checks it about once a day (or `about:addons` > gear > *Check for
+Updates*) and installs a newer version from that release. The update's
+SHA-256 is in `updates.json` and checked before installing.
+
+**An update that asks for more permissions waits for you.** If a new version
+adds a permission or host permission, the browser does not install it
+silently: it asks Angad to approve the new permissions first (a badge on the
+menu / `about:addons`). This is deliberate, a human check on anything that
+widens what the extension can read; check the commit before approving.
+
+For a quick try without installing, `about:debugging` > *Load Temporary
+Add-on* in any Firefox (gone at restart).
+
+### How releases are made
+
+`.github/workflows/canvas-bridge.yml` runs when anything under
+`browser/canvas-bridge/` changes on main: `tools/ext_release.py` stamps the
+version `1.0.<commits on main>` (always increasing; main is never rewritten),
+then web-ext lint (`--self-hosted`), the unit tests and web-ext build. It
+publishes release `canvas-bridge-v<version>`, marked latest, with
+`canvas-bridge-<version>.xpi`, `canvas-bridge.xpi` (same file, stable name)
+and `updates.json` (Firefox's update manifest, `update_link` = that release's
+versioned .xpi). The `version` in `manifest.json` in the repository is a
+placeholder.
+
+Rules that keep updates working:
+
+- The gecko id `canvas-bridge@vibe-herald.onlycs` never changes: updates
+  match on it, and a new id is a different add-on.
+- These are the only releases in the repository: `releases/latest` must be
+  the newest extension release.
+- Firefox follows GitHub's redirects for both the update check and the
+  download (`AddonUpdateChecker` uses a redirect-following request; its
+  certificate check on Zen/LibreWolf, where `extensions.update.requireBuiltInCerts`
+  defaults to true, only needs a built-in root CA, which github.com and its
+  asset host have), so Herald does not need to mirror anything.
 
 ## Set up
 
@@ -71,8 +121,13 @@ Release builds of Firefox and Zen install only signed add-ons.
 ## Development
 
     node --test browser/canvas-bridge/test/lib.test.js
-    npx web-ext lint --source-dir browser/canvas-bridge --ignore-files "test/**"
-    npx web-ext run  --source-dir browser/canvas-bridge     # a scratch Firefox
+    python3 tools/ext_release.py stage browser/canvas-bridge build/src 1.0.0
+    npx web-ext lint  --source-dir build/src --self-hosted --warnings-as-errors
+    npx web-ext build --source-dir build/src --artifacts-dir dist
+    npx web-ext run   --source-dir browser/canvas-bridge     # a scratch Firefox
+
+(`--self-hosted`: without it the linter rejects `update_url`, which only
+add-ons hosted on addons.mozilla.org must not have.)
 
 `lib.js` holds the pure logic (origins, which cookies count, the wire format)
 and is what the unit tests cover. `manifest.json` is Manifest V2 with a
