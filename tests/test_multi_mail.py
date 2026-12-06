@@ -94,7 +94,7 @@ class AccountConfig(Accounts):
         self.assertEqual(self.gm.logins, [LOGIN])
 
 
-class Collecting(Accounts):
+class CollectBase(Accounts):
     def setUp(self):
         super().setUp()
         shared = fakepim.message(frm="Prof <prof@umd.edu>", to=UMD, subject="Midterm moved",
@@ -114,6 +114,9 @@ class Collecting(Accounts):
     def messages(self):
         return [(r["external_id"], json.loads(r["data"])) for r in self.con.execute(
             "SELECT * FROM facts WHERE source='mail' AND kind='message'")]
+
+
+class Collecting(CollectBase):
 
     def test_both_accounts_are_read_and_kept_apart(self):
         result = self.run_once()
@@ -175,7 +178,7 @@ class Collecting(Accounts):
         self.assertEqual({d["account"] for _, d in self.messages()}, {"purelymail"})
 
 
-class Writing(Collecting):
+class WriteBase(CollectBase):
     def setUp(self):
         super().setUp()
         self.run_once()
@@ -187,6 +190,9 @@ class Writing(Collecting):
     def umd_key(self, msgid):
         return next(k for k, d in self.messages() if d["account"] == "umd" and d["message_id"] == msgid)
 
+
+
+class Writing(WriteBase):
     def test_a_reply_is_drafted_in_the_account_its_thread_came_from(self):
         out = pimwrite.mail_draft(self.con, actor="t", to="prof@umd.edu", subject="Re: Midterm moved",
                                   body="Thanks!", in_reply_to="<r@umd.edu>")
@@ -218,7 +224,7 @@ class Writing(Collecting):
                              from_="dean@umd.edu")
 
 
-class Sending(Writing):
+class Sending(WriteBase):
     def setUp(self):
         super().setUp()
         self.gsmtp = fakepim.FakeGmailSMTP(self.gm)

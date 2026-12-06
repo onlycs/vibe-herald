@@ -98,9 +98,12 @@ def _existing(con, key: str) -> dict | None:
     return json.loads(row["data"] or "{}") if row else None
 
 
-def _flags_state(flags: list[str]) -> dict:
+def _flags_state(flags: list[str], gm_labels: list[str] | None = None) -> dict:
+    """What a folder's flags say. Gmail's labels (X-GM-LABELS, without its
+    system ones like \\Inbox) count as keywords."""
     lowered = {f.lower() for f in flags}
-    keywords = sorted(f for f in flags if not f.startswith("\\") and not f.startswith("$"))
+    keywords = sorted({f for f in flags if not f.startswith("\\") and not f.startswith("$")}
+                      | {g for g in (gm_labels or []) if not g.startswith("\\")})
     return {"unread": "\\seen" not in lowered, "flagged": "\\flagged" in lowered,
             "answered": "\\answered" in lowered, "keywords": keywords}
 
@@ -131,10 +134,8 @@ def _store(con, key: str, parsed: dict, folder: pim.Folder, uid: int, validity: 
            flags: list[str], folders: dict, acct: pim.Account, gm: dict | None = None) -> None:
     old = _existing(con, key) or {}
     locations = dict(old.get("locations") or {})
-    locations[folder.name] = {"uid": uid, "uidvalidity": validity, **_flags_state(flags)}
-    if gm and gm.get("gm_labels") is not None:
-        locations[folder.name]["keywords"] = sorted(
-            set(locations[folder.name]["keywords"]) | {l for l in gm["gm_labels"] if not l.startswith("\\")})
+    locations[folder.name] = {"uid": uid, "uidvalidity": validity,
+                              **_flags_state(flags, (gm or {}).get("gm_labels"))}
     text = parsed["text"]
     data = {
         "snippet": mailtext.compact(text)[:300],
@@ -159,7 +160,7 @@ def _store(con, key: str, parsed: dict, folder: pim.Folder, uid: int, validity: 
                 title=parsed["subject"], body=text[:mailtext.MAX_CHARS] or None, data=data)
 
 
-def _relocate(con, folder: pim.Folder, validity: str, present: dict[int, list[str]],
+def _relocate(con, folder: pim.Folder, validity: str, present: dict[int, tuple],
               window_start: str, folders: dict, acct: pim.Account) -> tuple[int, int]:
     """Drop this folder from messages no longer in it; refresh flags on the rest."""
     moved = refreshed = 0
@@ -175,7 +176,7 @@ def _relocate(con, folder: pim.Folder, validity: str, present: dict[int, list[st
             continue
         uid = int(loc.get("uid") or 0)
         if str(loc.get("uidvalidity")) == validity and uid in present:
-            new = _flags_state(present[uid])
+            new = _flags_state(*present[uid])
             if any(loc.get(k) != v for k, v in new.items()):
                 loc.update(new)
                 refreshed += 1
@@ -297,9 +298,10 @@ def _collect_account(con, acct: pim.Account, prev: dict, *, reconcile: bool, fac
 
             # What moved, and what was read or labelled elsewhere.
             present_uids = pim.search_uids(client, "SINCE", _since(THREAD_DAYS))
-            flags = pim.fetch(client, present_uids, items="(UID FLAGS)", chunk=500) \
-                if present_uids else {}
-            present = {u: (flags.get(u) or {}).get("flags") or [] for u in present_uids}
+            flags = pim.fetch(client, present_uids, items=pim.GMAIL_FLAGS if gmail else "(UID FLAGS)",
+                              chunk=500) if present_uids else {}
+            present = {u: ((flags.get(u) or {}).get("flags") or [], (flags.get(u) or {}).get("gm_labels"))
+                       for u in present_uids}
             moved, refreshed = _relocate(con, folder, validity, present, window_start, by_name, acct)
             counts["moved"] += moved
             counts["flags refreshed"] += refreshed
