@@ -97,8 +97,18 @@ def _client() -> dav.Client:
     return _CLIENT
 
 
-def _imap():
-    return pim.imap()
+def _imap(acct=None):
+    return pim.imap(acct=acct)
+
+
+def _fact_account(fact: dict) -> pim.Account:
+    """The account a stored message came from. Facts from before accounts
+    name the default account by its login, or nothing."""
+    try:
+        return pim.account(fact.get("account"))
+    except LookupError:
+        raise LookupError(f"that message came from mail account {fact.get('account')!r}, "
+                          f"which is no longer configured") from None
 
 
 def _log(con, actor: str, tier: str, kind: str, target: str, summary: str,
@@ -873,11 +883,18 @@ def mail_label(con, *, actor: str, message: str, label: str,
                remove: bool = False, tier: str = "amber") -> dict:
     """Add (or remove) one label, as an IMAP keyword, on one message."""
     fact = _message_fact(con, message)
+    acct = _fact_account(fact)
     kw = keyword(label)
-    with _imap() as client:
+    with _imap(acct) as client:
         folder, uid = _locate(client, fact, pim.folders(client))
-        _check(client.uid("STORE", str(uid), "-FLAGS" if remove else "+FLAGS", f"({kw})"),
-               "STORE")
+        if acct.gmail and pim.has_gmail_ext(client):
+            # Gmail ignores IMAP keywords; its labels are X-GM-LABELS.
+            kw = label.strip()
+            _check(client.uid("STORE", str(uid), "-X-GM-LABELS" if remove else "+X-GM-LABELS",
+                              f"({pim.quote(pim.mutf7_encode(kw))})"), "STORE")
+        else:
+            _check(client.uid("STORE", str(uid), "-FLAGS" if remove else "+FLAGS", f"({kw})"),
+                   "STORE")
     labels = set(fact.get("labels") or [])
     labels = labels - {kw} if remove else labels | {kw}
     _update_fact(con, fact, labels=sorted(labels))
@@ -892,7 +909,7 @@ def mail_label(con, *, actor: str, message: str, label: str,
 def mail_mark_read(con, *, actor: str, message: str, read: bool = True,
                    tier: str = "amber") -> dict:
     fact = _message_fact(con, message)
-    with _imap() as client:
+    with _imap(_fact_account(fact)) as client:
         folder, uid = _locate(client, fact, pim.folders(client))
         _check(client.uid("STORE", str(uid), "+FLAGS" if read else "-FLAGS", "(\\Seen)"),
                "STORE")
@@ -909,9 +926,9 @@ def _create_folder(client, con, actor: str, name: str) -> None:
          f"mail-folder:{name}")
 
 
-def mail_folder_create(con, *, actor: str, name: str) -> dict:
+def mail_folder_create(con, *, actor: str, name: str, account: str | None = None) -> dict:
     """Create a folder. Amber: only the user sees it, and deleting it is easy."""
-    with _imap() as client:
+    with _imap(account) as client:
         if pim.by_name(pim.folders(client), name):
             return {"folder": name, "created": False}
         _create_folder(client, con, actor, name)
@@ -935,9 +952,10 @@ def mail_move(con, *, actor: str, message: str, folder: str, create: bool = Fals
     """File one message into another folder. `folder` is a name or a special
     use (`\\Archive`, `\\Trash`). Creates a named folder only if asked."""
     fact = _message_fact(con, message)
-    with _imap() as client:
+    acct = _fact_account(fact)
+    with _imap(acct) as client:
         listed = pim.folders(client)
-        target = pim.special(listed, folder.lower()) if folder.startswith("\\") \
+        target = pim.special(listed, folder.lower(), acct) if folder.startswith("\\") \
             else pim.by_name(listed, folder)
         if target is None:
             if not create or folder.startswith("\\"):
@@ -970,16 +988,26 @@ def mail_trash(con, *, actor: str, message: str, tier: str = "amber") -> dict:
 
 def compose(*, to: str, subject: str, body: str, cc: str | None = None,
             in_reply_to: str | None = None, references: str | None = None,
-            attachments: list[str] | None = None) -> EmailMessage:
-    """The message a draft or a send carries. Shared with red.py's mail.send."""
+            attachments: list[str] | None = None, account=None,
+            from_: str | None = None) -> EmailMessage:
+    """The message a draft or a send carries. Shared with red.py's mail.send.
+
+    From is the account's sending address (`pim.send_from`), or `from_`,
+    which must be one of the account's own addresses: Herald never puts an
+    address on a message that the account does not own."""
+    acct = pim.account(account)
+    sender = from_ or pim.send_from(acct)[0]
+    allowed = {x.lower() for x in (acct.address, acct.username, *acct.aliases) if x}
+    if sender.lower() not in allowed:
+        raise PermissionError(f"{sender} is not an address of mail account {acct.id!r}")
     msg = EmailMessage()
-    msg["From"] = pim.username()
+    msg["From"] = sender
     msg["To"] = to
     if cc:
         msg["Cc"] = cc
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=True)
-    domain = (pim.username().split("@", 1)[-1] or None) if pim.username() else None
+    domain = sender.split("@", 1)[-1] or None
     msg["Message-ID"] = make_msgid(domain=domain)
     refs = (references or "").strip()
     if in_reply_to:
@@ -1002,7 +1030,7 @@ def mail_draft(con, *, actor: str, to: str, subject: str, body: str,
                cc: str | None = None, in_reply_to: str | None = None,
                references: str | None = None, tier: str = "green",
                attachments: list[str] | None = None,
-               draft_id: str | None = None) -> dict:
+               draft_id: str | None = None, account: str | None = None) -> dict:
     """Save a draft in the Drafts folder. Green: only the user sees it until sent.
 
     With `draft_id` (the Message-ID a previous call returned), the old draft is
@@ -1015,12 +1043,15 @@ def mail_draft(con, *, actor: str, to: str, subject: str, body: str,
     """
     if draft_id is not None and (not isinstance(draft_id, str) or not draft_id.strip()):
         raise ValueError("draft_id must be a nonempty string")
+    # A reply is drafted in the account its thread came from.
+    acct = pim.account(account) if account else (pim.account_of_message(con, in_reply_to)
+                                                 or pim.default_account())
     msg = compose(to=to, subject=subject, body=body, cc=cc, in_reply_to=in_reply_to,
-                  references=references, attachments=attachments)
+                  references=references, attachments=attachments, account=acct)
     raw = msg.as_bytes(policy=email_policy.SMTP)
-    with _imap() as client:
+    with _imap(acct) as client:
         listed = pim.folders(client)
-        drafts = pim.special(listed, "\\drafts")
+        drafts = pim.special(listed, "\\drafts", acct)
         if drafts is None:
             raise RuntimeError("no Drafts folder; set mail.drafts_folder to an existing folder")
         _check(client.append(drafts.wire, "(\\Draft \\Seen)", None, raw), "APPEND")
@@ -1033,9 +1064,11 @@ def mail_draft(con, *, actor: str, to: str, subject: str, body: str,
                     _check(client.uid("EXPUNGE", str(uid)), "UID EXPUNGE")
                 replaced = True
     verb = "updated draft" if replaced else "drafted"
+    where = "" if acct.default else f" in {acct.address}"
     _log(con, actor, tier, "mail.draft", to,
-         f"{verb} '{subject[:60]}' to {to}", f"mail-draft:{msg['Message-ID']}")
-    return {"id": msg["Message-ID"], "folder": drafts.name, "replaced": replaced}
+         f"{verb} '{subject[:60]}' to {to}{where}", f"mail-draft:{msg['Message-ID']}")
+    return {"id": msg["Message-ID"], "folder": drafts.name, "replaced": replaced,
+            "account": acct.id, "from": msg["From"]}
 
 
 # --------------------------------------------------------------------------

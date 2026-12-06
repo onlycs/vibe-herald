@@ -335,6 +335,11 @@ def my_addresses() -> set[str]:
     return out
 
 
+def getaddr(value: str) -> str:
+    from email.utils import parseaddr  # noqa: PLC0415
+    return parseaddr(str(value or ""))[1]
+
+
 def account_of_message(con, message_id: str | None) -> Account | None:
     """The account a message (by its Message-ID header) was read from, so a
     reply goes out from the account the thread came from."""

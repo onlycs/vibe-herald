@@ -1618,9 +1618,14 @@ def cmd_act(args) -> int:
             print("mail-send needs --body or --body-file", file=sys.stderr)
             return 1
         payload = {"to": args.to, "subject": args.subject, "body": body}
-        for key in ("cc", "in_reply_to", "references"):
-            if getattr(args, key):
+        for key in ("cc", "in_reply_to", "references", "account"):
+            if getattr(args, key, None):
                 payload[key] = getattr(args, key)
+        try:
+            payload = red.prepare_mail(payload)
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         result = red.run("mail.send", payload, actor=args.actor,
                          timeout=args.timeout, topic=args.topic)
     elif args.kind == "issue-open":
@@ -2735,6 +2740,8 @@ def main() -> int:
     ms.add_argument("--cc")
     ms.add_argument("--in-reply-to", help="Message-ID header being replied to")
     ms.add_argument("--references", help="the References header of the message replied to")
+    ms.add_argument("--account", help="mail account id (default: the account the replied-to "
+                                      "message came from, else the default account)")
     issue = act_sub.add_parser("issue-open", parents=[common],
                                help="red: file a GitHub issue after a tap on its exact text")
     issue.add_argument("--repo", required=True, help="GitHub owner/repo")

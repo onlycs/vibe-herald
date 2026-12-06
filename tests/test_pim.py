@@ -118,8 +118,9 @@ class MailCollector(Base):
         self.assertFalse(threads["Weekly"]["awaiting_reply"])
         self.assertFalse(threads["Re: Report"]["awaiting_reply"])     # answered from Sent
         cursor = json.loads(result["_cursor"])
-        self.assertEqual(cursor["folders"]["INBOX"], {"uidvalidity": "100", "last_uid": 3})
-        self.assertEqual(sorted(cursor["folders"]), ["INBOX", "Sent"])
+        folders = cursor["accounts"]["purelymail"]["folders"]
+        self.assertEqual(folders["INBOX"], {"uidvalidity": "100", "last_uid": 3})
+        self.assertEqual(sorted(folders), ["INBOX", "Sent"])
 
     def test_collecting_never_changes_the_mailbox(self):
         self.run_once()
@@ -185,7 +186,7 @@ class MailDoor(Base):
         self.imap.boxes["INBOX"].add(fakepim.message(subject="Event flyer", msgid="<a@x>"))
         mail_collector.collect(self.con, factory=self.imap)
         self.key = pim.message_key("<a@x>", "")
-        p = mock.patch.object(pimwrite, "_imap", lambda: pim.imap(self.imap))
+        p = mock.patch.object(pimwrite, "_imap", lambda acct=None: pim.imap(self.imap, acct=acct))
         p.start()
         self.addCleanup(p.stop)
 
@@ -264,8 +265,8 @@ class SendIsRed(unittest.TestCase):
         for target, attr, value in (
                 (red.db, "session", session), (red.approvals, "get", get),
                 (config, "secret", lambda path, default=None: SECRETS.get(path, default)),
-                (pim, "smtp", lambda: self.smtp),
-                (pim, "imap", lambda: contextlib.nullcontext(self.imap))):
+                (pim, "smtp", lambda *a, **k: self.smtp),
+                (pim, "imap", lambda *a, **k: contextlib.nullcontext(self.imap))):
             p = mock.patch.object(target, attr, value)
             p.start()
             self.addCleanup(p.stop)

@@ -39,6 +39,17 @@ and the user has not answered.
 
 The raw message is cached under `ledger/raw/mail/` (mode 600) for the scout
 cycle's images and attachments, and pruned after `mail.cache_days`.
+
+**Several accounts.** Every configured account in `pim.accounts()` is read in
+turn (the default Purelymail one, then `mail.accounts`), each with its own
+cursor (`{"accounts": {id: {"username", "folders"}}}`; the single-account
+cursor of before is read as the default account's). Facts carry `account`
+(the id) and `account_address`; message and thread keys of non-default
+accounts are salted with the account id, so nothing merges across accounts.
+One account failing (a revoked app password) does not stop the others: the
+pass reports it and is marked incomplete. Gmail accounts with X-GM-EXT-1 also
+fetch X-GM-MSGID (the key), X-GM-THRID (the thread) and X-GM-LABELS (into
+`labels`).
 """
 
 from __future__ import annotations
@@ -70,6 +81,15 @@ CACHE_DAYS = 45
 
 def _since(days: int) -> str:
     return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%d-%b-%Y")
+
+
+def _mine(data: dict, acct: pim.Account) -> bool:
+    """Whether a stored message belongs to this account. Facts from before
+    accounts name the default account by its login, or nothing."""
+    owner = data.get("account")
+    if owner == acct.id:
+        return True
+    return acct.default and (not owner or owner == acct.username)
 
 
 def _existing(con, key: str) -> dict | None:
@@ -108,10 +128,13 @@ def _derive(data: dict, folders: dict[str, pim.Folder]) -> dict:
 
 
 def _store(con, key: str, parsed: dict, folder: pim.Folder, uid: int, validity: str,
-           flags: list[str], folders: dict) -> None:
+           flags: list[str], folders: dict, acct: pim.Account, gm: dict | None = None) -> None:
     old = _existing(con, key) or {}
     locations = dict(old.get("locations") or {})
     locations[folder.name] = {"uid": uid, "uidvalidity": validity, **_flags_state(flags)}
+    if gm and gm.get("gm_labels") is not None:
+        locations[folder.name]["keywords"] = sorted(
+            set(locations[folder.name]["keywords"]) | {l for l in gm["gm_labels"] if not l.startswith("\\")})
     text = parsed["text"]
     data = {
         "snippet": mailtext.compact(text)[:300],
@@ -125,16 +148,19 @@ def _store(con, key: str, parsed: dict, folder: pim.Folder, uid: int, validity: 
         "in_reply_to": parsed["in_reply_to"], "references": parsed["references"],
         "from_me": parsed["from_me"] or folder.use() == "\\sent",
         "bulk": parsed["bulk"],
-        "account": pim.username(),
+        "account": acct.id,
+        "account_address": acct.address,
         "locations": locations,
     }
+    if gm:
+        data.update({k: gm[k] for k in ("gm_msgid", "gm_thrid") if gm.get(k)})
     _derive(data, folders)
     db.put_fact(con, NAME, "message", external_id=key, ts=parsed["ts"],
                 title=parsed["subject"], body=text[:mailtext.MAX_CHARS] or None, data=data)
 
 
 def _relocate(con, folder: pim.Folder, validity: str, present: dict[int, list[str]],
-              window_start: str, folders: dict) -> tuple[int, int]:
+              window_start: str, folders: dict, acct: pim.Account) -> tuple[int, int]:
     """Drop this folder from messages no longer in it; refresh flags on the rest."""
     moved = refreshed = 0
     rows = con.execute(
@@ -142,6 +168,8 @@ def _relocate(con, folder: pim.Folder, validity: str, present: dict[int, list[st
         " AND ts >= ?", (NAME, window_start)).fetchall()
     for r in rows:
         data = json.loads(r["data"] or "{}")
+        if not _mine(data, acct):
+            continue
         loc = (data.get("locations") or {}).get(folder.name)
         if not loc:
             continue
@@ -180,6 +208,7 @@ def _threads(con) -> tuple[int, int]:
         if d.get("in_trash") or d.get("in_spam"):
             continue
         threads.setdefault(d.get("thread_id") or "?", []).append({
+            "account": d.get("account"), "account_address": d.get("account_address"),
             "ts": r["ts"] or "", "from": d.get("from"), "from_me": bool(d.get("from_me")),
             "bulk": bool(d.get("bulk")), "in_inbox": bool(d.get("in_inbox")),
             "subject": r["title"],
@@ -193,6 +222,7 @@ def _threads(con) -> tuple[int, int]:
         needs_reply = (not last["from_me"]) and last["in_inbox"] and not last["bulk"]
         awaiting += int(needs_reply)
         rows.append(dict(external_id=tid, ts=last["ts"] or None, title=last["subject"], data={
+            "account": last["account"], "account_address": last["account_address"],
             "messages": len(msgs), "last_from": last["from"], "last_from_me": last["from_me"],
             "bulk": last["bulk"], "in_inbox": last["in_inbox"], "awaiting_reply": needs_reply,
             "user_has_replied": any(m["from_me"] for m in msgs),
@@ -208,21 +238,29 @@ def _utc(ts: str) -> str:
         return ts or ""
 
 
-def collect(con, *, reconcile: bool = False, factory=None) -> dict:
-    previous = json.loads(collector.cursor(con, NAME) or "{}")
-    account = pim.username()
-    state = previous.get("folders", {}) if previous.get("account") == account else {}
+def _previous(con) -> dict[str, dict]:
+    """{account id: {"username", "folders"}} from the saved cursor."""
+    raw = json.loads(collector.cursor(con, NAME) or "{}")
+    if "accounts" in raw:
+        return raw["accounts"] or {}
+    if raw.get("folders"):          # the single-account cursor from before
+        return {pim.DEFAULT_ID: {"username": raw.get("account"), "folders": raw["folders"]}}
+    return {}
+
+
+def _collect_account(con, acct: pim.Account, prev: dict, *, reconcile: bool, factory,
+                     counts: dict, labels: list) -> dict:
+    """Read one account. Returns its cursor entry."""
+    state = prev.get("folders", {}) if prev.get("username") == acct.username else {}
     initial_days = int(config.get("mail.initial_days") or INITIAL_DAYS)
     batch = int(config.get("mail.batch_per_folder") or BATCH)
     window_start = (dt.datetime.now(config.tz()) - dt.timedelta(days=THREAD_DAYS)).isoformat()
-
-    counts = {"mode": "reconcile" if reconcile else "incremental" if state else "full",
-              "fetched": 0, "moved": 0, "flags refreshed": 0, "pending": 0, "reread": 0}
     cursor: dict[str, dict] = {}
-    with pim.imap(factory) as client:
+    with pim.imap(factory, acct=acct) as client:
+        gmail = acct.gmail and pim.has_gmail_ext(client)
         listed = pim.folders(client)
         by_name = {f.name: f for f in listed}
-        wanted = pim.reading(listed)
+        wanted = pim.reading(listed, acct)
         for folder in wanted:
             validity = pim.select(client, folder)
             old = state.get(folder.name) or {}
@@ -237,7 +275,7 @@ def collect(con, *, reconcile: bool = False, factory=None) -> dict:
             if len(uids) > batch:
                 counts["pending"] += len(uids) - batch
                 uids = uids[:batch]
-            got = pim.fetch(client, uids)
+            got = pim.fetch(client, uids, items=pim.GMAIL_FETCH) if gmail else pim.fetch(client, uids)
             for uid in uids:
                 item = got.get(uid)
                 if not item or not item.get("raw"):
@@ -245,9 +283,14 @@ def collect(con, *, reconcile: bool = False, factory=None) -> dict:
                     # nothing will ever arrive under this UID.
                     last = max(last, uid)
                     continue
-                parsed = pim.parse(item["raw"], internaldate=item.get("internaldate"))
-                key = pim.message_key(parsed["message_id"], f"{account}:{folder.name}:{validity}:{uid}")
-                _store(con, key, parsed, folder, uid, validity, item.get("flags") or [], by_name)
+                parsed = pim.parse(item["raw"], internaldate=item.get("internaldate"), acct=acct,
+                                   gm_thrid=item.get("gm_thrid") if gmail else None)
+                key = pim.message_key(parsed["message_id"],
+                                      f"{acct.username}:{folder.name}:{validity}:{uid}", acct,
+                                      item.get("gm_msgid") if gmail else None)
+                gm = {k: item.get(k) for k in ("gm_msgid", "gm_thrid", "gm_labels")} if gmail else None
+                _store(con, key, parsed, folder, uid, validity, item.get("flags") or [], by_name,
+                       acct, gm)
                 pim.cache_put(key, item["raw"])
                 counts["fetched"] += 1
                 last = max(last, uid)
@@ -257,20 +300,59 @@ def collect(con, *, reconcile: bool = False, factory=None) -> dict:
             flags = pim.fetch(client, present_uids, items="(UID FLAGS)", chunk=500) \
                 if present_uids else {}
             present = {u: (flags.get(u) or {}).get("flags") or [] for u in present_uids}
-            moved, refreshed = _relocate(con, folder, validity, present, window_start, by_name)
+            moved, refreshed = _relocate(con, folder, validity, present, window_start, by_name, acct)
             counts["moved"] += moved
             counts["flags refreshed"] += refreshed
             cursor[folder.name] = {"uidvalidity": validity, "last_uid": last}
+    prefix = "" if acct.default else f"{acct.id}:"
+    labels += [dict(external_id=prefix + f.name, title=f.name,
+                    data={"type": "folder", "special_use": f.use(), "read": f in wanted,
+                          "account": acct.id})
+               for f in listed]
+    return {"username": acct.username, "folders": cursor}
 
-    db.replace_facts(con, NAME, "label", [
-        dict(external_id=f.name, title=f.name,
-             data={"type": "folder", "special_use": f.use(), "read": f in wanted})
-        for f in listed])
+
+def collect(con, *, reconcile: bool = False, factory=None, accounts=None) -> dict:
+    previous = _previous(con)
+    accts = accounts if accounts is not None else pim.configured_accounts()
+    if not accts:
+        raise pim.NotConfigured("no mail account has a login yet: `herald setup --step mail`")
+    counts = {"mode": "reconcile" if reconcile else "incremental" if previous else "full",
+              "accounts": len(accts), "fetched": 0, "moved": 0, "flags refreshed": 0,
+              "pending": 0, "reread": 0}
+    cursors: dict[str, dict] = {}
+    labels: list[dict] = []
+    failed: dict[str, str] = {}
+    for acct in accts:
+        try:
+            cursors[acct.id] = _collect_account(con, acct, previous.get(acct.id) or {},
+                                                reconcile=reconcile, factory=factory,
+                                                counts=counts, labels=labels)
+        except Exception as exc:  # noqa: BLE001 -- one account must not stop the others
+            if len(accts) == 1:
+                raise
+            failed[acct.id] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            if acct.id in previous:
+                cursors[acct.id] = previous[acct.id]
+    if len(failed) == len(accts):
+        raise RuntimeError("every mail account failed: " + "; ".join(f"{k}: {v}" for k, v in failed.items()))
+    for acct_id in failed:
+        # Keep the labels of an account that could not be read this pass.
+        for r in con.execute("SELECT external_id, title, data FROM facts WHERE source=? AND kind='label'",
+                             (NAME,)).fetchall():
+            data = json.loads(r["data"] or "{}")
+            if data.get("account", pim.DEFAULT_ID) == acct_id:
+                labels.append(dict(external_id=r["external_id"], title=r["title"], data=data))
+    db.replace_facts(con, NAME, "label", labels)
     counts["threads"], counts["awaiting reply"] = _threads(con)
     pim.cache_prune(int(config.get("mail.cache_days") or CACHE_DAYS))
-    counts["_cursor"] = json.dumps({"account": account, "folders": cursor}, sort_keys=True)
-    counts["_sync"] = {"complete": True, "pending": counts["pending"],
-                       "coverage": {"mode": counts["mode"], "folders": sorted(cursor)}}
+    if failed:
+        counts["failed accounts"] = failed
+    counts["_cursor"] = json.dumps({"accounts": cursors}, sort_keys=True)
+    counts["_sync"] = {"complete": not failed, "pending": counts["pending"],
+                       "coverage": {"mode": counts["mode"],
+                                    "accounts": {k: sorted((v.get("folders") or {}))
+                                                 for k, v in cursors.items()}}}
     return counts
 
 

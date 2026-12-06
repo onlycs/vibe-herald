@@ -151,9 +151,15 @@ def _logins(use_cache: bool) -> list[Check]:
     for row in provider_checks():
         out.append(Check(row["name"], row["ok"], row["detail"] if row["ok"] else row["fix"]))
     from herald import pim  # noqa: PLC0415
-    out.append(Check("mail account", pim.available(),
-                     f"{pim.username()}" if pim.available() else "`herald setup --step mail`",
-                     fatal=False))
+    for a in pim.accounts():
+        name = "mail account" if a.default else f"mail account {a.id}"
+        out.append(Check(name, a.configured,
+                         a.label() if a.configured else
+                         ("`herald setup --step mail`" if a.default else
+                          f"secrets mail_accounts.{a.id}.username and .password"),
+                         fatal=False))
+    for problem in pim.account_problems():
+        out.append(Check("mail.accounts", False, problem, fatal=False))
     try:
         config.LOGS.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps({"ts": time.time(), "checks": [asdict(c) for c in out]}))

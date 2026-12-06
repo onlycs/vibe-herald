@@ -55,10 +55,11 @@ BUILTIN: tuple[Capability, ...] = (
     Capability(
         key="mail",
         title="Mail",
-        summary="Your mailbox over IMAP (Purelymail by default): recent mail, "
-                "and which threads are waiting on you. The spine of everything "
-                "else: without it Herald knows nothing about your days.",
-        secrets=("purelymail.username", "purelymail.password"),
+        summary="Your mailboxes over IMAP (Purelymail by default, plus any in "
+                "mail.accounts): recent mail, and which threads are waiting on you. "
+                "The spine of everything else: without it Herald knows nothing "
+                "about your days.",
+        probe="mail",
         setup_hint="herald setup --step mail",
     ),
     Capability(
@@ -198,6 +199,13 @@ def missing(key: str) -> str | None:
         resolved = _resolve_file(pattern)
         if not resolved.exists():
             return f"{resolved} is missing"
+    if cap.probe == "mail":
+        from . import pim  # noqa: PLC0415
+        if not pim.any_available():
+            missing = [k for k in ("purelymail.username", "purelymail.password")
+                       if not config.secret(k)]
+            return ("no mail account has a login: missing " + ", ".join(missing or ["a password"])
+                    + " (or mail_accounts.<id>.username and .password for another account)")
     if cap.probe == "chat":
         from . import chat  # noqa: PLC0415
         if not chat.available():
