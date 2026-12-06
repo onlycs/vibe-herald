@@ -15,7 +15,22 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
-from herald import mcpserver  # noqa: E402
+from herald import config, mcpserver  # noqa: E402
+
+#: What herald-mcp itself keeps: its own listening settings. Everything else a
+#: secret (the OpenCode password above all) is dropped before it serves, by
+#: re-executing with a clean environment, so not even /proc/<its pid>/environ
+#: holds it. Its tools get less still (mcpserver._env).
+OWN = {"HERALD_MCP_TOKEN", "HERALD_MCP_PRIVATE_TOKEN", "HERALD_MCP_PORT", "HERALD_MCP_HOST",
+       "HERALD_MCP_QUIET"}
+
+
+def clean_start() -> None:
+    import os  # noqa: PLC0415
+    env = config.tool_env(keep=OWN)
+    if env != dict(os.environ):
+        os.execve(sys.executable, [sys.executable, str(pathlib.Path(__file__).resolve()),
+                                   *sys.argv[1:]], env)
 
 
 def main(argv: list[str]) -> int:
@@ -25,6 +40,7 @@ def main(argv: list[str]) -> int:
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__)
         return 0
+    clean_start()
     return mcpserver.serve()
 
 

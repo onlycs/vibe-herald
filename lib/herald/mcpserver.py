@@ -211,15 +211,15 @@ def session_env(session_id: str | None) -> dict:
 
 
 def _env(private: bool) -> dict:
-    env = config.agent_env()
+    """What a tool's subprocess sees: `config.tool_env` (an allowlist, never
+    the OpenCode password, the MCP tokens or anything named like a secret),
+    Herald's paths, and the calling turn's chat topic."""
+    env = config.tool_env(config.agent_env())
     root = str(config.ROOT)
     env["HERALD_ROOT"] = root
     env["HERALD_HOME"] = str(config.HOME)
     bins = [f"{root}/bin", f"{root}/venv/bin"]
     env["PATH"] = ":".join(bins + [env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"])
-    env.pop("HERALD_MCP_TOKEN", None)
-    env.pop("HERALD_MCP_PRIVATE_TOKEN", None)
-    env.pop("OPENCODE_SERVER_PASSWORD", None)
     for key in SESSION_ENV_KEYS:
         env.pop(key, None)
     env.update(session_env(getattr(_call, "session", None)))
@@ -454,6 +454,8 @@ def glob_paths(pattern: str, path: str | None = None, private: bool = False) -> 
         base, pattern = pathlib.Path("/"), pattern.lstrip("/")
     hits = []
     for p in base.glob(pattern):
+        if _is_secret(str(p)):
+            continue
         try:
             hits.append((p.stat().st_mtime, p))
         except OSError:
@@ -471,9 +473,12 @@ def grep_paths(pattern: str, path: str | None = None, include: str | None = None
     base = resolve(path) if path else config.ROOT
     _check("Read", {"file_path": str(base)}, str(config.ROOT), private)
     limit = max(1, min(int(limit or 200), 2000))
+    hidden = _secret_paths_under(base)
     rg = shutil.which("rg")
     if rg:
         argv = [rg, "-n", "--no-heading", "--color", "never", "-m", str(limit)]
+        for p in hidden:
+            argv += ["-g", "!" + os.path.relpath(p, base)]
         if ignore_case:
             argv.append("-i")
         if include:
@@ -486,7 +491,7 @@ def grep_paths(pattern: str, path: str | None = None, include: str | None = None
         lines = []
         files = [base] if base.is_file() else base.rglob(include or "*")
         for f in files:
-            if not f.is_file() or ".git" in f.parts:
+            if not f.is_file() or ".git" in f.parts or _is_secret(str(f)):
                 continue
             try:
                 for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
@@ -496,8 +501,34 @@ def grep_paths(pattern: str, path: str | None = None, include: str | None = None
                 continue
             if len(lines) >= limit:
                 break
-    lines = [line[:MAX_LINE] for line in lines[:limit]]
+    lines = [line[:MAX_LINE] for line in lines[:limit]
+             if not _is_secret(line.split(":", 1)[0])]
     return "\n".join(lines) or "no matches"
+
+
+def _secret_roots() -> list[str]:
+    try:
+        from . import safety  # noqa: PLC0415
+        return safety.load(str(config.ROOT), str(config.HOME)).secret_paths
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _is_secret(path: str) -> bool:
+    from . import safety  # noqa: PLC0415
+    return bool(path) and safety.under(os.path.abspath(path), _secret_roots()) is not None
+
+
+def _secret_paths_under(base: pathlib.Path) -> list[str]:
+    """Literal secret paths inside `base`, to keep a recursive search out."""
+    out = []
+    b = os.path.realpath(str(base))
+    for root in _secret_roots():
+        literal = re.split(r"[*?\[]", root, maxsplit=1)[0].rstrip("/") or "/"
+        for cand in {literal, os.path.realpath(literal)}:
+            if cand != b and cand.startswith(b.rstrip("/") + "/"):
+                out.append(cand)
+    return sorted(set(out))
 
 
 def call_tool(name: str, args: dict, *, private: bool = False) -> tuple[list[dict], bool]:

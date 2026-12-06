@@ -428,8 +428,20 @@ def rule_tunnels(cmds, cwd, s: Settings, raw: str) -> list[Finding]:
     return out
 
 
+def _ancestor_of_secret(path: str, roots: list[str]) -> str | None:
+    p = os.path.realpath(path).rstrip("/") + "/"
+    for root in roots:
+        literal = re.split(r"[*?\[]", root, maxsplit=1)[0]
+        if literal.startswith(p) or os.path.realpath(literal).startswith(p):
+            return root
+    return None
+
+
 def rule_secrets(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
     out = []
+    if SECRET_NAMES.search(raw):
+        out.append(Finding("secrets", "the command names an engine credential "
+                                      "(the OpenCode password or an MCP token)"))
     for m in re.finditer(r"(?<![<])<\s*([^\s;&|<>()]+)", raw):
         tgt = norm(m.group(1).strip("'\""), cwd)
         if under(tgt, s.secret_paths):
@@ -439,10 +451,19 @@ def rule_secrets(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
             p = prog(w)
             if not w or p in HARMLESS_ON_PATH:
                 continue
+            # A recursive read of a directory that holds a credential reads it too.
+            recursive = p in RECURSIVE_READERS or (p in ("grep", "egrep", "fgrep", "cp") and any(
+                a in ("--recursive", "--archive") or
+                (a.startswith("-") and not a.startswith("--") and any(c in a for c in "rRa"))
+                for a in w[1:]))
             for path in path_args(w, cwd):
                 hit = under(path, s.secret_paths)
                 if hit:
                     out.append(Finding("secrets", f"`{p}` on {path}, a credential file"))
+                    break
+                if recursive and _ancestor_of_secret(path, s.secret_paths):
+                    out.append(Finding("secrets", f"`{p}` reads all of {path}, which holds a "
+                                                  f"credential file"))
                     break
     return out
 
@@ -722,6 +743,26 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
+def always_secret() -> list[str]:
+    """Secret paths no setting can take away: every process's environment
+    (the bridge's holds the OpenCode password), the secrets overlay mount, and
+    secrets.json."""
+    out = ["/proc/*/environ", "/proc/self/environ", "/etc/herald-secrets",
+           "$HERALD_HOME/secrets.json"]
+    overlay = os.environ.get("HERALD_SECRETS_OVERLAY")
+    if overlay:
+        out.append(overlay)
+        parent = os.path.dirname(os.path.abspath(overlay))
+        if parent.count("/") >= 2:            # a mount like /etc/herald-secrets, never / or /etc
+            out.append(parent)
+    return out
+
+
+SECRET_NAMES = re.compile(r"OPENCODE_SERVER_PASSWORD|opencode\.password|HERALD_MCP_(?:PRIVATE_)?TOKEN"
+                          r"|mcp\.(?:private_)?token|bridge\.push\.vapid_private|matrix\.(?:password|store_key)")
+RECURSIVE_READERS = {"rg", "ag", "ack", "tar", "zip", "rsync", "scp"}
+
+
 def _expand(p: str, root: str, home: str) -> str:
     p = p.replace("$HERALD_ROOT", root).replace("$HERALD_HOME", home)
     return os.path.normpath(os.path.expandvars(os.path.expanduser(p)))
@@ -788,7 +829,7 @@ def load(root: str, home: str) -> Settings:
         rules={k: v for k, v in (raw.get("rules") or {}).items() if not k.startswith("_")},
         allow_hosts=[h for h in raw.get("allow_hosts") or [] if isinstance(h, str)] + ssh_hosts(),
         protected_paths=exp(raw.get("protected_paths")),
-        secret_paths=exp(raw.get("secret_paths")),
+        secret_paths=exp(list(raw.get("secret_paths") or []) + always_secret()),
         self_paths=exp(raw.get("self_paths")),
         allowed=granted(home),
     )
