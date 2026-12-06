@@ -255,16 +255,17 @@ on the account, or let the next send discover it.
 **Canvas** (bundled, on by default) uses Angad's own browser session, no token:
 
 1. Publish port 8791 through an ingress and set `HERALD_BRIDGE_URL` to it.
-2. Install the canvas-bridge extension in Zen or LibreWolf. It is unsigned
-   and not on addons.mozilla.org: first set `xpinstall.signatures.required`
-   to `false` in `about:config` (both browsers; LibreWolf can also keep it in
-   `librewolf.overrides.cfg`), and leave it `false`, or the browser disables
-   the add-on. Then download `canvas-bridge.xpi` from the latest release
+2. Install the canvas-bridge extension in Zen or LibreWolf: download
+   `canvas-bridge.xpi` from the latest release
    (<https://github.com/onlycs/vibe-herald/releases/latest/download/canvas-bridge.xpi>)
-   and open it in the browser. It updates itself from the same releases; an
-   update that adds permissions waits for you to approve it, by design. Send
-   `/pair` to Herald and enter the bridge URL and code in its options. See
-   `browser/canvas-bridge/README.md`.
+   and open it in the browser. It is signed by Mozilla as an unlisted add-on
+   (not on addons.mozilla.org), so no `about:config` change is needed, and it
+   updates itself from the same releases; an update that adds permissions
+   waits for you to approve it, by design. Only if signing ever fails is there
+   an unsigned pre-release, which needs `xpinstall.signatures.required` =
+   `false` (kept false while it is installed); see
+   `browser/canvas-bridge/README.md`. Send `/pair` to Herald and enter the
+   bridge URL and code in its options.
 3. Open `<bridge>/push/` in that browser, enter another `/pair` code, allow
    notifications (LibreWolf: `dom.push.enabled` and
    `dom.push.connection.enabled` true first). Herald then pings it when the
