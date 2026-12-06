@@ -277,6 +277,27 @@ calendar named "UMD Campus Events" (`calendars.write.campus_event`;
 `herald calendar create "UMD Campus Events"`), and the folder campus mail is
 filed into added to `mail.folders`.
 
+## `herald dev` and `herald homelab`
+
+Herald files these requests; the chat bridge posts a card and, only after
+Angad reacts 👍 to it, sends the request to a long-lived OpenCode session with
+the server's normal permissions (model `claude-agent/opus`), then posts the
+result under the card. Nothing to set on Herald's side beyond what the bridge
+already has (`OPENCODE_SERVER_PASSWORD`). On the OpenCode side:
+
+- dev: location `/data/work` must exist (it does: the vibe-herald checkout is
+  `/data/work/vibe-herald`).
+- homelab: on first use Herald runs, on the OpenCode server, `git clone
+  git@codeberg.org:tendulkar/homelab.git /data/ops/homelab` (from `/data`), so
+  the OpenCode pod's SSH config and deploy key must reach Codeberg; the session
+  is told to read AGENTS.md and README.md first. The ServiceAccount gives it
+  exactly the access AGENTS.md describes.
+
+Optional config: `devwork.dev.location`, `devwork.homelab.location`,
+`devwork.homelab.repo`, `devwork.<target>.model`. The session ids are in
+chat state (`devwork.<target>.session`); `/dev --new ...` or `herald dev --new`
+starts a fresh one.
+
 ## Isolating herald-mcp (recommended)
 
 herald-mcp's shell is what Herald sessions run commands with. It already runs

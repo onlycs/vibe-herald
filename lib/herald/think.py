@@ -2365,15 +2365,9 @@ def delegate(text: str, *, location: str, session_id: str | None, title: str,
         if on_session:
             on_session(sid)
         sent_hook = {"done": False}
-
-        def progress(p):
-            if p.kind == "session":
-                return
-            return None
-        turn_state = dict(state=state, on_progress=progress, cancel_key=None, timeout=timeout,
+        turn_state = dict(state=state, on_progress=None, cancel_key=None, timeout=timeout,
                           idle_timeout=idle_timeout, cancelled=threading.Event(),
                           steer_queue=queue.Queue(), delivery="queue")
-        submitted: list[str] = []
         orig_prompt = client.prompt
 
         def prompt(session, message, **kw):
@@ -2383,7 +2377,7 @@ def delegate(text: str, *, location: str, session_id: str | None, title: str,
                 on_sent(session, item["id"])
             return item
         client.prompt = prompt
-        turn = _opencode_turn(client, sid, text, submitted=submitted, **turn_state)
+        turn = _opencode_turn(client, sid, text, **turn_state)
         if turn["outcome"] == "timeout":
             return {"ok": False, "session_id": sid, "text": "", "rate_limited": False,
                     "first_message": turn["first_message"],
