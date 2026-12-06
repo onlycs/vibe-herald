@@ -31,6 +31,7 @@ class FakeTransport(Transport):
         self.files: list[tuple[str, str, str | None]] = []
         self.reactions: list[tuple[str, str, str]] = []
         self.deleted: list[tuple[str, str]] = []
+        self.reply_to: dict[str, str | None] = {}       # sent message id -> what it replied to
         self.typing_calls: list[tuple[str, bool]] = []
         self.created: list[str] = []
         self.foreign: set[str] = set()
@@ -64,6 +65,7 @@ class FakeTransport(Transport):
             return failed
         mid = str(next(_ids))
         self.sent.append((conversation, text, mid))
+        self.reply_to[mid] = reply_to
         return Sent(ok=True, message_ids=[mid])
 
     def edit(self, conversation, message_id, text, *, markdown=True):

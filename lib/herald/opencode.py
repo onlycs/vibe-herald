@@ -230,6 +230,46 @@ class Client:
         out = self._request("POST", f"/api/session/{quote(session_id)}/interrupt") or {}
         return bool(out.get("interrupted"))
 
+    def fork(self, session_id: str, before: str | None = None) -> dict:
+        body = {"before": before} if before else {}
+        return (self._request("POST", f"/api/session/{quote(session_id)}/fork", body=body) or {}).get("data") or {}
+
+    def busy(self, session_id: str) -> bool:
+        t = (self.session(session_id).get("time") or {})
+        return bool(t.get("busy")) and (not t.get("idle") or t["busy"] > t["idle"])
+
+    # -- shell on the server (no model) -----------------------------------
+    def shell(self, command: str, *, directory: str, timeout_ms: int = 300_000) -> dict:
+        return (self._request("POST", "/api/shell", params=self._loc(directory),
+                              body={"command": command, "timeout": timeout_ms}) or {}).get("data") \
+            or (self._request("GET", "/api/shell", params=self._loc(directory)) or {})
+
+    def shell_status(self, shell_id: str, *, directory: str) -> dict:
+        out = self._request("GET", f"/api/shell/{quote(shell_id)}", params=self._loc(directory)) or {}
+        return out.get("data") or out
+
+    def shell_output(self, shell_id: str, *, directory: str) -> str:
+        out = self._request("GET", f"/api/shell/{quote(shell_id)}/output", params=self._loc(directory)) or {}
+        data = out.get("data") if isinstance(out, dict) else out
+        if isinstance(data, dict):
+            return str(data.get("text") or data.get("output") or data.get("content") or "")
+        return str(data or "")
+
+    def run_shell(self, command: str, *, directory: str, timeout: float = 300) -> tuple[int | None, str]:
+        """Run one command on the OpenCode server and wait. (exit code, output)."""
+        started = self.shell(command, directory=directory, timeout_ms=int(timeout * 1000))
+        sid = started.get("id") or (started.get("info") or {}).get("id")
+        if not sid:
+            raise OpenCodeError("the OpenCode server did not start the command")
+        deadline = time.monotonic() + timeout + 30
+        while time.monotonic() < deadline:
+            info = self.shell_status(sid, directory=directory)
+            info = info.get("info") or info
+            if info.get("status") not in (None, "running", "pending"):
+                return info.get("exit"), self.shell_output(sid, directory=directory)
+            time.sleep(1)
+        raise OpenCodeError("the command on the OpenCode server did not finish in time")
+
     # -- MCP --------------------------------------------------------------
     def put_mcp(self, name: str, config_: dict, directory: str) -> None:
         self._request("PUT", f"/api/experimental/mcp/{quote(name, safe='')}",

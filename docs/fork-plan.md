@@ -535,6 +535,29 @@ S2. `secrets` guard rule always (not removable by settings) covers
 S3. Same-uid limit documented; hard boundary = herald-mcp as a sidecar
     container without the password (`HERALD_MCP_SUPERVISE=0` in the main one).
 
+### herald dev / herald homelab (wip/dev-homelab)
+
+D1. Filing writes only an approval row (`dev.request`/`homelab.request`):
+    no chat, no OpenCode, no credentials, so it works from herald-mcp's
+    scrubbed shell and from sidecar mode. The bridge posts the card (every 15 s
+    it looks for unposted ones), in the filing turn's topic or the home topic.
+D2. Reaction-only cards: options `react-approve:<id>`/`react-deny:<id>`;
+    only the owner's exact 👍/👎 answers (other emoji, codes, quotes and typed
+    yes are refused with a note). 24 h TTL on card and request. Consumed
+    atomically (card, then `red.execute`'s approved->done), recorded in
+    approvals and actions. `red.request` refuses these kinds.
+D3. Execution in the bridge via `think.delegate` (think.py stays the only
+    prompter): one long-lived session per target stored in chat_state
+    (`devwork.<target>.session`), delivery `queue`, server permissions, opus.
+    Not this coordinator session: queued requests would land in a person's
+    working session. dev at /data/work; homelab at /data/ops/homelab, cloned
+    on first use via OpenCode's `/api/shell`; first prompt of a session gets a
+    preface (fork-plan for dev, AGENTS.md/README.md for homelab).
+D4. Report: final message trimmed to ~1500 chars (links removed when long) +
+    commit hashes, as a reply to the card; failures (error, usage limit, 8 h
+    still running) reported the same way. A run in flight survives a bridge
+    restart (`devwork.pending` in chat_state; `think.delegate_collect`).
+
 ## Needs from Angad
 
 - UMD Gmail (done on the deployment): config `mail.accounts` with

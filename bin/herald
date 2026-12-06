@@ -1907,6 +1907,24 @@ def _secret_in_chat(args) -> int:
     return 0
 
 
+def cmd_devwork(args) -> int:
+    """File a dev or homelab request. Nothing runs here, and nothing here holds
+    a credential: the chat bridge posts the card, and only the owner's 👍
+    reaction on it starts the work (lib/herald/devwork.py)."""
+    from herald import devwork, notify  # noqa: PLC0415
+    request = " ".join(args.request)
+    try:
+        approval_id = devwork.file(args.target, request, asker=devwork.asker_from_env(),
+                                   topic=args.topic or notify.own_topic(), new_session=args.new)
+    except (ValueError, PermissionError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"filed {args.target} request #{approval_id}. It runs only after Angad reacts 👍 to its "
+          f"card in chat (posted within a few seconds; it expires in 24 hours). Do not look for "
+          f"another way to do it; the result is posted back under the card.")
+    return 0
+
+
 def cmd_bridge(args) -> int:
     """The browser bridge. See lib/herald/browserbridge.py."""
     from herald import browserbridge as bb  # noqa: PLC0415
@@ -2830,6 +2848,14 @@ def main() -> int:
     sw = se_sub.add_parser("wait", help="block until a request is stored or expired")
     sw.add_argument("id")
     se.set_defaults(fn=cmd_secret)
+
+    for target, what in (("dev", "a change to Herald's own code (vibe-herald), by a session with push access"),
+                         ("homelab", "a change to the homelab cluster, by a session with cluster access")):
+        dv = sub.add_parser(target, help=f"file {what}; runs only after Angad reacts 👍 in chat")
+        dv.add_argument("request", nargs="+", help="what to do, in words")
+        dv.add_argument("--new", action="store_true", help=f"start a fresh {target} session for it")
+        dv.add_argument("--topic", default=None, help="chat topic for the card (default: this turn's)")
+        dv.set_defaults(fn=cmd_devwork, target=target)
 
     br = sub.add_parser("bridge", help="the browser bridge: pair the extension, push subscriptions")
     br_sub = br.add_subparsers(dest="op", required=True)

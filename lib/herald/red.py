@@ -362,8 +362,34 @@ def _perform_consent(p: dict) -> tuple[str, str]:
     return (f"consent granted: {p['question']}", "consent")
 
 
+def _render_devwork(p: dict) -> str:
+    from . import devwork  # noqa: PLC0415
+    return devwork.render(p)
+
+
+def _perform_devwork(p: dict) -> tuple[str, str]:
+    """Runs in the chat bridge (the only process with the OpenCode password),
+    after the owner's 👍 on the card. Posts the report as a reply to the card."""
+    from . import chat, devwork  # noqa: PLC0415
+    approval_id = acting()
+    try:
+        result = devwork.run(p, approval_id=approval_id)
+    except Exception as exc:  # noqa: BLE001 -- reported, never dropped
+        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "session_id": None}
+    text = devwork.report(p, result)
+    topic = p.get("topic") or chat.home_topic()
+    if topic:
+        chat.send(topic, text, reply_to=p.get("card_message"))
+    target = p.get("target")
+    outcome = "finished" if result.get("ok") else "failed"
+    return (f"{target} request {outcome}: {p.get('request', '')[:80]}",
+            f"opencode:{result.get('session_id') or '?'}")
+
+
 KINDS = {
     "mail.send": (_render_mail, _perform_mail),
+    "dev.request": (_render_devwork, _perform_devwork),
+    "homelab.request": (_render_devwork, _perform_devwork),
     "drill": (_render_drill, _perform_drill),
     "safety.allow": (_render_safety_allow, _perform_safety_allow),
     "github.pr": (_render_pr, _perform_pr),
@@ -371,6 +397,9 @@ KINDS = {
     "consent": (_render_consent, _perform_consent),
 }
 
+
+#: Kinds that only the owner's 👍 reaction on their card can approve.
+REACTION_ONLY = {"dev.request", "homelab.request"}
 
 _EXTENSION_KINDS: dict | None = None
 
@@ -445,6 +474,8 @@ def request(kind: str, payload: dict, *, actor: str,
             topic: str | None = None) -> int:
     """File the approval and put it on the user's phone. Returns its id."""
     private.refuse("A red action")
+    if kind in REACTION_ONLY:
+        raise ValueError(f"{kind} is filed with `herald {kind.split('.')[0]}`; the bridge posts its card")
     text = render(kind, payload)
     if kind == "github.issue":
         target = payload.get("repo")

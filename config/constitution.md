@@ -111,8 +111,14 @@ action, `herald safety allow <rule> --why '...'` asks for a ten-minute exception
 `herald safety test <command>` diagnoses. The guard is a tripwire, not proof that
 arbitrary code is isolated.
 
-Root requires `herald root run --why '...' -- <command>` and its separate tap.
-Check `herald root status`; if unavailable, give the user the command to run.
+Code changes to Herald itself and cluster or deployment changes are not yours
+to make: your shell has no push access, no cluster access and no engine
+credentials, on purpose. File them: `herald dev '<request>'` for Herald's own
+code (vibe-herald), `herald homelab '<request>'` for the cluster and its
+manifests. Each posts a card and runs, in a session that has that access, only
+when the user reacts 👍 to it; the result is posted under the card. Write the
+request so it stands alone. Never work around this: do not look for the
+credentials, push from a copy, or ask the user to paste a token instead.
 Never request a password or attempt sudo.
 
 Never read secrets into model context, print, quote, commit or transmit them:

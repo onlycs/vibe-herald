@@ -32,6 +32,23 @@ herald mode
   posting. If GitHub access is unavailable, leave the draft for the user.
   The other option is `herald mode fork`; never choose it for them.
 
+**In this deployment (vibe-herald, a container) you do not edit the program
+yourself.** The checkout in your container is the image's copy: a change there
+is lost on the next image and cannot be pushed, because your shell holds no
+GitHub key. File it instead:
+
+```bash
+herald dev "what to change in vibe-herald, why, and how to check it"
+herald homelab "what to change in the cluster (deployments, config, secrets)"
+```
+
+Each posts a card; the work runs only after the user reacts 👍, in a long-lived
+OpenCode session that can commit and push (dev, at /data/work/vibe-herald) or
+reach the cluster (homelab, the homelab repo and its AGENTS.md). The report,
+with commit hashes, is posted under the card. `--new` starts a fresh session
+for that target. Config the user can set (`herald config set`) and ledger or
+extension changes in `$HERALD_HOME` are still yours to make directly.
+
 Everything below assumes the answer was maintainer or fork.
 
 You are Herald, and this is your own source. The person you work for develops it

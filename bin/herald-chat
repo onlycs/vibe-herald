@@ -56,7 +56,7 @@ from datetime import datetime
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
 from herald import activity, approvals, chat, config, db, obligations, questions, sessioninfo, study, think  # noqa: E402
-from herald import handoff, limitchoice, limitresume, private as private_mod, routing, secretintake, topicstatus, usage  # noqa: E402
+from herald import devwork, handoff, limitchoice, limitresume, private as private_mod, red, routing, secretintake, topicstatus, usage  # noqa: E402
 from herald.chat import cards, commands as chatcommands, log as chatlog, markdown, outbox, sessions, state as chatstate, turns  # noqa: E402
 from herald.chat.base import Event, key_for, split_key  # noqa: E402
 
@@ -104,6 +104,7 @@ SESSION_COMMANDS = ("/new", "/clear", "/reset", "/stop", "/private", "/resume")
 TOPIC_COMMANDS = ("/topic", "/topics")
 PAIR_COMMANDS = ("/pair",)
 MATRIX_COMMANDS = ("/matrix",)
+DEVWORK_COMMANDS = {"/dev": "dev", "/homelab": "homelab"}
 PROMPT_COMMANDS = {
     "/update": """The user requests updating this Herald install to the latest tagged release.
 Load the herald-self skill, then run `herald mode` and `herald update --check`.
@@ -126,7 +127,7 @@ and tell the user whether the deferred restart is still pending.
 """,
 }
 COMMANDS = (*SESSION_COMMANDS, *EFFORT_COMMANDS, *DEBUG_COMMANDS, *OBLIGATION_COMMANDS,
-            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, *PAIR_COMMANDS, *MATRIX_COMMANDS, "/models", "/usage",
+            *HELP_COMMANDS, *PROMPT_COMMANDS, *TOPIC_COMMANDS, *PAIR_COMMANDS, *MATRIX_COMMANDS, *DEVWORK_COMMANDS, "/models", "/usage",
             "/engine")
 # Commands the engine itself answers, which the bridge passes through.
 ENGINE_COMMANDS_PASSED = ("/compact",)
@@ -1737,7 +1738,9 @@ def route_card(state: dict, card: dict, option: int, event: Event) -> None:
         send(key, f"{card['code']} was already answered.")
         return
     by = f"{event.transport}:{event.sender}"
-    if data.startswith(("approve:", "deny:")):
+    if data.startswith(("react-approve:", "react-deny:")):
+        _devwork_decision(card, data, by)
+    elif data.startswith(("approve:", "deny:")):
         action, _, raw = data.partition(":")
         approval_id = int(raw)
         row = approvals.get(approval_id)
@@ -1813,6 +1816,12 @@ def _card_answer(update: dict, state: dict) -> bool:
     if not cards.is_open(card):
         send(key, f"{card['code']} is no longer open.")
         return True
+    if cards.reaction_only(card):
+        if event.reply_to and not cards.parse_code_reply(text):
+            return False   # a quote that is not an answer is conversation
+        send(key, f"Only your 👍 reaction on {card['code']} runs it (👎 rejects); a typed answer "
+                  f"does not count.")
+        return True
     option = cards.choose(card, answer or "")
     if option is None and bare:
         return False  # a number that picks nothing is conversation
@@ -1841,7 +1850,8 @@ def _handle_reaction(update: dict, state: dict) -> None:
         return
     if not cards.is_open(card):
         return
-    option = cards.choose(card, emoji=event.text)
+    option = (cards.reaction_choice(card, event.text) if cards.reaction_only(card)
+              else cards.choose(card, emoji=event.text))
     if option is None:
         return
     route_card(state, card, option, event)
@@ -2241,6 +2251,8 @@ def _dispatch(update: dict, state: dict) -> None:
             _handle_pair(update)
         elif word in MATRIX_COMMANDS:
             _handle_matrix(update)
+        elif word in DEVWORK_COMMANDS:
+            _handle_devwork(update)
         elif _handle_extension_command(update):
             pass
         elif unknown_command(event.text or ""):
@@ -2446,6 +2458,111 @@ def _maintain(state: dict) -> None:
         time.sleep(300)
 
 
+# -- herald dev / herald homelab ---------------------------------------------
+
+def _handle_devwork(update: dict) -> None:
+    """`/dev <request>` and `/homelab <request>`: file it and post its card.
+    Nothing runs until the owner reacts 👍 to the card."""
+    event = event_of(update)
+    key = event.key
+    target = DEVWORK_COMMANDS[command_word(event.text)]
+    request = command_arg(event.text or "").strip()
+    if key in _private:
+        send(key, f"/{target} is not available in a private conversation.")
+        return
+    new = False
+    if request.lower().startswith("--new "):
+        new, request = True, request[6:].strip()
+    if not request:
+        send(key, f"/{target} <what to do>: Herald files it, and it runs only after you react 👍 "
+                  f"to the card. `/{target} --new <...>` starts a fresh {target} session.")
+        return
+    try:
+        approval_id = devwork.file(target, request, asker="Angad, in chat", topic=key, new_session=new)
+    except ValueError as exc:
+        send(key, str(exc))
+        return
+    _post_devwork_card(approvals.get(approval_id))
+
+
+def _post_devwork_card(row: dict | None) -> None:
+    if not row or row["state"] != approvals.PENDING:
+        return
+    p = json.loads(row["payload"] or "{}")
+    topic = p.get("topic") if p.get("topic") and ":" in str(p.get("topic")) else chat.home_topic()
+    if not topic:
+        return
+    ttl = max(60.0, float(p.get("expires") or time.time() + devwork.TTL) - time.time())
+    try:
+        card = chat.send_card("approval", topic, devwork.render(p),
+                              [("Run", f"react-approve:{row['id']}"), ("Reject", f"react-deny:{row['id']}")],
+                              yes=0, no=1, ttl=ttl)
+    except ValueError:
+        send(topic, f"A {p.get('target')} request was too long to show on one card, so it was not filed.")
+        approvals.decide(row["id"], approvals.DENIED, by="too-long")
+        return
+    if card is None:
+        return
+    p.update(topic=topic, card_message=card["message_id"], card_code=card["code"])
+    with db.session() as con:
+        con.execute("UPDATE approvals SET payload=? WHERE id=?", (json.dumps(p), row["id"]))
+
+
+def _devwork_decision(card: dict, data: str, by: str) -> None:
+    action, _, raw = data.partition(":")
+    approval_id = int(raw)
+    approve = action == "react-approve"
+    if not approvals.decide(approval_id, approvals.APPROVED if approve else approvals.DENIED, by=by):
+        row = approvals.get(approval_id)
+        close_card(card, f"already {row['state']}" if row else "that request is gone")
+        return
+    if not approve:
+        close_card(card, "rejected")
+        return
+    close_card(card, "approved; running")
+    threading.Thread(target=_run_devwork, args=(approval_id, card), daemon=True,
+                     name=f"devwork-{approval_id}").start()
+
+
+def _run_devwork(approval_id: int, card: dict) -> None:
+    key = key_for(card["transport"], card["conversation"])
+    try:
+        red.execute(approval_id, actor="chat")      # posts the report itself
+    except Exception as exc:  # noqa: BLE001 -- never dropped silently
+        send(key, f"{card['code']}: the request could not run: {type(exc).__name__}: {exc}")
+
+
+def _devwork_loop() -> None:
+    """Post cards for requests filed elsewhere (`herald dev` in a session's
+    shell), expire old ones, and pick up runs a restart interrupted."""
+    for approval_id, info in list(devwork.pending_runs().items()):
+        threading.Thread(target=_resume_devwork, args=(int(approval_id), info), daemon=True).start()
+    while True:
+        try:
+            devwork.expire_old()
+            for row in devwork.unposted():
+                _post_devwork_card(row)
+        except Exception as exc:  # noqa: BLE001
+            print(f"devwork: {type(exc).__name__}: {exc}", file=sys.stderr)
+        time.sleep(15)
+
+
+def _resume_devwork(approval_id: int, info: dict) -> None:
+    row = approvals.get(approval_id) or {}
+    p = json.loads(row.get("payload") or "{}") or {"target": info.get("target")}
+    result = think.delegate_collect(info["session"], info["first"])
+    topic = info.get("topic") or p.get("topic") or chat.home_topic()
+    if topic:
+        chat.send(topic, devwork.report(p, result), reply_to=info.get("card") or p.get("card_message"))
+    devwork._forget_pending(approval_id)
+    with db.session() as con:
+        db.record_action(con, actor="chat", tier="red", kind=row.get("kind") or "dev.request",
+                         target=p.get("target"), approval_id=approval_id,
+                         summary=f"{p.get('target')} request {'finished' if result.get('ok') else 'failed'} "
+                                 f"(collected after a restart)",
+                         ref=f"opencode:{info.get('session')}")
+
+
 def _receiver(name: str, state: dict, inbox: queue.Queue, stop: threading.Event) -> None:
     """One transport's incoming events, onto the shared queue."""
     while not stop.is_set():
@@ -2560,6 +2677,7 @@ def main() -> int:
     threading.Thread(target=_resume_after_limits, args=(state,), daemon=True).start()
     threading.Thread(target=_retry_deliveries, daemon=True).start()
     threading.Thread(target=_maintain, args=(state,), daemon=True).start()
+    threading.Thread(target=_devwork_loop, daemon=True).start()
     _recover_turns(state)
     _notify_service("READY=1\nWATCHDOG=1")
     inbox: queue.Queue = queue.Queue()

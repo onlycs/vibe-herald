@@ -243,6 +243,10 @@ def guide() -> str:
         "/private  A conversation that saves nothing, until /private off.",
         "/pair  A one-time code for the browser extension or the login-ping page.",
         "/matrix  Matrix encryption: status, trust a new identity, answer an emoji verification.",
+        "/dev <request>  Hand a change to Herald's own code to a session with push access.",
+        "/homelab <request>  Hand a cluster change to the homelab session.",
+        "  Both run only when you react 👍 to the card they post (👎 rejects); the result "
+        "is posted under the card.",
         "/help  This guide again.",
         "",
         "When it asks for approval or a choice, the message has a code like A7: "
