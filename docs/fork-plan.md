@@ -413,8 +413,10 @@ C3a. **Distribution: signed unlisted, from GitHub releases** (Angad). CI
     accepted and validated but not approved within 30 min (a new unlisted
     add-on can wait for a human), so a pending version is published as an
     unsigned pre-release `canvas-bridge-v<version>-unsigned` ("awaiting
-    Mozilla's approval", run green) and the scheduled `collect` job (every 30
-    min; `tools/ext_release.py collect`, stdlib HS256 JWT like web-ext's)
+    Mozilla's approval", run green) and canvas-bridge-collect.yml (every push
+    to main, since GitHub runs no schedules in this fork by default, plus
+    cron and manual; `tools/ext_release.py collect`, stdlib HS256 JWT like
+    web-ext's)
     polls AMO's version detail and publishes the signed file when
     `file.status` is `public`, deleting the unsigned releases it supersedes
     (and the first-scheme 1.0.N ones) and re-marking the highest signed release
