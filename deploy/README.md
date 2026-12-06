@@ -277,6 +277,31 @@ calendar named "UMD Campus Events" (`calendars.write.campus_event`;
 `herald calendar create "UMD Campus Events"`), and the folder campus mail is
 filed into added to `mail.folders`.
 
+## Chat status and parallel turns
+
+Defaults in this fork (`config/defaults.json`), nothing required:
+
+```json
+{"chat": {"progress": "reactions", "parallel": true, "max_parallel_turns": 3}}
+```
+
+- `progress: "reactions"`: no progress, narration or thinking messages. The
+  owner's own message carries the state: ⏳ waiting for a free slot, 💭
+  working, removed when the reply (which quotes the message) or the error is
+  sent. `"message"` restores the edited progress message.
+- `parallel: true`: a message that arrives while the conversation is busy and
+  does not quote the running request runs at once on a fork of the
+  conversation's OpenCode session. Quoting a running request or its reply
+  steers that request. `false` restores "every new message steers the running
+  turn".
+- `max_parallel_turns`: model turns at once across all conversations; beyond
+  it a message waits with ⏳. ‼️ on your own ⏳ message steers it into the
+  running turn it quotes (else the newest one), or starts it over capacity if
+  nothing runs in that conversation.
+
+If the ConfigMap overlay sets `chat.max_parallel_turns` (the old default was
+2), raise it or drop it; the overlay wins over these defaults.
+
 ## `herald dev` and `herald homelab`
 
 Herald files these requests; the chat bridge posts a card and, only after

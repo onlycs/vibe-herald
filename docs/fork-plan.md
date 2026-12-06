@@ -558,7 +558,64 @@ D4. Report: final message trimmed to ~1500 chars (links removed when long) +
     still running) reported the same way. A run in flight survives a bridge
     restart (`devwork.pending` in chat_state; `think.delegate_collect`).
 
+### Chat status as reactions, parallel turns (wip/reactions)
+
+R1. `chat.progress` = `reactions` (default here) | `message`. In reactions
+    mode the Working tracker posts nothing (no progress, narration, thinking
+    or "folding this in" messages) and keeps only the typing indicator; the
+    state is Herald's reaction on the owner's message (a `Request` in
+    bin/herald-chat): read receipt, then ⏳ when it cannot start now (no model
+    slot, or waiting for the topic's lock), 💭 when it starts, removed after
+    the reply (sent as a reply to it) or the error. Removal goes through
+    `Transport.unreact`: Signal `sendReaction remove=true` (one reaction per
+    sender, so 💭 simply replaces ⏳, `replaces_reactions = True`); Matrix
+    redacts the reaction's own `m.reaction` event (its id is kept from
+    `react()`), and redacts ⏳ after adding 💭. Reactions are cosmetic: a failure
+    is logged and never affects the turn.
+R2. Parallel turns: when a topic's main turn is running and a new message
+    neither quotes it nor is a command, it becomes a side turn (`chat.parallel`,
+    default true, OpenCode only, not private mode): `think.fork_session` forks
+    the topic's session (`POST /api/session/{id}/fork`, `before` = the newest
+    user message when the session is busy, so the fork does not contain the
+    request still being worked on), the turn runs on a copy of the topic state
+    with cancel key `<topic>#side-N`, and its prompt says it is a copy
+    answering one message. It never moves the topic's session, model,
+    counters, handoff or routing.
+R3. Steering: a message quoting a running turn's request, a message already
+    folded into it, or anything it posted, is steered into that turn
+    (`think.steer(<its cancel key>)`); its reaction becomes 💭 and clears when
+    that turn answers. With `chat.parallel` off, every message steers the main
+    turn, as before.
+R4. Capacity: `chat.max_parallel_turns` (default 3, was 2) bounds model turns
+    across all topics. A side turn forks first, then waits for a slot with ⏳.
+    ‼️ from the owner on their own ⏳ message: steer it (marked urgent) into
+    the running turn it quotes, else the newest running turn in that topic; if
+    none runs there (or steering fails) it starts at once over capacity (it
+    holds no slot, so none leaks). A slot acquired after ‼️ already folded the
+    message in is given back.
+R5. Continuity. Fold-back: a side turn that succeeds adds {request, reply,
+    session} to the topic's `side_notes` (last 5), only if the topic still has
+    the session it was forked from; the next main turn's prompt lists them
+    ("answered by parallel copies; already sent"), then they are dropped.
+    `/new` and `/clear` drop pending notes, and a side turn finishing after
+    them adds none. Handoff (`handoff.begin`) and routing run only for main
+    turns, so a `/new` summary covers the main thread plus the notes it
+    absorbed. A reply quoting a side answer resumes the fork (chat_messages
+    maps its message ids to the fork's session, as for any reply).
+R6. Recovery. Side turns are journaled like any turn (`turns.begin`), with
+    `side: true` and `parent` in the snapshot. After a restart a running side
+    turn resumes on its fork (`_side` with that session), never overwriting the
+    topic's session. Replies go through the outbox with `reply_to` (send() now
+    passes it on durable paths too); after a successful send the outbox
+    delivers the next waiting reply in the same conversation at once, since
+    two turns may finish together (it used to wait for the 5 s retry sweep).
+    `/stop` cancels the main turn and every side turn in the topic.
+
 ## Needs from Angad
+
+- Chat config (wip/reactions): nothing required. If the homelab ConfigMap sets
+  `chat.max_parallel_turns`, raise it to 3 or remove it. `chat.progress:
+  "message"` or `chat.parallel: false` restore the old behaviour.
 
 - UMD Gmail (done on the deployment): config `mail.accounts` with
   `{"id": "umd", "provider": "gmail", "address": "angad@umd.edu",

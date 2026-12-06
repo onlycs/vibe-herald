@@ -212,6 +212,8 @@ class SignalTransport(Transport):
         sent = self._call_send("send", conversation, params, caption, "send_file")
         return sent
 
+    replaces_reactions = True
+
     def react(self, conversation: str, message_id: str, emoji: str, *,
               author: str | None = None, remove: bool = False) -> Sent:
         params = dict(self._target(conversation), emoji=emoji,
@@ -219,6 +221,12 @@ class SignalTransport(Transport):
         if remove:
             params["remove"] = True
         return self._call_send("sendReaction", conversation, params, emoji, "react", message_id)
+
+    def unreact(self, conversation: str, message_id: str, emoji: str, *,
+                author: str | None = None, reaction_id: str | None = None) -> Sent:
+        # A Signal reaction has no id of its own: it is removed by emoji
+        # (the reaction's timestamp is not a message that could be deleted).
+        return self.react(conversation, message_id, emoji, author=author, remove=True)
 
     def typing(self, conversation: str, on: bool = True) -> None:
         params = self._target(conversation)

@@ -239,15 +239,17 @@ def guide() -> str:
         lines.append(f"/engine <name>  Switch engine ({', '.join(engines)}). A new "
                      "conversation starts with a summary of what the topic was working on.")
     lines += [
-        "/stop  Stop what it is doing.",
+        "/stop  Stop everything it is doing here.",
         "/private  A conversation that saves nothing, until /private off.",
         "/pair  A one-time code for the browser extension or the login-ping page.",
         "/matrix  Matrix encryption: status, trust a new identity, answer an emoji verification.",
-        "/dev <request>  Hand a change to Herald's own code to a session with push access.",
-        "/homelab <request>  Hand a cluster change to the homelab session.",
-        "  Both run only when you react 👍 to the card they post (👎 rejects); the result "
-        "is posted under the card.",
+        "/dev, /homelab <request>  Hand a change to Herald's code or the cluster to a "
+        "session that can make it; runs only when you react 👍 to its card.",
         "/help  This guide again.",
+        "",
+        "Its reaction on your message: ⏳ waiting, 💭 working, gone once answered. "
+        "Messages are answered side by side; quote one in progress to add to it. "
+        "‼️ on a ⏳ message pushes it in now.",
         "",
         "When it asks for approval or a choice, the message has a code like A7: "
         "reply \"yes A7\" or \"no A7\" (or the option's number), quote the message "

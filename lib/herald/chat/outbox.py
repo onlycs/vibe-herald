@@ -100,7 +100,21 @@ def deliver(identifier: int, get_transport=None):
                         ((result.error or "rejected")[:300], identifier))
             print(f"chat delivery {identifier}: permanent rejection; retained for inspection",
                   file=sys.stderr, flush=True)
+    if row["method"] == "send" and result is not None and result.ok:
+        _deliver_next(row["transport"], row["conversation"], get_transport)
     return result
+
+
+def _deliver_next(transport: str, conversation: str, get_transport) -> None:
+    """A newer reply in the same conversation that had to wait for this one
+    (two turns answering at once) goes now, not on the next retry sweep."""
+    with db.session() as con:
+        nxt = con.execute("""
+            SELECT id FROM chat_outbox WHERE state='pending' AND method='send' AND transport=?
+              AND conversation=? AND next_attempt<=? ORDER BY id LIMIT 1
+        """, (transport, conversation, time.time())).fetchone()
+    if nxt:
+        deliver(nxt[0], get_transport)
 
 
 def retry(get_transport=None, transports: tuple[str, ...] | None = None) -> None:

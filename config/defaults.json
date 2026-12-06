@@ -17,7 +17,10 @@
     "thinking": "messages",
     "_log_days_comment": "log_days: how long the record of what was sent to and received from the chat networks is kept (`herald chat log`). 0 keeps it forever. Private topics are logged without their text.",
     "log_days": 30,
-    "max_parallel_turns": 2
+    "max_parallel_turns": 3,
+    "_progress_comment": "progress: reactions shows a turn's state as Herald's reaction on your own message (⏳ waiting for a free slot, 💭 working, removed when the answer is sent) plus the typing indicator, and posts no progress, narration or thinking messages; message keeps an edited progress message as before. Independent messages in one conversation run in parallel on forks of its session, up to max_parallel_turns across all conversations; quoting a running turn's request or reply steers it; reacting ‼️ to your own waiting message pushes it into the running turn now.",
+    "progress": "reactions",
+    "parallel": true
   },
   "signal": {
     "_comment": "Signal through signal-cli's daemon (JSON-RPC over HTTP on loopback), run by the supervisor as the `signal` job. account: the identifier signal-cli is registered under (a phone number or the account's ACI; env HERALD_SIGNAL_ACCOUNT overrides). owner: the owner's ACI (UUID) or phone number; only they can drive Herald. owner_aliases: other ids the owner appears under. account_uuid: the bot's own ACI, if account is a number. data_dir: signal-cli's data (null: $HERALD_HOME/signal-cli). manage_daemon: false if something else runs signal-cli.",

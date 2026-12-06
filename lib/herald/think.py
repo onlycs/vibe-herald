@@ -2399,6 +2399,27 @@ def delegate(text: str, *, location: str, session_id: str | None, title: str,
     return result
 
 
+def fork_session(engine: str, session_id: str) -> str | None:
+    """A copy of a conversation's session for a turn that runs beside its
+    current one (the chat bridge's parallel turns). The copy stops before a
+    request the session is still working on, so the new turn does not see
+    half-finished work. None where the engine cannot fork (only opencode can)."""
+    if engine != "opencode" or not session_id:
+        return None
+    from . import opencode as oc  # noqa: PLC0415
+    client = oc.Client()
+    before = None
+    try:
+        if client.busy(session_id):
+            for m in client.messages(session_id, limit=50, order="desc"):
+                if m.get("type") == "user":
+                    before = m.get("id")
+                    break
+        return client.fork(session_id, before).get("id")
+    except oc.OpenCodeError:
+        return None
+
+
 def delegate_collect(session_id: str, first_message: str, *, poll: float = 15,
                      timeout: float = 8 * 3600) -> dict:
     """Wait for a delegated session that was already sent work (after a
