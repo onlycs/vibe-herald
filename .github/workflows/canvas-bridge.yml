@@ -94,13 +94,16 @@ jobs:
           fi
           set +e
           web-ext sign --channel=unlisted --source-dir build/src --artifacts-dir signed \
-            --timeout 1800000 --approval-timeout 1800000
-          rc=$?
+            --timeout 1800000 --approval-timeout 1800000 2>&1 | tee sign.log
+          rc=${PIPESTATUS[0]}
           set -e
           xpi=$(ls signed/*.xpi 2>/dev/null | head -1)
           if [ "$rc" -ne 0 ] || [ -z "$xpi" ]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "reason=web-ext sign --channel=unlisted exited $rc" >> "$GITHUB_OUTPUT"
+            # AMO's answer, as an annotation (readable without access to the log)
+            tail -n 25 sign.log | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}' > sign.tail
+            echo "::error title=web-ext sign failed::$(cat sign.tail)"
             exit 0
           fi
           unzip -l "$xpi" | grep -q "META-INF/mozilla.rsa" || { echo "signed=false" >> "$GITHUB_OUTPUT";
