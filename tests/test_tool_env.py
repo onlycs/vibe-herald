@@ -141,3 +141,13 @@ class CredentialPaths(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Supervision(unittest.TestCase):
+    def test_herald_mcp_can_be_left_to_a_sidecar(self):
+        sys.path.insert(0, str(ROOT))
+        from setup import services
+        with mock.patch.object(config, "enabled_engines", return_value=("opencode",)):
+            self.assertTrue(services.mcp_jobs())
+            with mock.patch.dict(os.environ, {"HERALD_MCP_SUPERVISE": "0"}):
+                self.assertEqual(services.mcp_jobs(), {})
