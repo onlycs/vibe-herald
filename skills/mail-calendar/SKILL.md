@@ -20,14 +20,21 @@ directly. Use these commands instead; all print JSON.
 ## Reading
 
     herald mail show <id> [--save-attachments DIR]   # one message whole, from the cached copy
-    herald mail list [--folder INBOX] [--days 3]     # live headers, read-only
-    herald mail folders                              # folders and their special use
+    herald mail list [--folder INBOX] [--days 3] [--account ID]   # live headers, read-only
+    herald mail folders [--account ID]               # folders and their special use
+    herald mail accounts                             # every mail account and the From it sends as
     herald task lists
     herald calendar list
     herald amber find --calendar NAME --day YYYY-MM-DD
 
 `<id>` is a mail fact's `external_id` (or `mail:<fact id>`). Reading never
 marks anything read.
+
+**Accounts.** Mail can come from more than one account: the default
+(`purelymail`, the user's own domain) and any in `mail.accounts` (e.g. `umd`,
+the school's Gmail). Every mail fact has `data.account` (the id) and
+`data.account_address`; filter on them when the user means one mailbox ("my
+school email"). Calendars, tasks and contacts are only on the default account.
 
 ## Mail (green and amber)
 
@@ -41,16 +48,23 @@ marks anything read.
     herald mail folder NAME                      # create a folder
 
 For a reply, take `message_id` and `references` from the fact
-(`herald mail show`) and pass them, so the reply threads. A draft is green:
-nobody sees it until it is sent.
+(`herald mail show`) and pass them, so the reply threads. A reply is drafted
+in the account the message came from; `--account ID` chooses one for a new
+message (default: the default account). Labels on a Gmail account are Gmail
+labels. A draft is green: nobody sees it until it is sent.
 
 ## Sending is red
 
     herald act mail-send --to A --subject S --body-file F [--cc C]
-                         [--in-reply-to '<msgid>'] [--references '...']
+                         [--in-reply-to '<msgid>'] [--references '...'] [--account ID]
 
 Only when the user asked in this conversation. The user's phone shows the
-exact message; nothing goes out without the tap, and the copy lands in Sent.
+exact message, including the From it goes out as and which account sends it;
+nothing goes out without the tap, and the copy lands in Sent. A reply goes from
+the account the thread came from. A Gmail account whose address differs from
+its login (angad@umd.edu signed in as angad@terpmail.umd.edu) can only send as
+the address if Gmail has it as a verified "Send mail as" alias; otherwise Gmail
+shows the login, and the card says so. Never try to make it look otherwise.
 There is no other way to send, and you must not look for one.
 
 ## Calendars (amber)

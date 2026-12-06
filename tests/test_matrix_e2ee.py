@@ -244,7 +244,10 @@ class EncryptedChatTests(unittest.TestCase):
                   and "state_key" not in e]
         self.assertTrue(stored)
         self.assertTrue(all(e["type"] == "m.room.encrypted" for e in stored), [e["type"] for e in stored])
-        self.assertNotIn("hi", json.dumps(stored))
+        # No plaintext fields (a short word could appear inside base64 by chance).
+        dumped = json.dumps([e["content"] for e in stored])
+        for field in ('"body"', '"msgtype"', '"formatted_body"'):
+            self.assertNotIn(field, dumped)
         # The owner can read it (collected across syncs: nio resumes from its token).
         from nio import RoomMessageText
         texts = []

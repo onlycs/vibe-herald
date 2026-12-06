@@ -216,6 +216,41 @@ protocols. Leave `purelymail.address` unset unless you want the purelymail
 extension's admin/catch-all features; its mailbox collector would otherwise
 read the same mail the core one does.
 
+**More mail accounts (UMD Gmail).** Mail only (no calendar or contacts for
+it yet). Config, in the overlay:
+
+```json
+{"mail": {"accounts": [
+  {"id": "umd", "provider": "gmail", "address": "angad@umd.edu",
+   "username": "angad@terpmail.umd.edu"}
+]}}
+```
+
+Secrets: `mail_accounts.umd.username` (optional; overrides `username`) and
+`mail_accounts.umd.password`, a Google app password (needs 2-Step
+Verification on the account; a Workspace admin can forbid app passwords).
+`provider: gmail` means IMAP `imap.gmail.com:993`, SMTP `smtp.gmail.com:465`,
+folders INBOX and Sent (`[Gmail]/Sent Mail`, found by its special use),
+X-GM-MSGID/X-GM-THRID/X-GM-LABELS when offered, and no copy appended to Sent
+(Gmail files its own). Other keys per account: `imap_host`, `imap_port`,
+`smtp_host`, `smtp_port`, `smtp_security`, `folders`, `sent_folder`,
+`drafts_folder`, `trash_folder`, `save_sent`, `send_as_verified`, `aliases`,
+`enabled`. The default Purelymail account is id `purelymail` and keeps its old
+settings. `herald mail accounts` lists them; `herald doctor` reports each.
+Entering or replacing a login: `herald setup --step mail` (choose the
+account), or `herald secret request mail_accounts.umd.password --chat` in a
+chat turn.
+
+**Sending as angad@umd.edu.** Herald signs in to Gmail as
+`angad@terpmail.umd.edu`. Gmail keeps another address in From only if it is a
+verified "Send mail as" alias of that login (Gmail Settings > Accounts > Send
+mail as); otherwise it rewrites From to the login. Herald never spoofs: the
+first send from the account checks the copy Gmail filed in Sent, remembers
+what Gmail did ($HERALD_HOME/run/mail-send-as.json), and from then on the
+approval card shows the From recipients will actually see. If
+angad@umd.edu is (or becomes) a verified alias, set `"send_as_verified": true`
+on the account, or let the next send discover it.
+
 **Canvas** (bundled, on by default) uses Angad's own browser session, no token:
 
 1. Publish port 8791 through an ingress and set `HERALD_BRIDGE_URL` to it.

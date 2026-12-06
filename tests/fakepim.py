@@ -120,6 +120,9 @@ class FakeIMAP:
         raise AssertionError("Herald must never EXPUNGE a whole mailbox")
 
     def uid(self, command, *args):
+        return self._uid(command, *args)
+
+    def _uid(self, command, *args):
         command = command.upper()
         box = self.selected
         self.log.append(("UID", command, *args))
@@ -168,6 +171,110 @@ class FakeIMAP:
                 del box.msgs[uid]
             return "OK", [b""]
         raise AssertionError(f"unexpected UID {command}")
+
+
+class FakeGmail(FakeIMAP):
+    """Gmail's IMAP: X-GM-EXT-1, [Gmail]/ folders, labels, Gmail ids.
+
+    Messages carry X-GM-MSGID, X-GM-THRID and a set of labels; a FETCH that
+    asks for them gets them in Gmail's shapes; STORE +X-GM-LABELS changes
+    labels. `verified` lists the addresses this login may send as; the SMTP
+    side (`FakeGmailSMTP`) files every sent message in [Gmail]/Sent Mail with
+    From rewritten to the login otherwise, as Gmail does.
+    """
+
+    def __init__(self, login="me@terpmail.example.edu"):
+        super().__init__(caps=("IMAP4REV1", "MOVE", "UIDPLUS", "X-GM-EXT-1"))
+        self.login_name = login
+        self.verified: set[str] = set()
+        self.boxes = {}
+        for name, flags in (("INBOX", ()), ("[Gmail]/Sent Mail", ("\\Sent",)),
+                            ("[Gmail]/All Mail", ("\\All",)), ("[Gmail]/Drafts", ("\\Drafts",)),
+                            ("[Gmail]/Trash", ("\\Trash",)), ("[Gmail]/Spam", ("\\Junk",)),
+                            ("[Gmail]/Starred", ("\\Flagged",)), ("Courses", ())):
+            self.boxes[name] = Mailbox(name, flags, validity="7")
+        self.next_gm = 1000
+
+    def list(self):
+        status, out = super().list()
+        return status, [b'(\\HasChildren \\Noselect) "/" "[Gmail]"'] + out
+
+    def put(self, box: str, raw: bytes, *, thrid=None, labels=(), flags=()) -> int:
+        self.next_gm += 1
+        uid = self.boxes[box].add(raw, flags)
+        m = self.boxes[box].msgs[uid]
+        m.update(gm_msgid=str(self.next_gm), gm_thrid=str(thrid or self.next_gm),
+                 gm_labels=set(labels))
+        # All Mail holds a copy of everything.
+        if box != "[Gmail]/All Mail":
+            self.boxes["[Gmail]/All Mail"].msgs[self.boxes["[Gmail]/All Mail"].add(raw, flags)] = m
+        return uid
+
+    def _uid(self, command, *args):
+        command = command.upper()
+        box = self.selected
+        if command == "FETCH" and "X-GM" in args[1] or command == "FETCH" and "HEADER]" in args[1]:
+            self.log.append(("UID", command, *args))
+            out = []
+            for i, u in enumerate([int(x) for x in args[0].split(",")], 1):
+                m = box.msgs.get(u)
+                if m is None:
+                    continue
+                labels = " ".join('"' + l + '"' if " " in l else l for l in sorted(m.get("gm_labels") or ()))
+                gm = (f"X-GM-THRID {m.get('gm_thrid', 0)} X-GM-MSGID {m.get('gm_msgid', 0)} "
+                      f"X-GM-LABELS ({labels}) ") if "X-GM" in args[1] else ""
+                flags = " ".join(sorted(m["flags"]))
+                if "BODY.PEEK[" in args[1]:
+                    raw = m["raw"]
+                    head = (f'{i} ({gm}UID {u} FLAGS ({flags}) INTERNALDATE '
+                            f'"01-Dec-2026 10:00:00 +0000" BODY[] {{{len(raw)}}}').encode()
+                    out += [(head, raw), b")"]
+                else:
+                    out.append(f"{i} ({gm}UID {u} FLAGS ({flags}))".encode())
+            return "OK", out
+        if command == "STORE" and "X-GM-LABELS" in args[1]:
+            self.log.append(("UID", command, *args))
+            assert not self.readonly, "STORE on a read-only SELECT"
+            uid, op, value = args
+            names = set(re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', value.strip("()")))
+            labels = {a or b for a, b in names}
+            m = box.msgs[int(uid)]
+            m["gm_labels"] = (m.get("gm_labels") or set()) | labels if op.startswith("+") \
+                else (m.get("gm_labels") or set()) - labels
+            return "OK", [b""]
+        return super()._uid(command, *args)
+
+
+class FakeGmailSMTP:
+    """smtp.gmail.com: files what it sends in Sent Mail, From rewritten to the
+    login unless the From is a verified send-as address."""
+
+    def __init__(self, gmail: FakeGmail):
+        self.gmail = gmail
+        self.sent = []
+        self.logged_in = None
+
+    def __call__(self, host, port):
+        return self
+
+    def login(self, user, pw):
+        self.logged_in = user
+
+    def sendmail(self, frm, rcpts, raw):
+        from email import policy
+        from email.parser import BytesParser
+        from email.utils import parseaddr
+        msg = BytesParser(policy=policy.default).parsebytes(raw)
+        claimed = parseaddr(str(msg["From"]))[1]
+        if claimed.lower() not in {self.logged_in.lower(), *self.gmail.verified}:
+            msg.replace_header("From", self.logged_in)
+        filed = msg.as_bytes()
+        self.sent.append((frm, list(rcpts), filed))
+        self.gmail.put("[Gmail]/Sent Mail", filed, labels={"\\Sent"}, flags={"\\Seen"})
+        return {}
+
+    def quit(self):
+        pass
 
 
 class FakeSMTP:

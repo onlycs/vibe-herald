@@ -152,6 +152,8 @@
     "purelymail": {"enabled": true}
   },
   "mail": {
+    "_accounts_comment": "More mail accounts besides this default one (id purelymail): a list of {id, provider (purelymail | gmail | imap), address (what mail arrives at), username (the IMAP/SMTP login, if different), and optionally imap_host, imap_port, smtp_host, smtp_port, smtp_security, folders, sent_folder, drafts_folder, trash_folder, save_sent, send_as_verified, aliases, enabled}. The password is the secret mail_accounts.<id>.password (and mail_accounts.<id>.username overrides username). Mail only: calendars and contacts stay on the default account. gmail fills in imap.gmail.com/smtp.gmail.com and reads INBOX and Sent ([Gmail]/Sent Mail) by default. An entry with id purelymail changes the default account itself.",
+    "accounts": [],
     "_comment": "The mailbox, over IMAP (reading, drafts, labels as keywords, folders) and SMTP (sending, red only). Purelymail's documented servers by default; the login is secrets purelymail.username (the full address) and purelymail.password (an app password). smtp_security is ssl (port 465) or starttls (587); empty picks by port. folders: the folders the mail collector reads, by name or special use (\\Sent, \\Archive), or \"*\" for every folder but Trash, Junk and Drafts. addresses: other addresses that are you.",
     "imap_host": "imap.purelymail.com",
     "imap_port": 993,

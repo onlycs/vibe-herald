@@ -71,24 +71,106 @@ _ACTING: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 # Kinds. Each has a renderer (what the user sees) and a performer (what runs).
 # --------------------------------------------------------------------------
 
+def _mail_account(p: dict):
+    from . import pim  # noqa: PLC0415
+    return pim.account(p.get("account"))
+
+
+def prepare_mail(p: dict, con=None) -> dict:
+    """Fix the account, From and the From note into a mail.send payload
+    before it is shown, so the card is exactly what is sent. The account is
+    the one given, else the one the message replied to came from, else the
+    default."""
+    from . import db, pim  # noqa: PLC0415
+    p = dict(p)
+    if p.get("account"):
+        acct = pim.account(p["account"])
+    else:
+        acct = None
+        if p.get("in_reply_to"):
+            if con is not None:
+                acct = pim.account_of_message(con, p["in_reply_to"])
+            else:
+                with db.session() as c:
+                    acct = pim.account_of_message(c, p["in_reply_to"])
+        acct = acct or pim.default_account()
+    sender, note = pim.send_from(acct)
+    p["account"] = acct.id
+    p["from"] = sender
+    if note:
+        p["from_note"] = note
+    else:
+        p.pop("from_note", None)
+    return p
+
+
 def _render_mail(p: dict) -> str:
+    """The card. Says which account sends it and what From recipients see."""
+    from . import pim  # noqa: PLC0415
     body = (p.get("body") or "").strip()
     preview = body if len(body) <= 700 else body[:700] + "\n[...]"
-    lines = ["Send this email?", "", f"To: {p.get('to', '?')}"]
+    acct = _mail_account(p)
+    sender = p.get("from") or pim.send_from(acct)[0]
+    lines = ["Send this email?", "",
+             f"From: {sender}" + ("" if acct.default and len(pim.accounts()) == 1
+                                  else f"  (account: {acct.id}, {acct.label()})"),
+             f"To: {p.get('to', '?')}"]
     if p.get("cc"):
         lines.append(f"Cc: {p['cc']}")
-    lines += [f"Subject: {p.get('subject', '')}", "", preview]
+    lines += [f"Subject: {p.get('subject', '')}"]
+    if p.get("from_note"):
+        lines += ["", p["from_note"]]
+    lines += ["", preview]
     return "\n".join(lines)
 
 
+#: How long to look for Gmail's own copy in Sent before giving up on knowing
+#: what From it delivered.
+SENT_CHECK_TRIES = 6
+SENT_CHECK_WAIT = 1.5
+
+
+def _delivered_from(acct, message_id: str) -> str | None:
+    """The From on the copy Gmail filed in Sent: what recipients saw."""
+    import time  # noqa: PLC0415
+    from email import policy as email_policy  # noqa: PLC0415
+    from email.parser import BytesParser  # noqa: PLC0415
+    from email.utils import parseaddr  # noqa: PLC0415
+
+    from . import pim  # noqa: PLC0415
+    with pim.imap(acct=acct) as box:
+        sent = pim.special(pim.folders(box), "\\sent", acct)
+        if sent is None:
+            return None
+        for attempt in range(SENT_CHECK_TRIES):
+            pim.select(box, sent)
+            uids = pim.search_uids(box, "HEADER", "Message-ID", pim.quote(message_id))
+            if uids:
+                got = pim.fetch(box, uids[-1:], items="(UID BODY.PEEK[HEADER])")
+                raw = next((v.get("raw") for v in got.values() if v.get("raw")), None)
+                if raw:
+                    head = BytesParser(policy=email_policy.default).parsebytes(raw)
+                    return parseaddr(str(head.get("From") or ""))[1] or None
+            if attempt + 1 < SENT_CHECK_TRIES:
+                time.sleep(SENT_CHECK_WAIT)
+    return None
+
+
 def _perform_mail(p: dict) -> tuple[str, str]:
-    """Send over SMTP, then file a copy in Sent.
+    """Send over SMTP from the payload's account, then make sure Sent has it.
 
     The only SMTP send in the program. The message is built by the same
     function that builds drafts, from exactly the payload the user approved;
-    the envelope recipients are the To and Cc addresses in it and nothing else.
-    A failure to file the Sent copy does not undo a send that happened, so it
-    is reported in the summary rather than raised.
+    the envelope recipients are the To and Cc addresses in it and nothing else,
+    and From is the one the card showed, which must belong to the account.
+    Gmail files its own copy in Sent; other servers get one appended. A
+    failure there does not undo a send that happened, so it is reported in
+    the summary rather than raised.
+
+    When a Gmail account sends as an address other than its login, the copy in
+    Sent shows what Gmail actually delivered: the address (a verified "Send
+    mail as" alias) or the login (Gmail rewrote it). That is remembered, so the
+    next card says it, and reported now.
     """
     from email import policy as email_policy  # noqa: PLC0415
     from email.utils import getaddresses  # noqa: PLC0415
@@ -97,34 +179,51 @@ def _perform_mail(p: dict) -> tuple[str, str]:
     for field in ("to", "subject", "body"):
         if not p.get(field):
             raise ValueError(f"mail.send payload is missing {field!r}")
+    acct = _mail_account(p)
     msg = pimwrite.compose(to=p["to"], subject=p["subject"], body=p["body"],
                            cc=p.get("cc"), in_reply_to=p.get("in_reply_to"),
-                           references=p.get("references"))
+                           references=p.get("references"), account=acct,
+                           from_=p.get("from"))
     rcpts = [a for _, a in getaddresses([p["to"], p.get("cc") or ""]) if a]
     if not rcpts:
         raise ValueError("mail.send has no recipient address")
     raw = msg.as_bytes(policy=email_policy.SMTP)
-    client = pim.smtp()
+    client = pim.smtp(acct=acct)
     try:
-        client.sendmail(pim.username(), rcpts, raw)
+        client.sendmail(acct.username, rcpts, raw)
     finally:
         try:
             client.quit()
         except Exception:  # noqa: BLE001
             pass
+    sender = pim.getaddr(msg["From"])
     filed = ""
-    try:
-        with pim.imap() as box:
-            sent = pim.special(pim.folders(box), "\\sent")
-            if sent is None:
-                filed = " (no Sent folder to file a copy in)"
-            else:
-                status, _ = box.append(sent.wire, "(\\Seen)", None, raw)
-                if status != "OK":
-                    filed = " (the copy in Sent was not saved)"
-    except Exception as exc:  # noqa: BLE001 -- the send already happened
-        filed = f" (the copy in Sent was not saved: {type(exc).__name__})"
-    return (f"sent '{p['subject'][:60]}' to {p['to']}{filed}", f"mail:{msg['Message-ID']}")
+    if acct.save_sent:
+        try:
+            with pim.imap(acct=acct) as box:
+                sent = pim.special(pim.folders(box), "\\sent", acct)
+                if sent is None:
+                    filed = " (no Sent folder to file a copy in)"
+                else:
+                    status, _ = box.append(sent.wire, "(\\Seen)", None, raw)
+                    if status != "OK":
+                        filed = " (the copy in Sent was not saved)"
+        except Exception as exc:  # noqa: BLE001 -- the send already happened
+            filed = f" (the copy in Sent was not saved: {type(exc).__name__})"
+    elif acct.gmail and sender.lower() != acct.username.lower():
+        try:
+            seen = _delivered_from(acct, msg["Message-ID"])
+        except Exception:  # noqa: BLE001 -- the send already happened
+            seen = None
+        if seen:
+            if pim.record_send_as(acct, sender, seen) == "rewritten":
+                filed = (f" (Gmail delivered it as from {seen}, not {sender}: {sender} is not a "
+                         f"verified Send mail as address of {acct.username}; later mail from "
+                         f"this account says so on the card)")
+        else:
+            filed = f" (could not check which From Gmail delivered)"
+    where = "" if acct.default and len(pim.accounts()) == 1 else f" from {sender}"
+    return (f"sent '{p['subject'][:60]}' to {p['to']}{where}{filed}", f"mail:{msg['Message-ID']}")
 
 
 def _render_drill(_p: dict) -> str:

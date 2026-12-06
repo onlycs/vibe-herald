@@ -53,16 +53,24 @@ def cmd_mail(args) -> int:
     from herald import db, pim, pimwrite  # noqa: PLC0415
     op = args.op
     try:
+        if op == "accounts":
+            _out([{"id": a.id, "provider": a.provider, "address": a.address,
+                   "username": a.username, "default": a.default, "configured": a.configured,
+                   "from": pim.send_from(a)[0], "from_note": pim.send_from(a)[1] or None}
+                  for a in pim.accounts()])
+            for problem in pim.account_problems():
+                print(f"mail.accounts: {problem}", file=sys.stderr)
+            return 0
         if op == "folders":
-            with pim.imap() as client:
+            with pim.imap(acct=args.account) as client:
                 _out([{"name": f.name, "special_use": f.use()} for f in pim.folders(client)])
             return 0
         if op == "list":
             since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)
-            for m in pim.recent(since, folder=args.folder, limit=args.limit):
+            for m in pim.recent(since, folder=args.folder, limit=args.limit, acct=args.account):
                 _out({"uid": m["uid"], "date": m["ts"], "from": m["from"], "subject": m["subject"],
-                      "message_id": m["message_id"],
-                      "id": pim.message_key(m["message_id"], ""), "attachments":
+                      "message_id": m["message_id"], "account": m["account"],
+                      "id": m["id"], "attachments":
                       [a.get("filename") for a in m["attachments"]]})
             return 0
         with db.session() as con:
@@ -76,10 +84,12 @@ def cmd_mail(args) -> int:
                 _out(pimwrite.mail_draft(
                     con, actor=_actor(args), to=args.to, subject=args.subject, body=body,
                     cc=args.cc, in_reply_to=args.in_reply_to, references=args.references,
-                    attachments=args.attach or None, draft_id=args.replace))
+                    attachments=args.attach or None, draft_id=args.replace,
+                    account=args.account))
                 return 0
             if op == "folder":
-                _out(pimwrite.mail_folder_create(con, actor=_actor(args), name=args.name))
+                _out(pimwrite.mail_folder_create(con, actor=_actor(args), name=args.name,
+                                                 account=args.account))
                 return 0
             row = _fact(con, args.message)
             if row is None:
@@ -231,15 +241,20 @@ def register(sub) -> None:
 
     m = sub.add_parser("mail", help="read the mailbox live; draft, label, file (logged)")
     ms = m.add_subparsers(dest="op", required=True)
-    ms.add_parser("folders", help="read: every folder and its special use")
-    ls = ms.add_parser("list", help="read: recent messages in one folder, live over IMAP")
+    acc = argparse.ArgumentParser(add_help=False)
+    acc.add_argument("--account", default=None,
+                     help="mail account id (`herald mail accounts`); default: the default account")
+    ms.add_parser("accounts", help="read: the mail accounts, and the From each sends as")
+    ms.add_parser("folders", parents=[acc], help="read: every folder and its special use")
+    ls = ms.add_parser("list", parents=[acc], help="read: recent messages in one folder, live over IMAP")
     ls.add_argument("--folder", default="INBOX")
     ls.add_argument("--days", type=int, default=3)
     ls.add_argument("--limit", type=int, default=20)
     sh = ms.add_parser("show", help="read: one message whole, from the collector's copy")
     sh.add_argument("message", help="a mail fact's external_id (or mail:<fact id>)")
     sh.add_argument("--save-attachments", metavar="DIR")
-    d = ms.add_parser("draft", parents=[who], help="green: save a draft in Drafts")
+    d = ms.add_parser("draft", parents=[who, acc],
+                      help="green: save a draft in Drafts (a reply: in the account its thread came from)")
     d.add_argument("--to", required=True)
     d.add_argument("--subject", required=True)
     d.add_argument("--body")
@@ -263,7 +278,7 @@ def register(sub) -> None:
     rd = ms.add_parser("read", parents=[who], help="amber: mark read (or --unread)")
     rd.add_argument("message")
     rd.add_argument("--unread", action="store_true")
-    fo = ms.add_parser("folder", parents=[who], help="amber: create a folder")
+    fo = ms.add_parser("folder", parents=[who, acc], help="amber: create a folder")
     fo.add_argument("name")
     m.set_defaults(fn=cmd_mail)
 
