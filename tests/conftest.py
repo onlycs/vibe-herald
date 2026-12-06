@@ -26,6 +26,10 @@ if not os.environ.get("HERALD_TEST_KEEP_HOME"):
     (_home / "config.json").write_text(json.dumps({
         "mode": "maintainer",
         "engines": {"enabled": None, "default_engine": None},
+        # The bridge tests written before reactions and parallel turns test
+        # the edited progress message and steering; tests/test_chat_status.py
+        # turns the new behaviour on.
+        "chat": {"progress": "message", "parallel": False},
     }))
     os.environ["HERALD_HOME"] = str(_home)
     atexit.register(shutil.rmtree, _home, ignore_errors=True)

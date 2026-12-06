@@ -212,6 +212,8 @@ class SignalTransport(Transport):
         sent = self._call_send("send", conversation, params, caption, "send_file")
         return sent
 
+    replaces_reactions = True
+
     def react(self, conversation: str, message_id: str, emoji: str, *,
               author: str | None = None, remove: bool = False) -> Sent:
         params = dict(self._target(conversation), emoji=emoji,

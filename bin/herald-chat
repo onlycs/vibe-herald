@@ -264,7 +264,170 @@ chatlog.private_topic = _log_private
 _journal_lock = threading.RLock()
 _running_turns: dict[str, str] = {}
 _recovered_ids: set[str] = set()
-_model_slots = threading.BoundedSemaphore(max(1, int(config.get("chat.max_parallel_turns", 2))))
+_model_slots = threading.BoundedSemaphore(max(1, int(config.get("chat.max_parallel_turns", 3))))
+
+# -- a request's state, as Herald's reaction on the owner's own message -------
+#
+# With chat.progress = reactions (this fork's default) Herald posts no progress
+# messages: the owner's message itself carries the state. ⏳ waiting for a free
+# turn slot, 💭 being worked on, nothing once the answer is sent (or the error
+# is). Signal keeps one reaction per sender per message, so 💭 replaces ⏳;
+# Matrix gets the new reaction and the old one redacted. ‼️ from the owner on
+# their own waiting message pushes it in now (see _urgent).
+
+WAIT, THINK, URGENT = "⏳", "💭", "‼"
+
+
+def _reactions_mode() -> bool:
+    return config.get("chat.progress", "reactions") == "reactions"
+
+
+class Request:
+    """One owner message that is waiting to become, or has become, a turn."""
+
+    def __init__(self, event: Event):
+        self.key, self.mid, self.author = event.key, event.message_id, event.sender
+        self.text = event.text or ""
+        self.reply_to = event.reply_to
+        self.emoji: str | None = None
+        self.reaction_id: str | None = None
+        self.bypass = threading.Event()
+        self.steered_into: dict | None = None
+        self._lock = threading.Lock()
+
+    def show(self, emoji: str | None) -> None:
+        if not _reactions_mode() or not self.mid:
+            return
+        with self._lock:
+            if emoji == self.emoji:
+                return
+            try:
+                transport, conversation = transport_of(self.key)
+            except (KeyError, ValueError):
+                return
+            old, old_id = self.emoji, self.reaction_id
+            try:
+                if emoji is None:
+                    if old:
+                        transport.unreact(conversation, self.mid, old, author=self.author,
+                                          reaction_id=old_id)
+                    self.emoji = self.reaction_id = None
+                    return
+                sent = transport.react(conversation, self.mid, emoji, author=self.author)
+                self.emoji = emoji
+                self.reaction_id = (sent.message_ids or [None])[0] if sent.ok else None
+                if old and not transport.replaces_reactions:
+                    transport.unreact(conversation, self.mid, old, author=self.author, reaction_id=old_id)
+            except Exception as exc:  # noqa: BLE001 -- cosmetic, never worth a turn
+                print(f"[{self.key}] status reaction not set ({type(exc).__name__})", file=sys.stderr)
+
+    def clear(self) -> None:
+        self.show(None)
+        with _requests_lock:
+            _requests.pop((self.key, self.mid), None)
+
+
+_requests: dict[tuple[str, str], Request] = {}
+_requests_lock = threading.Lock()
+
+
+def _request_for(event: Event) -> Request:
+    with _requests_lock:
+        req = _requests.get((event.key, event.message_id))
+        if req is None:
+            req = Request(event)
+            if event.message_id:
+                _requests[(event.key, event.message_id)] = req
+        return req
+
+
+# -- turns running now, per topic --------------------------------------------
+#
+# The topic's main turn uses the topic's session (cancel key = topic key).
+# A message that arrives while it runs, and does not quote it, becomes a side
+# turn on a fork of that session (cancel key = topic key + "#side-N"), so
+# independent requests run at the same time. A message quoting a running
+# turn's request (or something it posted) steers that turn instead.
+
+_live: dict[str, dict[str, dict]] = {}
+_live_lock = threading.Lock()
+_side_counter = iter(range(1, 10**9))
+
+
+def _register_turn(key: str, cancel: str, req: Request | None, *, side: bool, working=None) -> dict:
+    info = {"cancel": cancel, "request": req.mid if req else None, "requests": [req] if req else [],
+            "side": side, "started": time.time(), "working": working, "text": req.text if req else ""}
+    with _live_lock:
+        _live.setdefault(key, {})[cancel] = info
+    return info
+
+
+def _unregister_turn(key: str, cancel: str) -> None:
+    with _live_lock:
+        turns_here = _live.get(key) or {}
+        turns_here.pop(cancel, None)
+        if not turns_here:
+            _live.pop(key, None)
+
+
+def _live_turns(key: str) -> list[dict]:
+    with _live_lock:
+        return sorted((_live.get(key) or {}).values(), key=lambda i: i["started"])
+
+
+def _turn_quoted(key: str, message_id: str | None) -> dict | None:
+    """The running turn whose request, steered messages or posts `message_id` is."""
+    if not message_id:
+        return None
+    for info in _live_turns(key):
+        mids = {r.mid for r in info["requests"]}
+        working = info.get("working")
+        if working is not None:
+            mids |= set(working.message_ids)
+        if message_id in mids:
+            return info
+    return None
+
+
+def _acquire_slot(req: Request | None) -> str:
+    """"slot" (holding one), "bypass" (‼️: running over capacity) or
+    "steered" (‼️ folded it into a running turn; nothing to run)."""
+    if _model_slots.acquire(blocking=False):
+        if req:
+            req.show(THINK)
+        return "slot"
+    if req:
+        req.show(WAIT)
+    while True:
+        if req and req.steered_into is not None:
+            return "steered"
+        if req and req.bypass.is_set():
+            req.show(THINK)
+            return "bypass"
+        if _model_slots.acquire(timeout=0.5):
+            if req:
+                req.show(THINK)
+            return "slot"
+
+
+def _side_possible(update: dict, key: str, state: dict) -> bool:
+    """Whether a new message can run beside the topic's main turn: there is
+    one, the engine can fork (opencode), and the topic has a session."""
+    if not config.get("chat.parallel", True):
+        return False
+    if key in _private or key not in _running_turns or update.get("_recover"):
+        return False
+    event = event_of(update)
+    if command_word(event.text or "") or _is_audio(event) or event.location or \
+            not ((event.text or "").strip() or event.attachments):
+        return False
+    ts = thread_state(state, key)
+    if not ts.get("session_id"):
+        return False
+    try:
+        return think.resolve_engine(ts.get("engine")) == "opencode"
+    except ValueError:
+        return False
 
 
 # -- small helpers -----------------------------------------------------------
@@ -351,8 +514,9 @@ def send(key: str, text: str, *, as_markdown: bool = True, durable: bool = False
             raise ValueError("Journaled replies must use durable delivery")
         with db.session() as con:
             queued = [outbox.enqueue_in(con, transport.name, conversation, "send",
-                                        {"text": piece, "markdown": as_markdown},
-                                        session_id=session_id) for piece in pieces]
+                                        {"text": piece, "markdown": as_markdown,
+                                         **({"reply_to": reply_to} if reply_to and i == 0 else {})},
+                                        session_id=session_id) for i, piece in enumerate(pieces)]
             turns.finish_in(con, turn_root, paused=turn_paused)
         for identifier in queued:
             try:
@@ -364,10 +528,11 @@ def send(key: str, text: str, *, as_markdown: bool = True, durable: bool = False
         return ids
     if durable:
         queued = []
-        for piece in pieces:
+        for i, piece in enumerate(pieces):
             try:
                 queued.append(outbox.enqueue(transport.name, conversation, "send",
-                                             {"text": piece, "markdown": as_markdown},
+                                             {"text": piece, "markdown": as_markdown,
+                                              **({"reply_to": reply_to} if reply_to and i == 0 else {})},
                                              session_id=session_id))
             except Exception as exc:  # noqa: BLE001 -- bookkeeping must not kill a turn
                 print(f"reply not queued ({type(exc).__name__}); sending directly", file=sys.stderr)
@@ -439,6 +604,9 @@ class Working:
         self.key = key
         self.transport, self.conversation = transport_of(key)
         self.narration = narration or config.get("chat.narration", "messages")
+        # chat.progress = reactions: no progress, narration or thinking messages;
+        # the typing indicator and the reaction on the request carry the state.
+        self.quiet = config.get("chat.progress", "reactions") == "reactions"
         self._pending: str | None = None
         self.started = time.monotonic()
         self._stop = threading.Event()
@@ -503,6 +671,8 @@ class Working:
         if kind == "interim":
             self._drop_pending(text)
             return self._interim(text)
+        if self.quiet:
+            return
         if kind == "thinking":
             mode = config.get("chat.thinking", "messages")
             if mode == "off":
@@ -703,7 +873,9 @@ class Working:
             first = self._msg_id is None and self.elapsed >= PROGRESS_AFTER_SECONDS
             stale = (self._msg_id is not None and not self._settled
                      and since_edit >= max(PROGRESS_REFRESH_SECONDS, self.transport.edit_interval))
-            if (dirty and due and self._msg_id is not None) or (first and dirty) or stale:
+            if self.quiet:
+                pass
+            elif (dirty and due and self._msg_id is not None) or (first and dirty) or stale:
                 with self._lock:
                     self._dirty = False
                 self._publish()
@@ -971,7 +1143,12 @@ def handle(update: dict, state: dict) -> None:
         print(f"ignoring message from {event.sender} [{key}]", file=sys.stderr)
         return
     pv = _private.get(key)
-    ts = topic_state(state, key)
+    side = update.get("_side")
+    real_ts = topic_state(state, key)
+    # A side turn runs on a fork and must not move the topic's own session,
+    # model or counters: it works on a copy and folds a note back at the end.
+    ts = dict(real_ts) if side else real_ts
+    req = _request_for(event) if event.message_id else None
     if update.get("_turn_ids") and all(
             (turns.get(i) or {}).get("status") == "done" for i in update["_turn_ids"]):
         return  # /stop cancelled it while it waited for this topic
@@ -1054,6 +1231,7 @@ def handle(update: dict, state: dict) -> None:
         ts["turns"] = 0
         ts["last_ts"] = time.time()
         ts.pop("work", None)
+        ts.pop("side_notes", None)
         ts.pop("handoff_from", None)
         ts.pop("handoff_after_new", None)
         if keep and ended:
@@ -1082,7 +1260,7 @@ def handle(update: dict, state: dict) -> None:
     # A reply to a message from an earlier conversation goes back to it.
     notices: list[str] = []
     resume_saved = bool(ts.get("_crash_resume")) or bool(update.get("_recover"))
-    target = None if pv else _reply_target(event, key, ts)
+    target = None if pv or side else _reply_target(event, key, ts)
     if target:
         when = datetime.fromtimestamp(target["last_ts"] or 0, tz=config.tz())
         ts["session_id"] = target["session_id"]
@@ -1100,11 +1278,22 @@ def handle(update: dict, state: dict) -> None:
         notices = send(key, f"_Back in the conversation from {when.strftime('%-d %b, %-I:%M %p')}._")
         print(f"[{key}] resumed {target['session_id'][:8]} by reply")
 
-    if pv is not None:
+    if side:
+        fork = side.get("session") or think.fork_session(
+            think.resolve_engine(ts.get("engine")), real_ts.get("session_id"))
+        if not fork:
+            # Nothing to fork: wait for the topic like any other message.
+            update.pop("_side", None)
+            with _lock_for(key):
+                return handle(update, state)
+        side["session"] = fork
+        ts["session_id"] = fork
+        reason = None
+    elif pv is not None:
         reason = None if ts.get("session_id") else "no session yet"
     else:
         reason = None if target or ts.pop("_crash_resume", False) else should_rotate(ts, is_general(key))
-    if pv is None and reason and ts.get("session_id"):
+    if pv is None and not side and reason and ts.get("session_id"):
         if reason.endswith("(General)"):
             ts.pop("work", None)
         _hand_off(ts, ts.get("session_id"))
@@ -1128,6 +1317,18 @@ def handle(update: dict, state: dict) -> None:
     if cmd in PROMPT_COMMANDS:
         body += "\n\n" + PROMPT_COMMANDS[cmd]
 
+    if side:
+        others = [i["text"] for i in _live_turns(key) if i["cancel"] != side["cancel"] and i["text"]]
+        body = ("This session is a copy of the conversation, made to answer one new message "
+                "while the conversation's main session works on something else"
+                + (f" (\"{others[0][:300]}\")" if others else "")
+                + ". Answer only this message; do not take over the other request.\n\n" + body)
+    elif pv is None and ts.get("side_notes"):
+        notes = "\n".join(f"- They asked: \"{n['request'][:300]}\"\n  It answered: {n['reply'][:600]}"
+                          for n in ts.pop("side_notes"))
+        body = ("While this conversation was busy, these messages were answered by parallel "
+                "copies of this session (the answers were already sent):\n" + notes + "\n\n" + body)
+
     if update.get("_recover"):
         body = ("The bridge was interrupted during this request. Continue the saved native "
                 "conversation and finish the authorized work. Inspect what already happened; "
@@ -1147,7 +1348,8 @@ def handle(update: dict, state: dict) -> None:
         send(key, str(exc))
         return
     ts["engine"] = engine
-    auto = pv is None and not target and not resume_saved and not update.get("_limit_resume") and routing.enabled(ts)
+    auto = (pv is None and not side and not target and not resume_saved and not update.get("_limit_resume")
+            and routing.enabled(ts))
     if auto:
         with db.session() as con:
             move = routing.before_turn(con, engine)
@@ -1158,7 +1360,7 @@ def handle(update: dict, state: dict) -> None:
                                  f"so I'm continuing on {engine.capitalize()}.")
             _move_to(ts, engine, key, "at limit before the turn")
             reason, resume = "moved provider", None
-    if pv is None:
+    if pv is None and not side:
         handoff.begin(ts, text or "(a file)")
     frozen = update.get("_model_snapshot") or {}
     model = frozen.get("model", ts.get("model") or config.get(f"engines.{engine}.model"))
@@ -1168,8 +1370,13 @@ def handle(update: dict, state: dict) -> None:
     def snapshot(**extra):
         snap = dict(ts, engine=engine, model=model,
                     effort=effort if effort is not None else config.get(f"engines.{engine}.effort"))
+        if side:
+            snap["side"] = True
         snap.update(extra)
         return snap
+
+    cancel_key = side["cancel"] if side else key
+    quote = event.message_id if (side or _reactions_mode()) and event.message_id else None
 
     def save_progress(ev, working):
         if getattr(ev, "kind", None) == "session":
@@ -1184,12 +1391,24 @@ def handle(update: dict, state: dict) -> None:
         nonlocal journal_root
         prompt, system_card = session_input(lead, body, ts, fresh)
         if pv is None:
-            turns.supersede_paused(key)
+            if not side:
+                turns.supersede_paused(key)
             journal_root = turns.begin(update, key, snapshot())
             working.journal_root = journal_root
-            with _journal_lock:
-                _running_turns[key] = journal_root
-        with _model_slots:
+            if not side:
+                with _journal_lock:
+                    _running_turns[key] = journal_root
+        got = _acquire_slot(req)
+        if got == "steered":
+            # ‼️ folded this message into a running turn; it has nothing to run.
+            if journal_root:
+                with db.session() as con:
+                    turns.finish_in(con, journal_root)
+            result = think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)
+            result.steered = True
+            return result
+        info = _register_turn(key, cancel_key, req, side=bool(side), working=working)
+        try:
             if journal_root and turns.get(journal_root)["status"] == "done":
                 return think.Result(ok=False, engine=engine, cancelled=True, session_id=resume_id)
             extra = {"codex_transport": "app-server"} if engine == "codex" else {}
@@ -1197,8 +1416,15 @@ def handle(update: dict, state: dict) -> None:
                 prompt, label=label, model=model, cwd=config.ROOT, resume=resume_id,
                 engine=engine, effort=effort, permission_mode=None,
                 allowed_tools=interactive_tools(engine), append_system_prompt=system_card,
-                on_progress=lambda ev: save_progress(ev, working), cancel_key=key,
+                on_progress=lambda ev: save_progress(ev, working), cancel_key=cancel_key,
                 private=pv["scratch"] if pv else None, **extra)
+        finally:
+            _unregister_turn(key, cancel_key)
+            if got == "slot":
+                _model_slots.release()
+            # Messages ‼️ or a quote folded into this turn are answered with it.
+            for extra_req in info["requests"][1:]:
+                extra_req.clear()
 
     with activity.Turn("chat", key):
         posted: list[str] = [event.message_id, *notices]
@@ -1207,6 +1433,9 @@ def handle(update: dict, state: dict) -> None:
             took = working.elapsed
             working.settle(result.text if result.ok else "", stopped=result.cancelled or not result.ok)
 
+        if getattr(result, "steered", False):
+            print(f"[{key}] folded into a running turn by ‼️")
+            return
         cost = f"${result.cost_usd:.3f}" if getattr(result, "cost_usd", None) is not None else "?"
         outcome = "CANCELLED" if result.cancelled else ("ok" if result.ok else "FAILED")
         print(f"← {outcome} in {took:.1f}s {cost} [{key}]")
@@ -1237,7 +1466,8 @@ def handle(update: dict, state: dict) -> None:
             ts["context_window"] = getattr(result, "context_window", None)
             if not working.already_sent(result.text):
                 posted += send(key, result.text or "(no reply)", durable=pv is None,
-                               session_id=result.session_id or ts.get("session_id"), turn_root=journal_root)
+                               session_id=result.session_id or ts.get("session_id"), turn_root=journal_root,
+                               reply_to=quote)
             elif journal_root:
                 with db.session() as con:
                     turns.finish_in(con, journal_root)
@@ -1255,7 +1485,7 @@ def handle(update: dict, state: dict) -> None:
             if not (result.rate_limited and pv is None):
                 send(key, f"That failed: {(result.error or 'unknown')[:300]}", durable=pv is None,
                      session_id=result.session_id or ts.get("session_id"), turn_root=journal_root,
-                     turn_paused=True)
+                     turn_paused=True, reply_to=quote)
             elif journal_root:
                 turns.pause(journal_root, result.error or "Usage limit")
             if result.session_id:
@@ -1275,6 +1505,16 @@ def handle(update: dict, state: dict) -> None:
             _checkpoint(state)
         if pv is None:
             _remember_turn(key, result.session_id or resume, ts, posted, turns_=ts.get("turns", 0))
+        if side and result.ok:
+            # Fold back: the topic's next main turn hears what was answered here,
+            # and a reply to this answer resumes the fork (chat_messages).
+            notes = real_ts.setdefault("side_notes", [])
+            notes.append({"request": text or "(a file)", "reply": (result.text or "")[:800],
+                          "session": result.session_id or resume, "at": time.time()})
+            del notes[:-5]
+            _checkpoint(state)
+        if req:
+            req.clear()
 
 
 # -- settings commands -------------------------------------------------------
@@ -1841,9 +2081,35 @@ def _card_answer(update: dict, state: dict) -> bool:
     return True
 
 
+def _urgent(event: Event, state: dict) -> bool:
+    """‼️ from the owner on their own waiting (⏳) message: deliver it now, as
+    steering input to the running turn it quotes (else the newest running
+    one); with nothing running, start it at once even over capacity."""
+    if cards._norm_emoji(event.text) not in (URGENT, "‼️", "!!"):
+        return False
+    with _requests_lock:
+        req = _requests.get((event.key, event.reply_to))
+    if req is None or req.emoji != WAIT:
+        return False
+    running = _live_turns(event.key)
+    target = _turn_quoted(event.key, req.reply_to) or (running[-1] if running else None)
+    if target is not None and req.text.strip():
+        if think.steer(target["cancel"], f"(urgent, sent earlier) {req.text}"):
+            req.steered_into = target
+            target["requests"].append(req)
+            req.show(THINK)
+            print(f"[{event.key}] ‼️ steered a waiting message into {target['cancel']}")
+            return True
+    req.bypass.set()
+    print(f"[{event.key}] ‼️ started a waiting message over capacity")
+    return True
+
+
 def _handle_reaction(update: dict, state: dict) -> None:
     event = event_of(update)
     if event.removed or not event.reply_to:
+        return
+    if _urgent(event, state):
         return
     card = cards.by_message(event.key, event.reply_to)
     if card is None:
@@ -1869,7 +2135,11 @@ def _handle_stop(update: dict, state: dict | None = None) -> None:
     waiting = state is not None and limitresume.cancel(thread_state(state, key))
     if state is not None:
         thread_state(state, key)["last_ts"] = time.time()
-    if think.cancel(key):
+    stopped = think.cancel(key)
+    for info in _live_turns(key):          # side turns too
+        if info["cancel"] != key:
+            stopped = think.cancel(info["cancel"]) or stopped
+    if stopped:
         send(key, "_Stopped. That task is abandoned._")
         print(f"[{key}] stopped on request")
     elif waiting:
@@ -2109,11 +2379,16 @@ def _try_steer(update: dict, key: str, state: dict | None = None) -> bool:
     text = (event.text or "").strip()
     if (not text and not media) or command_word(text):
         return False
-    if state is not None and key not in _private and _reply_target(event, key, thread_state(state, key)):
+    quoted = _turn_quoted(key, event.reply_to)
+    if quoted is None and state is not None and _side_possible(update, key, state):
+        return False      # runs beside the current turn (_dispatch)
+    if quoted is None and state is not None and key not in _private and \
+            _reply_target(event, key, thread_state(state, key)):
         return False
+    steer_key = quoted["cancel"] if quoted else key
     target = None
     if media:
-        target = think.steering_target(key)
+        target = think.steering_target(steer_key)
         if target is None:
             return False
         pv = _private.get(key)
@@ -2138,11 +2413,18 @@ def _try_steer(update: dict, key: str, state: dict | None = None) -> bool:
         identifiers = update.get("_turn_ids", [])
         if root and identifiers and not turns.attach(root, identifiers):
             return False
-        if not think.steer(key, message, **({"target": target} if media else {})):
+        if not think.steer(steer_key, message, **({"target": target} if media else {})):
             if root and identifiers:
                 turns.detach(identifiers)
             return False
-    snippet = think.current_progress(key)
+    if quoted is not None:
+        req = _request_for(event)
+        quoted["requests"].append(req)
+        req.show(THINK)
+    if _reactions_mode():
+        print(f"[{key}] steered mid-turn ({steer_key})")
+        return True
+    snippet = think.current_progress(steer_key)
     after = f" after: {snippet}" if snippet else " after the current step"
     send(key, f"_Got it — folding this in{after}._")
     print(f"[{key}] steered mid-turn")
@@ -2261,6 +2543,15 @@ def _dispatch(update: dict, state: dict) -> None:
             pass
         elif _try_steer(update, key, state):
             pass
+        elif _side_possible(update, key, state):
+            update["_side"] = {"cancel": f"{key}#side-{next(_side_counter)}"}
+            try:
+                handle(update, state)
+            except Exception as e:  # noqa: BLE001
+                print(f"side turn error: {type(e).__name__}: {e}", file=sys.stderr)
+                send(key, f"That failed: {type(e).__name__}", reply_to=event.message_id)
+            finally:
+                _request_for(event).clear()
         else:
             with _lock_for(key):
                 try:
@@ -2268,6 +2559,8 @@ def _dispatch(update: dict, state: dict) -> None:
                 except Exception as e:  # noqa: BLE001
                     print(f"handler error: {type(e).__name__}: {e}", file=sys.stderr)
                     _failed_turn(key, e)
+                finally:
+                    _request_for(event).clear()
     finally:
         turns.acknowledge(update)
         _checkpoint(state)
@@ -2387,13 +2680,17 @@ def _recover_turns(state: dict) -> list[threading.Thread]:
                     send(key, "This turn was interrupted repeatedly, so automatic recovery is paused. "
                               "Your next message will continue its saved session.", durable=True)
                     continue
-                if current["session_id"]:
-                    thread_state(state, key).update(json.loads(current["snapshot"]),
-                                                    session_id=current["session_id"], _crash_resume=True)
+                snap = json.loads(current["snapshot"] or "{}")
+                if current["session_id"] and not snap.get("side"):
+                    thread_state(state, key).update(snap, session_id=current["session_id"], _crash_resume=True)
                 send(key, "Herald restarted while I was working. I'm continuing where this conversation stopped.",
                      durable=True, session_id=current["session_id"])
                 update = turns.recovery_update(current)
                 update["_trusted"] = True
+                if snap.get("side") and current["session_id"]:
+                    # A parallel turn resumes its own fork, never the topic's session.
+                    update["_side"] = {"cancel": f"{key}#side-{next(_side_counter)}",
+                                       "session": current["session_id"]}
                 handle(update, state)
         except Exception as exc:  # noqa: BLE001
             print(f"recovery failed ({type(exc).__name__}: {exc}) [{key}]", file=sys.stderr)

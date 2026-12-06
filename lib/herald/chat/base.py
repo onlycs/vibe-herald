@@ -178,7 +178,22 @@ class Transport:
 
     def react(self, conversation: str, message_id: str, emoji: str, *,
               author: str | None = None, remove: bool = False) -> Sent:
+        """React to a message (`author` wrote it). The returned id is the
+        reaction itself, where the network gives it one (Matrix)."""
         raise NotImplementedError
+
+    #: Whether a new reaction from Herald replaces its previous one on the same
+    #: message (Signal: one reaction per sender per message). Where it does not
+    #: (Matrix), the old reaction is removed by deleting (redacting) its event.
+    replaces_reactions: bool = False
+
+    def unreact(self, conversation: str, message_id: str, emoji: str, *,
+                author: str | None = None, reaction_id: str | None = None) -> Sent:
+        """Take back Herald's reaction: Signal by emoji, Matrix by redacting
+        the reaction's own event."""
+        if reaction_id:
+            return self.delete(conversation, reaction_id)
+        return self.react(conversation, message_id, emoji, author=author, remove=True)
 
     def typing(self, conversation: str, on: bool = True) -> None:
         raise NotImplementedError
