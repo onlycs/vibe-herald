@@ -1,6 +1,6 @@
-"""The canvas-bridge extension's distribution: unsigned GitHub releases with
-self-updates, never addons.mozilla.org (tools/ext_release.py and the
-workflow)."""
+"""The canvas-bridge extension's distribution: signed by Mozilla as an
+unlisted add-on, released on GitHub with self-updates, an unsigned pre-release
+only when signing fails (tools/ext_release.py and the workflow)."""
 
 from __future__ import annotations
 
@@ -29,12 +29,21 @@ class Manifest(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
-    def test_versions_always_increase(self):
-        self.assertEqual(er.version_for(367), "1.0.367")
-        self.assertGreater(tuple(map(int, er.version_for(368).split("."))),
-                           tuple(map(int, er.version_for(367).split("."))))
-        with self.assertRaises(ValueError):
-            er.version_for(0)
+    def test_every_run_gets_a_new_higher_version(self):
+        def key(v):  # Firefox compares dotted parts numerically, missing parts are 0
+            parts = [int(x) for x in v.split(".")]
+            return parts + [0] * (4 - len(parts))
+        self.assertEqual(er.version_for(370, 12), "1.370.12")
+        self.assertEqual(er.version_for(370, 12, 2), "1.370.12.2")
+        runs = [(370, 12, 1), (370, 12, 2), (370, 13, 1),       # re-run, then a dispatch on the same commit
+                (371, 14, 1), (375, 15, 1), (375, 15, 3)]
+        versions = [er.version_for(*r) for r in runs]
+        self.assertEqual(len(set(versions)), len(versions))
+        self.assertEqual([key(v) for v in versions], sorted(key(v) for v in versions))
+        self.assertGreater(key(versions[0]), key("1.0.369"))    # above the first, unsigned release
+        for bad in ((0, 1), (1, 0), (1, 1, 0)):
+            with self.assertRaises(ValueError):
+                er.version_for(*bad)
 
     def test_stage_stamps_the_version_and_leaves_out_tests(self):
         with tempfile.TemporaryDirectory() as d:
@@ -69,15 +78,28 @@ class Release(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def test_no_amo_signing_and_a_latest_release_with_the_three_assets(self):
+    def test_unlisted_signing_only(self):
         text = WORKFLOW.read_text()
-        self.assertNotIn("AMO_JWT", text)
-        self.assertNotIn("web-ext sign", text)
-        self.assertIn("--self-hosted", text)
-        self.assertIn("--latest", text)
+        self.assertIn("web-ext sign --channel=unlisted", text)
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("--channel=listed", code)
+        self.assertNotIn("channel listed", code)
+        self.assertIn("secrets.AMO_JWT_ISSUER", text)
+        self.assertIn("secrets.AMO_JWT_SECRET", text)
+        self.assertIn('"$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT"', text)
+        self.assertIn("fetch-depth: 0", text)        # the version includes the commit count
+
+    def test_signed_release_is_latest_and_the_fallback_never_is(self):
+        text = WORKFLOW.read_text()
+        signed = text[text.index("Publish the signed release"):text.index("Signing failed;")]
         for asset in ('"dist/canvas-bridge-$VERSION.xpi"', "dist/canvas-bridge.xpi", "dist/updates.json"):
-            self.assertIn(asset, text)
-        self.assertIn("fetch-depth: 0", text)        # the version is the commit count
+            self.assertIn(asset, signed)
+        self.assertIn("--latest", signed)
+        fallback = text[text.index("Signing failed;"):]
+        self.assertIn("--prerelease --latest=false", fallback)
+        self.assertIn("UNSIGNED", fallback)
+        self.assertIn("exit 1", fallback)
+        self.assertNotIn("updates.json", fallback)
 
 
 if __name__ == "__main__":

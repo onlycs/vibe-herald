@@ -1,19 +1,26 @@
 # The canvas-bridge browser extension (browser/canvas-bridge/).
 #
-# Distributed unsigned from this repository's GitHub releases, never through
-# addons.mozilla.org (no listing, no AMO signing). Zen and LibreWolf install
-# it with xpinstall.signatures.required = false; see the extension's README.
+# Signed by Mozilla as an UNLISTED add-on (web-ext sign --channel=unlisted:
+# signed, never listed or published on addons.mozilla.org; never use
+# --channel=listed) and distributed from this repository's GitHub releases.
+# Secrets: AMO_JWT_ISSUER, AMO_JWT_SECRET (AMO API key).
 #
-# Every run: stage the source with version 1.0.<commits on main> stamped into
-# the manifest (tools/ext_release.py), web-ext lint (self-hosted), the unit
-# tests, and web-ext build. On main it then publishes release
-# canvas-bridge-v<version>, marked latest, with
-#   canvas-bridge-<version>.xpi  the versioned build (updates.json links here)
-#   canvas-bridge.xpi            the same file under a stable name, for installs
-#   updates.json                 Firefox's update manifest for this version
-# The manifest's update_url is releases/latest/download/updates.json, so the
-# installed add-on updates itself. These must be the only releases in the
-# repository: another release marked latest would break update checks.
+# Every run: stage the source with this run's version stamped into the
+# manifest (tools/ext_release.py: 1.<commits on main>.<run number>[.<attempt>],
+# new and higher for every submission, as AMO requires), web-ext lint
+# (self-hosted), the unit tests, and an unsigned build kept as an artifact.
+# On main:
+#   signed   release canvas-bridge-v<version>, marked latest, with
+#              canvas-bridge-<version>.xpi  (updates.json links here)
+#              canvas-bridge.xpi            (same file, stable name)
+#              updates.json                 (Firefox's update manifest)
+#            The manifest's update_url is releases/latest/download/updates.json,
+#            so installed copies update themselves.
+#   failed   signing failed: release canvas-bridge-v<version>-unsigned, a
+#            PRE-RELEASE (never latest, so nothing updates to it) holding the
+#            unsigned build for the fallback route, and the run fails.
+# These must be the only releases in the repository: another release marked
+# latest would break update checks.
 name: canvas-bridge
 
 on:
@@ -38,10 +45,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0          # the version is the commit count
+          fetch-depth: 0          # the version includes the commit count
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -50,44 +58,91 @@ jobs:
       - name: Version and staged source
         id: v
         run: |
-          VERSION=$(python3 tools/ext_release.py version "$(git rev-list --count HEAD)")
+          VERSION=$(python3 tools/ext_release.py version "$(git rev-list --count HEAD)" \
+            "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT")
           python3 tools/ext_release.py stage "$SRC" build/src "$VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=canvas-bridge-v$VERSION" >> "$GITHUB_OUTPUT"
           echo "Canvas Bridge $VERSION"
       - name: Lint
         run: web-ext lint --source-dir build/src --self-hosted --warnings-as-errors
       - name: Unit tests
         run: node --test "$SRC/test/lib.test.js"
-      - name: Build
+      - name: Build (unsigned)
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           web-ext build --source-dir build/src --artifacts-dir dist --overwrite-dest \
-            --filename "canvas-bridge-$VERSION.xpi"
-          cp "dist/canvas-bridge-$VERSION.xpi" dist/canvas-bridge.xpi
+            --filename "canvas-bridge-$VERSION-unsigned.xpi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canvas-bridge-${{ steps.v.outputs.version }}-unsigned
+          path: dist/*-unsigned.xpi
+
+      - name: Sign (unlisted)
+        id: sign
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          # web-ext reads its options from WEB_EXT_*; keeps the key off the command line
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$WEB_EXT_API_KEY" ] || [ -z "$WEB_EXT_API_SECRET" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=the repository has no AMO_JWT_ISSUER / AMO_JWT_SECRET" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          web-ext sign --channel=unlisted --source-dir build/src --artifacts-dir signed \
+            --timeout 1800000 --approval-timeout 1800000
+          rc=$?
+          set -e
+          xpi=$(ls signed/*.xpi 2>/dev/null | head -1)
+          if [ "$rc" -ne 0 ] || [ -z "$xpi" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=web-ext sign --channel=unlisted exited $rc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          unzip -l "$xpi" | grep -q "META-INF/mozilla.rsa" || { echo "signed=false" >> "$GITHUB_OUTPUT";
+            echo "reason=the downloaded file carries no Mozilla signature" >> "$GITHUB_OUTPUT"; exit 0; }
+          got=$(unzip -p "$xpi" manifest.json | jq -r .version)
+          [ "$got" = "$VERSION" ] || { echo "signed=false" >> "$GITHUB_OUTPUT";
+            echo "reason=signed file is version $got, not $VERSION" >> "$GITHUB_OUTPUT"; exit 0; }
+          cp "$xpi" "dist/canvas-bridge-$VERSION.xpi"
+          cp "$xpi" dist/canvas-bridge.xpi
           python3 tools/ext_release.py updates "$VERSION" "dist/canvas-bridge-$VERSION.xpi" \
             build/src/manifest.json dist/updates.json
           cat dist/updates.json
+          echo "signed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
+        if: steps.sign.outputs.signed == 'true'
         with:
-          name: canvas-bridge-${{ steps.v.outputs.version }}
-          path: dist/*
+          name: canvas-bridge-${{ steps.v.outputs.version }}-signed
+          path: |
+            dist/canvas-bridge-${{ steps.v.outputs.version }}.xpi
+            dist/updates.json
 
-      - name: Publish the release
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: Publish the signed release (latest)
+        if: steps.sign.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.v.outputs.version }}
-          TAG: ${{ steps.v.outputs.tag }}
         run: |
-          files=("dist/canvas-bridge-$VERSION.xpi" dist/canvas-bridge.xpi dist/updates.json)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # a re-run of the same commit: same version, refresh the assets
-            gh release upload "$TAG" "${files[@]}" --clobber
-            gh release edit "$TAG" --latest
-          else
-            gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --latest \
-              --title "Canvas Bridge $VERSION" \
-              --notes "Unsigned build of browser/canvas-bridge for Zen and LibreWolf (needs xpinstall.signatures.required = false). Install: open canvas-bridge.xpi in the browser. Installed copies update themselves from updates.json."
-          fi
+          gh release create "canvas-bridge-v$VERSION" \
+            "dist/canvas-bridge-$VERSION.xpi" dist/canvas-bridge.xpi dist/updates.json \
+            --target "$GITHUB_SHA" --latest --title "Canvas Bridge $VERSION" \
+            --notes "Signed by Mozilla (unlisted: not listed on addons.mozilla.org). Install: open canvas-bridge.xpi in Firefox, Zen or LibreWolf; no about:config change needed. Installed copies update themselves from updates.json."
+
+      - name: Signing failed; publish the unsigned build as a marked pre-release
+        if: steps.sign.outcome == 'success' && steps.sign.outputs.signed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+          REASON: ${{ steps.sign.outputs.reason }}
+        run: |
+          gh release create "canvas-bridge-v$VERSION-unsigned" "dist/canvas-bridge-$VERSION-unsigned.xpi" \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Canvas Bridge $VERSION (UNSIGNED: signing failed)" \
+            --notes "UNSIGNED fallback build: Mozilla signing failed ($REASON). Installs only where xpinstall.signatures.required is false (see browser/canvas-bridge/README.md). Not the latest release, so installed copies are not updated to it; the next signed release supersedes it."
+          echo "::error::Signing failed ($REASON); published the unsigned build as a pre-release only."
+          exit 1

@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Release helper for the canvas-bridge extension (browser/canvas-bridge/).
 
-The extension is distributed unsigned from this repository's GitHub releases,
-never through addons.mozilla.org. CI (.github/workflows/canvas-bridge.yml)
+The extension is signed by Mozilla as an *unlisted* add-on (never listed or
+published on addons.mozilla.org) and distributed from this repository's GitHub
+releases, which it updates itself from. CI (.github/workflows/canvas-bridge.yml)
 uses this to
 
-  stage    copy the source (without tests) and stamp the release version into
-           its manifest
+  version  the version for one CI run
+  stage    copy the source (without tests) and stamp the version into its
+           manifest
   updates  write updates.json, Firefox's update manifest, for one release
 
-The version is 1.0.<number of commits on main>, which only grows as long as
-main is never rewritten (it is merged and fast-forwarded only). The gecko id in
-manifest.json must never change: Firefox matches updates on it.
+AMO signs each version once and only a version above the previous ones, so
+every submission needs a new, higher version, re-runs included. The version is
+1.<commits on main>.<workflow run number>, plus .<attempt> for a re-run: the
+commit count never falls (main is merged and fast-forwarded, never rewritten)
+and the run number rises with every run, so each run's version is above every
+earlier run's. The gecko id in manifest.json must never change: Firefox
+matches updates on it.
 """
 
 from __future__ import annotations
@@ -29,10 +35,18 @@ UPDATE_URL = f"https://github.com/{REPO}/releases/latest/download/updates.json"
 STABLE_NAME = "canvas-bridge.xpi"
 
 
-def version_for(commit_count: int) -> str:
-    if commit_count < 1:
-        raise ValueError("commit count must be positive")
-    return f"1.0.{commit_count}"
+def version_for(commit_count: int, run_number: int, attempt: int = 1) -> str:
+    if commit_count < 1 or run_number < 1 or attempt < 1:
+        raise ValueError("commit count, run number and attempt must be positive")
+    return f"1.{commit_count}.{run_number}" + (f".{attempt}" if attempt > 1 else "")
+
+
+def unsigned_tag_for(version: str) -> str:
+    return f"canvas-bridge-v{version}-unsigned"
+
+
+def unsigned_name(version: str) -> str:
+    return f"canvas-bridge-{version}-unsigned.xpi"
 
 
 def tag_for(version: str) -> str:
@@ -79,8 +93,10 @@ def updates(version: str, xpi: pathlib.Path, min_version: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    v = sub.add_parser("version", help="print the version for a commit count")
-    v.add_argument("commits", type=int)
+    v = sub.add_parser("version", help="print the version for a CI run")
+    v.add_argument("commits", type=int, help="commits on main (git rev-list --count HEAD)")
+    v.add_argument("run_number", type=int, help="GITHUB_RUN_NUMBER")
+    v.add_argument("attempt", type=int, nargs="?", default=1, help="GITHUB_RUN_ATTEMPT")
     s = sub.add_parser("stage", help="copy the source with the version stamped in")
     s.add_argument("src", type=pathlib.Path)
     s.add_argument("dest", type=pathlib.Path)
@@ -92,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     u.add_argument("out", type=pathlib.Path)
     args = ap.parse_args(argv)
     if args.cmd == "version":
-        print(version_for(args.commits))
+        print(version_for(args.commits, args.run_number, args.attempt))
     elif args.cmd == "stage":
         stage(args.src, args.dest, args.version)
         print(args.dest)
