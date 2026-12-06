@@ -99,8 +99,8 @@ next signed release by itself; after that the pref can go back to `true`.
    name) and `updates.json` (Firefox's update manifest, `update_link` = that
    release's versioned .xpi, plus its SHA-256).
    - Still awaiting approval: the unsigned pre-release above, and the run
-     passes. The workflow's `collect` job (every 30 minutes, and on manual
-     runs) asks AMO about each pending version (`GET
+     passes. `.github/workflows/canvas-bridge-collect.yml` (on every push to
+     main, on a schedule where GitHub runs it, and by hand) asks AMO about each pending version (`GET
      /api/v5/addons/addon/<id>/versions/v<version>/`); once it is approved
      it downloads the signed file, checks it (Mozilla signature, version, id,
      update_url) and publishes the signed release as in 4. A rejection
@@ -108,10 +108,10 @@ next signed release by itself; after that the pref can go back to `true`.
    - Signing failed: the unsigned pre-release, and the run fails, with AMO's
      answer as an error annotation.
 
-The collect job also keeps "latest" on the highest signed release. GitHub
-pauses scheduled workflows in a repository with no activity for 60 days; a
-manual run of the workflow (Actions > canvas-bridge > Run workflow) collects
-too.
+The collect workflow also keeps "latest" on the highest signed release. It
+runs on every push to main because GitHub does not run scheduled workflows in
+a fork (this repository is one) by default; to collect without pushing, use
+Actions > canvas-bridge-collect > Run workflow.
 
 The `version` in `manifest.json` in the repository is a placeholder. Rules
 that keep updates working:

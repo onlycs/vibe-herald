@@ -19,8 +19,9 @@
 #   pending   AMO accepted it but has not approved it yet (a new add-on's first
 #             versions can wait for a human): the unsigned build as
 #             PRE-RELEASE canvas-bridge-v<version>-unsigned, "awaiting
-#             Mozilla's approval". The collect job (every 30 minutes) publishes
-#             the signed release once AMO approves it.
+#             Mozilla's approval". canvas-bridge-collect.yml (every push to
+#             main, a schedule, manual runs) publishes the signed release once
+#             AMO approves it.
 #   failed    signing failed: the same pre-release, "signing failed", and the
 #             run fails.
 # Pre-releases are never latest, so installed copies are never offered an
@@ -34,8 +35,6 @@ on:
     paths: ["browser/canvas-bridge/**", ".github/workflows/canvas-bridge.yml", "tools/ext_release.py"]
   pull_request:
     paths: ["browser/canvas-bridge/**", ".github/workflows/canvas-bridge.yml", "tools/ext_release.py"]
-  schedule:
-    - cron: "7,37 * * * *"      # collect versions AMO approved after their run stopped waiting
   workflow_dispatch:
 
 permissions:
@@ -46,12 +45,11 @@ env:
 
 jobs:
   build:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # One build per branch at a time. Its own group, so a scheduled collect
-    # never cancels a queued build; collect re-marks the highest signed
-    # release latest, which settles any race between the two.
+    # One build per branch at a time. Its own group, so a collect run never
+    # cancels a queued build; collect re-marks the highest signed release
+    # latest, which settles any race between the two.
     concurrency:
       group: canvas-bridge-build-${{ github.ref }}
       cancel-in-progress: false
@@ -161,19 +159,3 @@ jobs:
             echo "::error::Signing failed ($REASON); published the unsigned build as a pre-release only."
             exit 1
           fi
-
-  collect:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    concurrency:
-      group: canvas-bridge-collect
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - name: Publish versions AMO has approved since
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
-          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-        run: python3 tools/ext_release.py collect collect

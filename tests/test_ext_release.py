@@ -92,15 +92,18 @@ class Workflow(unittest.TestCase):
     def test_signed_release_is_latest_and_unsigned_builds_are_marked_pre_releases(self):
         text = WORKFLOW.read_text()
         self.assertIn('tools/ext_release.py publish "$VERSION" "$XPI"', text)
-        fallback = text[text.index("Not signed yet;"):text.index("  collect:")]
+        fallback = text[text.index("Not signed yet;"):]
         self.assertIn("--prerelease --latest=false", fallback)
         self.assertIn("UNSIGNED: awaiting Mozilla's approval", fallback)
         self.assertIn("UNSIGNED: signing failed", fallback)
         self.assertIn("exit 1", fallback)                 # a failure stays red
         self.assertNotIn("updates.json", fallback)
         self.assertIn("Approval: timeout exceeded", text)
-        self.assertIn("cron:", text)
-        self.assertIn("tools/ext_release.py collect", text[text.index("  collect:"):])
+        collect = (WORKFLOW.parent / "canvas-bridge-collect.yml").read_text()
+        self.assertIn("tools/ext_release.py collect", collect)
+        on = collect[collect.index("\non:"):collect.index("\npermissions:")]
+        self.assertIn("push:", on)
+        self.assertNotIn("paths", on)          # any push to main collects (schedules do not run in forks)
 
 
 def fake_xpi(path, version, *, signed=True, gecko_id=None):

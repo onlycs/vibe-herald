@@ -1,0 +1,38 @@
+# Publishes canvas-bridge versions that Mozilla approved (unlisted signing)
+# after the canvas-bridge run that submitted them stopped waiting: for each
+# "UNSIGNED: awaiting Mozilla's approval" pre-release, ask AMO; once approved,
+# download the signed .xpi, check it, release it as latest with updates.json,
+# and delete the unsigned releases it supersedes (tools/ext_release.py collect).
+#
+# Runs on every push to main (any path), because GitHub does not run
+# scheduled workflows in a fork such as this repository by default; the
+# schedule covers quiet periods where schedules do run, and Actions >
+# canvas-bridge-collect > Run workflow does it by hand. A run with nothing
+# pending takes seconds.
+name: canvas-bridge-collect
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: canvas-bridge-collect
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish versions AMO has approved since
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: python3 tools/ext_release.py collect collect

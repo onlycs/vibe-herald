@@ -300,8 +300,16 @@ def main(argv: list[str] | None = None) -> int:
             print("no AMO credentials (AMO_JWT_ISSUER / AMO_JWT_SECRET); nothing to collect")
             return 0
         args.workdir.mkdir(parents=True, exist_ok=True)
-        for line in collect(key, secret, args.workdir) or ["nothing pending"]:
-            print(line)
+        gha = bool(os.environ.get("GITHUB_ACTIONS"))
+        try:
+            did = collect(key, secret, args.workdir) or ["nothing pending"]
+        except urllib.error.HTTPError as exc:
+            body = exc.read()[:300].decode("utf-8", "replace").replace("\n", " ")
+            print(f"{'::error title=AMO::' if gha else ''}AMO answered {exc.code}: {body}")
+            return 1
+        for line in did:
+            # annotations are readable without access to the job log
+            print(f"{'::notice title=canvas-bridge collect::' if gha else ''}{line}")
         return 0
     if args.cmd == "version":
         print(version_for(args.commits, args.run_number, args.attempt))
