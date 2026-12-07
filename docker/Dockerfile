@@ -72,6 +72,22 @@ RUN python3 -m venv /opt/herald/venv \
  && /opt/herald/venv/bin/pip install --no-cache-dir -r /opt/herald/requirements.txt \
  && /opt/herald/venv/bin/pip install --no-cache-dir "playwright>=1.62"
 
+# The browser for `herald browse` (lib/herald/browse_daemon.py imports
+# playwright). Installed as root, with Chromium's system libraries, into a
+# fixed path the herald user can read: without it the browse daemon dies on
+# "No module named 'playwright'". Kept out of requirements.txt because only the
+# image needs it (requirements-optional.txt says why).
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+# libatomic1 first: Playwright's bundled Node driver links against it and
+# trixie-slim lacks it, and that driver is what runs `install --with-deps`,
+# so --with-deps cannot install it for itself.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && /opt/herald/venv/bin/pip install --no-cache-dir "playwright>=1.62" \
+ && /opt/herald/venv/bin/playwright install --with-deps chromium \
+ && chmod -R a+rX /opt/playwright \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY --chown=herald:herald . /opt/herald
 # Herald writes into its checkout at run time: the `ledger` symlink into
 # HERALD_HOME, generated CLAUDE.md, skill links. The program is the herald

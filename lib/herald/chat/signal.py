@@ -438,6 +438,12 @@ class SignalTransport(Transport):
                                    stream=True, timeout=(10, 90)) as response:
                     if response.status_code != 200:
                         raise requests.ConnectionError(f"HTTP {response.status_code}")
+                    # signal-cli sends "Content-Type: text/event-stream" with no
+                    # charset, so requests would decode as ISO-8859-1 (RFC 2616's
+                    # text/* default): a 👍 reaction arrived as mojibake and never
+                    # matched an approval, and "I’d" became "Iâ€™d". SSE is UTF-8
+                    # by definition.
+                    response.encoding = "utf-8"
                     event_id, data_lines = None, []
                     for raw in response.iter_lines(decode_unicode=True):
                         if stop.is_set():
