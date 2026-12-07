@@ -10,7 +10,8 @@ Upstream's image was an operating system and nothing else: the first start
 cloned a release into the volume and `herald update` fast-forwarded it there.
 This image (`docker/Dockerfile`, published as `ghcr.io/onlycs/vibe-herald`)
 holds the checkout at `/opt/herald` with its virtualenv, plus signal-cli's
-native build. The volume, mounted at `/home/herald`, holds only the person:
+native build, Playwright with its Chromium (for `herald browse`) and
+Bitwarden's `bw` CLI (for the bitwarden extension). The volume, mounted at `/home/herald`, holds only the person:
 `HERALD_HOME` (`/home/herald/.herald`: config, secrets, the ledger) and
 signal-cli's account data under it.
 
@@ -50,6 +51,10 @@ docker exec -it herald herald doctor
 and expects an OpenCode server reachable from the container.
 
 ## What does not work in it
+
+The browser runs headless: `herald browse login` (handing a tab to a person on
+a live screen) needs Xvfb, x11vnc, websockify and an ingress, none of which is
+in the image.
 
 Private sessions have no bubblewrap sandbox unless the pod allows user
 namespaces; the private shell then accepts only read-only commands (see

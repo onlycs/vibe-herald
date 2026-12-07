@@ -2167,6 +2167,8 @@ def cmd_browse(args) -> int:
                    max=args.max, offset=args.offset)
     elif op == "keep":
         req.update(tab=args.tab, hours=args.hours)
+    elif op == "unseal":
+        req.update(tab=args.tab)
     elif op == "returned":
         req.update(tab=args.tab, wait=args.wait, timeout=args.wait + 30)
         return finish(browse_daemon.request(req, timeout=args.wait + 60))
@@ -3230,6 +3232,9 @@ def main() -> int:
     x.add_argument("--max", type=int, default=12000); x.add_argument("--offset", type=int, default=0)
     x = bw_sub.add_parser("keep", help="keep an idle tab open (0 hours undoes it)")
     x.add_argument("tab"); x.add_argument("hours", type=float, nargs="?", default=24)
+    x = bw_sub.add_parser("unseal", help="empty the fields a password manager filled on a tab, so "
+                                         "eval/html/network bodies work there again")
+    x.add_argument("tab")
     x = bw_sub.add_parser("login", help="send the user a link to drive a tab themselves (sign-ins)")
     x.add_argument("tab"); x.add_argument("--why", required=True)
     x.add_argument("--minutes", type=int, default=30)

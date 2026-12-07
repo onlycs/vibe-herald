@@ -80,6 +80,7 @@ class Tab:
         self.jobs: set = set()
         self.dialog: str | None = None
         self.n = 0
+        self.auth = None            # a virtual authenticator with passkeys (browse_login.py)
 
 
 class Conn:
@@ -104,6 +105,8 @@ class Daemon:
         self.health: dict[str, dict] = {}
         self.failures = collections.Counter()
         self.stop = asyncio.Event()
+        from .browse_login import Secrets
+        self.secrets = Secrets()    # filled values, scrubbed from every reply
 
     # --- browsers ----------------------------------------------------------------
 
@@ -133,8 +136,9 @@ class Daemon:
             if self.clean is None or not self.clean.is_connected():
                 await asyncio.to_thread(bw.admit)
                 self.clean = await self.pw.chromium.launch(
-                    headless=True, executable_path=config.get("browser.executable") or None,
-                    args=["--disable-blink-features=AutomationControlled"] + browse.gpu_args())
+                    headless=True, executable_path=browse.configured_executable(),
+                    args=["--disable-blink-features=AutomationControlled"] + browse.gpu_args()
+                    + browse.container_args())
                 self.clean_renderer = None
                 self.contexts, self.clean_seen = {}, {}
                 for key in [k for k in self.tabs if k[0] == "clean"]:
@@ -682,6 +686,7 @@ class Daemon:
     async def cmd_html(self, req):
         from . import browse
         async with self.using(req) as st:
+            await self.refuse_sealed(st)
             sel = req.get("selector") or "html"
             try:
                 h = await st.page.content() if sel == "html" else await st.page.locator(sel).first.inner_html(timeout=5000)
@@ -814,6 +819,7 @@ class Daemon:
             raise Refused("refused: `eval` is for reading a page. This script clicks, submits or sends, which "
                           "would go around the check on what a click submits. Act with `herald browse do`.")
         async with self.using(req) as st:
+            await self.refuse_sealed(st)
             try:
                 if req.get("ref"):
                     value = await st.page.locator(f"aria-ref={req['ref']}").evaluate(js, timeout=15000)
@@ -842,6 +848,7 @@ class Daemon:
         from . import browse
         async with self.using(req) as st:
             if req.get("body"):
+                await self.refuse_sealed(st)
                 entry = next((r for r in st.requests if r["n"] == int(req["body"])), None)
                 if entry is None or entry.get("response") is None:
                     raise Refused(f"no stored response {req['body']}; `herald browse network {st.tab}` lists them")
@@ -1014,6 +1021,7 @@ class Daemon:
             except asyncio.TimeoutError:
                 pass
             try:
+                await self.expire_authenticators()
                 for ws in await asyncio.to_thread(self.workspaces):
                     if not await asyncio.to_thread(browse.alive, ws):
                         self.failures.pop(ws, None)
@@ -1060,9 +1068,157 @@ class Daemon:
             except Exception as e:                            # noqa: BLE001
                 print(f"janitor: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
 
+    # --- credentials (browse_login.py) --------------------------------------------
+
+    SEALED = ("refused: a field on this tab holds a credential Herald filled, and this command could "
+              "read it. It clears when the page moves on from the form, or empty it now with "
+              "`herald browse unseal <tab>`.")
+
+    async def refuse_sealed(self, st: Tab) -> None:
+        from . import browse_login
+        if await browse_login.sealed(st.page):
+            raise Refused(self.SEALED.replace("<tab>", st.tab))
+
+    async def expire_authenticators(self) -> None:
+        now = time.time()
+        for st in list(self.tabs.values()):
+            if st.auth is not None and (st.auth.until < now or st.page.is_closed()):
+                auth, st.auth = st.auth, None
+                await auth.remove()
+
+    @staticmethod
+    def _hosts(req) -> list[str]:
+        hosts = [str(h) for h in req.get("hosts") or [] if isinstance(h, str) and h.strip()]
+        if not hosts:
+            raise Refused("give the hosts the credential belongs to")
+        return hosts
+
+    async def cmd_login_scan(self, req):
+        """What a sign-in page asks for, without any field's value."""
+        from . import browse_login
+        hosts = self._hosts(req)
+        async with self.using(req) as st:
+            found = await browse_login.scan(st.page, hosts)
+            found.update(url=st.page.url, tab=st.tab, workspace=st.workspace,
+                         passkeys=bool(st.auth), asserted=st.auth.asserted if st.auth else 0)
+            return {"out": json.dumps(found), "data": found}
+
+    async def cmd_login_fill(self, req):
+        """Fill a username, password and/or one-time code given by a
+        credential holder, then send the form. Never echoes a value."""
+        from . import browse_agent, browse_login
+        hosts = self._hosts(req)
+        values = {k: v for k, v in (req.get("values") or {}).items()
+                  if k in ("username", "password", "otp") and isinstance(v, str) and v}
+        if not values:
+            raise Refused("nothing to fill")
+        self.secrets.add(*(v for k, v in values.items() if k != "username"))
+        async with self.using(req, mutates=True) as st:
+            try:
+                done = await browse_login.fill(st.page, hosts, values, submit=req.get("submit", True),
+                                               remember=req.get("remember", True))
+            except browse_login.FillError as e:
+                raise Refused(str(e)) from None
+            if done.get("submitted"):
+                await browse_agent.quiet(st.page, int(req.get("wait") or 4000))
+            done.update(url=st.page.url)
+            return {"out": json.dumps(done), "data": done}
+
+    async def cmd_login_click(self, req):
+        """Press the page's "use a passkey" button."""
+        from . import browse_agent, browse_login
+        hosts = self._hosts(req)
+        async with self.using(req, mutates=True) as st:
+            try:
+                where = await browse_login.click_passkey(st.page, hosts)
+            except browse_login.FillError as e:
+                raise Refused(str(e)) from None
+            if where:
+                await browse_agent.quiet(st.page, int(req.get("wait") or 4000))
+            data = {"clicked": bool(where), "url": st.page.url}
+            return {"out": json.dumps(data), "data": data}
+
+    async def cmd_unseal(self, req):
+        """Empty every field Herald filled with a credential on this tab."""
+        from . import browse_login
+        async with self.using(req) as st:
+            n = await browse_login.clear(st.page)
+            return {"out": f"emptied {n} filled credential field{'s' if n != 1 else ''} on tab {st.tab}"}
+
+    async def cmd_webauthn(self, req):
+        """add: a virtual authenticator holding these passkeys, on this tab, for
+        `ttl` seconds (it replaces any earlier one); status: how often it has
+        signed and each credential's counter; remove."""
+        from . import browse_login
+        op = req.get("op") or "status"
+        async with self.using(req) as st:
+            if op == "add":
+                creds = [c for c in req.get("credentials") or [] if isinstance(c, dict)]
+                if not creds:
+                    raise Refused("no passkeys to add")
+                if st.workspace == "clean":
+                    raise Refused("passkeys go into a profile tab, not a clean one")
+                if st.auth is not None:
+                    old, st.auth = st.auth, None
+                    await old.remove()
+                try:
+                    st.auth = await browse_login.Authenticator.install(
+                        st.page, creds, float(req.get("ttl") or 600))
+                except browse_login.FillError as e:
+                    raise Refused(str(e)) from None
+                data = {"rp_ids": st.auth.rp_ids, "until": st.auth.until}
+            elif op == "status":
+                data = {"active": st.auth is not None}
+                if st.auth is not None:
+                    data.update(asserted=st.auth.asserted, rp_ids=st.auth.rp_ids, until=st.auth.until,
+                                counts=await st.auth.counts())
+            elif op == "remove":
+                data = {"removed": st.auth is not None}
+                if st.auth is not None:
+                    old, st.auth = st.auth, None
+                    data["counts"] = await old.counts()
+                    await old.remove()
+            else:
+                raise Refused(f"unknown webauthn op {op!r}")
+            return {"out": json.dumps(data), "data": data}
+
+    async def cmd_site_session(self, req):
+        """Saved sign-ins: save (a tab's cookies for `urls`), restore (into a
+        profile browser), status, forget. Cookie values stay on disk."""
+        from . import browse_login
+        op, name = req.get("op") or "status", req.get("name") or ""
+        try:
+            if op == "status":
+                data = {"sessions": browse_login.session_status()}
+            elif op == "forget":
+                data = {"forgot": browse_login.forget_session(name)}
+            elif op == "save":
+                async with self.using(req) as st:
+                    if st.workspace == "clean":
+                        raise Refused("a clean tab keeps no sign-in to save")
+                    data = await browse_login.save_session(st.page.context, name,
+                                                           list(req.get("urls") or []) + [st.page.url])
+            elif op == "restore":
+                ws = req.get("workspace") or "default"
+                if ws == "clean":
+                    raise Refused("sign-ins are restored into a profile browser, not a clean one")
+                data = await browse_login.restore_session((await self.conn(ws)).ctx, name)
+            else:
+                raise Refused(f"unknown site_session op {op!r}")
+        except ValueError as e:
+            raise Refused(str(e)) from None
+        return {"out": json.dumps(data), "data": data}
+
     # --- the socket ----------------------------------------------------------------
 
     async def handle(self, req: dict) -> dict:
+        """One request; the reply never carries a value this daemon filled."""
+        from .browse_login import scrub_all
+        resp = await self._handle(req)
+        live = self.secrets.live()
+        return scrub_all(resp, live) if live else resp
+
+    async def _handle(self, req: dict) -> dict:
         from . import browse_tabs as tabs, browser_workspaces as bw
         cmd = str(req.get("cmd") or "")
         fn = getattr(self, "cmd_" + cmd, None)

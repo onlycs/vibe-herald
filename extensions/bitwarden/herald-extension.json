@@ -1,0 +1,74 @@
+{
+  "name": "bitwarden",
+  "description": "Log in to the owner's accounts from a self-hosted Vaultwarden (Bitwarden's bw CLI, read only): a free index of item names, sites and usernames; one tap per login, which fills username, password, one-time code and passkey into a herald browse tab without any value reaching the model; one tap to give a value to one command; saved per-site sessions.",
+  "version": "0.1.0",
+  "bundled": true,
+  "enabled": false,
+  "commands": {
+    "bitwarden": "bitwarden_cli:main"
+  },
+  "provides_capabilities": [
+    {
+      "key": "bitwarden",
+      "title": "Bitwarden (Vaultwarden)",
+      "summary": "Sign in to sites and use stored credentials, each after a tap, without a value reaching a model.",
+      "secrets": [
+        "bitwarden.client_id",
+        "bitwarden.client_secret",
+        "bitwarden.master_password"
+      ],
+      "settings": [
+        "bitwarden.server_url"
+      ],
+      "setup_hint": "extensions/bitwarden/README.md"
+    }
+  ],
+  "setup": [
+    {
+      "key": "bitwarden.server_url",
+      "prompt": "The Vaultwarden server's address",
+      "example": "https://vault.example.com"
+    },
+    {
+      "key": "bitwarden.client_id",
+      "secret": true,
+      "prompt": "The account's API key client_id (web vault: Account settings, Security, Keys, View API key)"
+    },
+    {
+      "key": "bitwarden.client_secret",
+      "secret": true,
+      "prompt": "The account's API key client_secret, from the same page"
+    },
+    {
+      "key": "bitwarden.master_password",
+      "secret": true,
+      "prompt": "The vault's master password, so Herald can unlock it for each use and lock it after"
+    },
+    {
+      "key": "bitwarden.data_dir",
+      "prompt": "Where bw's data, the index and saved passkey counters are kept",
+      "default": "{HOME}/bitwarden",
+      "required": false
+    },
+    {
+      "key": "bitwarden.grant_minutes",
+      "prompt": "How many minutes one login tap lets Herald finish that login's later steps on the same tab",
+      "type": "number",
+      "default": 15,
+      "required": false
+    }
+  ],
+  "steps": [
+    "Set bitwarden.server_url to the Vaultwarden address (herald config set bitwarden.server_url https://...).",
+    "In the Vaultwarden web vault open Account settings, Security, Keys, View API key; Herald asks for the client_id and client_secret through `herald secret request`, never in chat.",
+    "Herald asks for the master password the same way. It unlocks the vault for each use and locks it again.",
+    "Run `herald bitwarden sync` once to build the index, then `herald bitwarden coverage` to see which sites a passkey or one-time code in the vault covers."
+  ],
+  "jobs": [
+    {
+      "name": "index",
+      "command": "herald bitwarden sync --quiet",
+      "every_minutes": 360
+    }
+  ]
+}

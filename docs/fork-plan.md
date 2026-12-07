@@ -127,6 +127,36 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       HOME=/data and the personal-path scan counts every /data path; CI and the
       container are unaffected)
 
+### 7. Bitwarden/Vaultwarden logins (branch: wip/bitwarden)
+- [x] `extensions/bitwarden/` (bundled, on by default): `bw` wrapper that
+      refuses every non-read subcommand, unlock per use and lock in `finally`
+      (`lib/bitwarden_vault.py`); free index of names/URIs/usernames
+      (`herald bitwarden find|match|show|coverage`, job every 6 h)
+- [x] red `bitwarden.login` (one tap per whole login, 15-minute grant on the
+      same tab via `herald bitwarden fill --approval`), red `bitwarden.use`
+      (one field to one stated command, env or stdin, output scrubbed)
+- [x] core `lib/herald/browse_login.py` + browse daemon commands
+      `login_scan|login_fill|login_click|unseal|webauthn|site_session`; sealed
+      tabs, every daemon reply scrubbed; `herald browse unseal`
+- [x] passkeys through a CDP virtual authenticator (counter-0 passkeys stay 0);
+      TOTP computed locally; push-prompt approval on the owner's phone;
+      `herald bitwarden coverage` reports which sites each covers
+- [x] per-site saved sessions (`$HERALD_HOME/browser/sessions`,
+      `herald bitwarden open` restores them); "remember this device" ticked
+- [x] guard: `safety.secret_programs` (bw), `secret_endpoints` (DevTools
+      port), secret paths for bw's data and saved sessions
+- [x] image: `bw` 2026.11.1 (oss) pinned by sha256 (Playwright and its
+      Chromium were already added in 631ffa6/67099da);
+      `--disable-dev-shm-usage` in the container
+- [x] tests: `tests/test_browse_login.py` (real Chromium: fill, seal, OTP
+      boxes, passkey signature + counter 0, sessions, guard),
+      `extensions/bitwarden/tests/` (fake `bw`, whole multi-step login in a
+      real browser through the daemon's handlers); `herald check` holds
+- [ ] live run against the real Vaultwarden and a real site (needs the
+      server URL, API key and master password); the spec
+      `ledger/state/areas/accounts.md` was not readable from the dev pod, so
+      this was built from the request's summary: check it against the spec
+
 ## Branch state (updated 2026-12-04, evening)
 
 All four branches are merged into `main` (wip/opencode c51c24e, wip/ext
@@ -164,6 +194,14 @@ Purelymail (need Angad's credentials); first CI image build; see "Known gaps".
 - Quota readings (`/usage`) are not implemented for the opencode engine.
 - `herald attach` has no terminal for opencode; use OpenCode's own UI.
 - IMAP change detection rescans recent UIDs/flags each pass (no CONDSTORE).
+- Bitwarden: tested against a fake `bw` and a fake site only; the real bw
+  CLI's messages are matched by pattern (B1) and may need adjusting. Imported
+  passkeys with a non-zero counter can regress at the site when used from
+  Bitwarden's own clients afterwards (B5). Logins in cross-origin iframes
+  whose host is not in the item's URIs get nothing (by design); WebAuthn
+  ceremonies inside such iframes are untested. The daemon's scrub list is in
+  memory: after a daemon restart, a still-filled field is protected only by
+  the seal check, not by scrubbing.
 
 ### Chat: progress (branch wip/chat)
 - Complete and pushed; suite green (1086 passed, 28 skipped), check.py holds
@@ -645,7 +683,87 @@ R6. Recovery. Side turns are journaled like any turn (`turns.begin`), with
     two turns may finish together (it used to wait for the 5 s retry sweep).
     `/stop` cancels the main turn and every side turn in the topic.
 
+### Bitwarden (branch wip/bitwarden)
+
+B1. **bw CLI, read only, locked between uses.** `bitwarden_vault._run` is the
+    only caller of `bw` and allows `status`, `config server`, `login --apikey`,
+    `logout`, `unlock`, `lock`, `sync`, `list items|folders`, `get item`.
+    Login is the personal API key (`BW_CLIENTID`/`BW_CLIENTSECRET` env), unlock
+    is `--passwordenv BW_PASSWORD --raw`; the session key lives in the
+    process's memory and in `BW_SESSION` of bw children, never argv or disk;
+    `bw lock` in `finally`. bw's data under `$HERALD_HOME/bitwarden/cli`, one
+    bw at a time (flock). bw's errors map to fixed messages. `bw-oss` build
+    (Vaultwarden needs no licensed features). TOTP is computed by Herald from
+    the item (no `bw get totp`, which wants premium on Bitwarden's servers).
+B2. **Index** (`$HERALD_HOME/bitwarden/index.json`, 0600): id, name, type,
+    folder, URIs with match type, username, and booleans for password, TOTP,
+    notes, plus passkey rpIds and custom field names. No values. Rebuilt by
+    `herald bitwarden sync` and a manifest job every 6 hours (quiet before
+    setup). Usernames are deliberately free (the request).
+B3. **Login = one approval, a short grant.** Card built from the index (item,
+    account, site, 2FA the vault can do) plus the caller's reason. The
+    performer drives a loop over the daemon (fill what the page asks, press its
+    own sign-in/next button, up to 8 rounds). `herald bitwarden fill <tab>
+    --approval N` reruns it within `bitwarden.grant_minutes` (15) of the tap,
+    checked against the approvals row (kind, state done, same tab, age) and its
+    actions row; each continuation is an actions row of its own. A fill goes
+    only into frames whose host matches the item's URIs by Bitwarden's rules
+    (base domain default; host/startsWith/exact as `=host`; regex for the
+    matched host only), https or loopback only; the first fill also requires
+    the card's site. Forms with only new-password fields are never filled.
+    States reported: done, stuck, refused, code_not_in_vault, device_timeout,
+    captcha, new_password, left.
+B4. **Where values go and do not.** Core `lib/herald/browse_login.py` (names no
+    password manager) does the page side inside the browse daemon, the only
+    Playwright client. Fields filled are marked `data-herald-secret` and a
+    one-time code is masked; while one still holds a value, `eval`, `html`,
+    `network --body` are refused on that tab; every daemon reply is scrubbed of
+    filled values (raw, URL, JSON, HTML forms) for 30 minutes; fill errors are
+    generic (Playwright's text can quote what it typed). Approval payloads,
+    actions rows and summaries hold ids, names and hosts only.
+B5. **Passkeys: CDP virtual authenticator.** `WebAuthn.addVirtualAuthenticator`
+    (ctap2, internal, resident keys, UV) on a DevTools session the daemon holds
+    for the tab until the grant runs out (Chromium removes it on detach;
+    measured). Bitwarden stores P-256 PKCS#8 base64url keys and UUID (or
+    `b64.`) credential ids. Chromium increments the counter on every
+    assertion; Bitwarden never increments a passkey whose counter is 0, so
+    such a passkey is installed at 0xFFFFFFFF and the site sees 0 (measured
+    and tested). A non-zero counter rises from max(vault, `counters.json`);
+    it cannot be written back (no vault writes). BE/BS flags set, as
+    Bitwarden's. Rejected: overriding `navigator.credentials` in the page
+    (what Bitwarden's extension does): the request named the virtual
+    authenticator, and it keeps the key out of page JavaScript.
+B6. **Second steps without the vault**: a push/number-match prompt is detected
+    from the page text and sent to Angad in chat (with the number), and the
+    loop waits 3 minutes. Hybrid (QR) passkeys on his phone cannot work from a
+    server browser (Bluetooth proximity). `herald bitwarden coverage` groups
+    login items into passkey / TOTP / device and lists their sites.
+B7. **Sessions**: after a done login the cookies for the item's URL and the
+    tab's URL are saved by the daemon to `$HERALD_HOME/browser/sessions/
+    <site>--<item id prefix>.json` (0600; values never cross the socket);
+    `herald bitwarden open` restores missing ones (session cookies die with a
+    browser restart) before opening the site. One profile browser, so sessions
+    are per site and item, not separate browsers per site.
+B8. **Guard.** New settings `safety.secret_programs` (["bw"]) and
+    `safety.secret_endpoints` (the DevTools port on loopback), plus secret
+    paths `$HERALD_HOME/bitwarden/cli` and `$HERALD_HOME/browser/sessions`. A
+    tripwire, as every guard rule: a same-uid shell that builds the port or
+    path at runtime is not stopped (S3).
+B9. **Browser in the image.** Playwright and its Chromium are in the image
+    since 631ffa6 (C2 only kept a browser out of the Canvas plan). Headless;
+    the live screen for `herald browse login` is still not set up in the
+    container. `HERALD_BROWSER_EXECUTABLE` can point `herald browse` at
+    another Chromium (used to test on the Alpine dev pod); the image does not
+    set it.
+
 ## Needs from Angad
+
+- Bitwarden: `herald config set bitwarden.server_url https://<vaultwarden>`,
+  then `herald secret request bitwarden.client_id`, `bitwarden.client_secret`
+  (web vault: Account settings > Security > Keys > View API key) and
+  `bitwarden.master_password`; the pod needs HTTPS egress to Vaultwarden and
+  ~1Gi more memory headroom for Chromium (deploy/README.md). Then
+  `herald bitwarden sync` and `herald bitwarden coverage`.
 
 - Chat config (wip/reactions): nothing required. If the homelab ConfigMap sets
   `chat.max_parallel_turns`, raise it to 3 or remove it. `chat.progress:

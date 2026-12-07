@@ -17,13 +17,33 @@ FROM debian:trixie-slim
 ARG HERALD_COMMIT=unknown
 ARG SIGNAL_CLI_VERSION=0.14.10
 ARG SIGNAL_CLI_SHA256=db9297789c5bbc6131df505d2f37abe43efa0b54200585f5e56b478e1cd93916
+# Bitwarden's CLI (the OSS build; Vaultwarden needs nothing more), for the
+# bitwarden extension. Digests from the GitHub release's asset list.
+ARG BW_VERSION=2026.11.1
+ARG BW_SHA256_AMD64=242d77fa741230cbc2f4972eecfc709c73e431cb46adfbd6dade1f367e5a5262
+ARG BW_SHA256_ARM64=02682ca2198ebe10072e33e27964bf33a964c53910657a568ebcf419c3800f3f
+ARG TARGETARCH=amd64
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bubblewrap ca-certificates curl git jq less openssh-client \
-      poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata \
+      poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata unzip \
  && rm -rf /var/lib/apt/lists/*
+
+# bw, pinned by digest. Run only by the bitwarden extension; the guard keeps
+# sessions from running it themselves.
+RUN case "${TARGETARCH}" in \
+      amd64) asset="bw-oss-linux-${BW_VERSION}.zip"; sum="${BW_SHA256_AMD64}" ;; \
+      arm64) asset="bw-oss-linux-arm64-${BW_VERSION}.zip"; sum="${BW_SHA256_ARM64}" ;; \
+      *) echo "no bw build for ${TARGETARCH}"; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/bw.zip "https://github.com/bitwarden/clients/releases/download/cli-v${BW_VERSION}/${asset}" \
+ && echo "${sum}  /tmp/bw.zip" | sha256sum -c - \
+ && unzip -o /tmp/bw.zip bw -d /usr/local/bin \
+ && chmod 0755 /usr/local/bin/bw \
+ && rm /tmp/bw.zip \
+ && /usr/local/bin/bw --version
 
 # signal-cli, the GraalVM native build: no JRE needed. Its data directory is
 # set per account at run time to $HERALD_HOME/signal-cli, on the volume.
@@ -48,7 +68,9 @@ RUN python3 -m venv /opt/herald/venv \
 # playwright). Installed as root, with Chromium's system libraries, into a
 # fixed path the herald user can read: without it the browse daemon dies on
 # "No module named 'playwright'". Kept out of requirements.txt because only the
-# image needs it (requirements-optional.txt says why).
+# image needs it (requirements-optional.txt says why). It runs headless: the
+# live screen `herald browse login` hands to a person needs Xvfb, x11vnc,
+# websockify and an ingress, none of which is here.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 # libatomic1 first: Playwright's bundled Node driver links against it and
 # trixie-slim lacks it, and that driver is what runs `install --with-deps`,

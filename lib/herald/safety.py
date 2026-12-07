@@ -83,6 +83,8 @@ class Settings:
     allow_hosts: list = field(default_factory=list)
     protected_paths: list = field(default_factory=list)
     secret_paths: list = field(default_factory=list)
+    secret_programs: list = field(default_factory=list)   # programs that open a credential store
+    secret_endpoints: list = field(default_factory=list)  # local ports that read every page's fields
     self_paths: list = field(default_factory=list)
     allowed: set = field(default_factory=set)       # rules lifted by a tap, now
 
@@ -442,6 +444,11 @@ def rule_secrets(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
     if SECRET_NAMES.search(raw):
         out.append(Finding("secrets", "the command names an engine credential "
                                       "(the OpenCode password or an MCP token)"))
+    for ep in s.secret_endpoints:
+        if ep and re.search(r"(?<![\w.])" + re.escape(ep) + r"(?![\d])", raw):
+            out.append(Finding("secrets", f"the command talks to {ep}, the browser's DevTools port, which "
+                                          "can read a credential filled into a page; use `herald browse`"))
+            break
     for m in re.finditer(r"(?<![<])<\s*([^\s;&|<>()]+)", raw):
         tgt = norm(m.group(1).strip("'\""), cwd)
         if under(tgt, s.secret_paths):
@@ -449,6 +456,10 @@ def rule_secrets(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
     for pipeline in cmds:
         for w in pipeline:
             p = prog(w)
+            if p and p in s.secret_programs:
+                out.append(Finding("secrets", f"`{p}` opens a credential store; go through Herald's own "
+                                              "command for it, never the program itself"))
+                continue
             if not w or p in HARMLESS_ON_PATH:
                 continue
             # A recursive read of a directory that holds a credential reads it too.
@@ -830,6 +841,8 @@ def load(root: str, home: str) -> Settings:
         allow_hosts=[h for h in raw.get("allow_hosts") or [] if isinstance(h, str)] + ssh_hosts(),
         protected_paths=exp(raw.get("protected_paths")),
         secret_paths=exp(list(raw.get("secret_paths") or []) + always_secret()),
+        secret_programs=[x for x in raw.get("secret_programs") or [] if isinstance(x, str) and x],
+        secret_endpoints=[x for x in raw.get("secret_endpoints") or [] if isinstance(x, str) and x],
         self_paths=exp(raw.get("self_paths")),
         allowed=granted(home),
     )

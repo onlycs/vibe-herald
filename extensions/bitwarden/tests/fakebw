@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""A stand-in for Bitwarden's `bw` CLI, for offline tests.
+
+State lives in $BITWARDENCLI_APPDATA_DIR: `fake-vault.json` (written by the
+test: the account's api key, master password, email and items), `fake-state.json`
+(server, logged in or not, the live session key) and `calls.jsonl` (every
+invocation: its arguments and the names, never values, of BW_* variables).
+It behaves like bw where the extension depends on it: `config server` only
+while logged out, `login --apikey` from BW_CLIENTID/BW_CLIENTSECRET, `unlock
+--passwordenv` printing a session key with --raw, reads only with that key in
+BW_SESSION, `lock` forgetting it. Any command that would change the vault
+exits 1 and is recorded as a write attempt.
+"""
+import json
+import os
+import pathlib
+import secrets
+import sys
+
+home = pathlib.Path(os.environ.get("BITWARDENCLI_APPDATA_DIR") or ".")
+home.mkdir(parents=True, exist_ok=True)
+vault = json.loads((home / "fake-vault.json").read_text())
+state_path = home / "fake-state.json"
+state = json.loads(state_path.read_text()) if state_path.exists() else {
+    "server": "https://vault.bitwarden.com", "status": "unauthenticated", "session": None, "lastSync": None}
+args = [a for a in sys.argv[1:] if a not in ("--nointeraction", "--raw", "--quiet", "--pretty")]
+raw = "--raw" in sys.argv
+with open(home / "calls.jsonl", "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("BW_"))}) + "\n")
+
+
+def save():
+    state_path.write_text(json.dumps(state))
+
+
+def fail(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def need_session():
+    if state["status"] == "unauthenticated":
+        fail("You are not logged in.")
+    if not state.get("session") or os.environ.get("BW_SESSION") != state["session"]:
+        fail("Vault is locked.")
+
+
+cmd = args[0] if args else ""
+if "--session" in sys.argv:
+    fail("test: the session key was put on the command line")
+if cmd == "status":
+    status = state["status"]
+    if status == "unlocked" and os.environ.get("BW_SESSION") != state.get("session"):
+        status = "locked"
+    print(json.dumps({"serverUrl": state["server"], "lastSync": state["lastSync"],
+                      "userEmail": vault.get("email") if status != "unauthenticated" else None,
+                      "status": status}))
+elif cmd == "config" and args[1:2] == ["server"]:
+    if state["status"] != "unauthenticated":
+        fail("Logout required before server config update.")
+    state["server"] = args[2]
+    save()
+    print("Saved setting `config`.")
+elif cmd == "login" and "--apikey" in args:
+    if state["status"] != "unauthenticated":
+        fail(f"You are already logged in as {vault.get('email')}.")
+    if os.environ.get("BW_CLIENTID") != vault["client_id"] or os.environ.get("BW_CLIENTSECRET") != vault["client_secret"]:
+        fail("client_id or client_secret is incorrect. Try again.")
+    if state["server"].rstrip("/") != vault["server"].rstrip("/"):
+        fail("getaddrinfo ENOTFOUND " + state["server"])
+    state["status"] = "locked"
+    save()
+    print("You are logged in!")
+elif cmd == "logout":
+    state.update(status="unauthenticated", session=None)
+    save()
+    print("You have logged out.")
+elif cmd == "unlock":
+    if state["status"] == "unauthenticated":
+        fail("You are not logged in.")
+    env = args[args.index("--passwordenv") + 1] if "--passwordenv" in args else None
+    if not env or os.environ.get(env) != vault["master_password"]:
+        fail("Invalid master password.")
+    state.update(status="unlocked", session=secrets.token_urlsafe(32))
+    save()
+    print(state["session"] if raw else f'export BW_SESSION="{state["session"]}"')
+elif cmd == "lock":
+    state.update(status="locked" if state["status"] != "unauthenticated" else "unauthenticated", session=None)
+    save()
+    print("Your vault is locked.")
+elif cmd == "sync":
+    need_session()
+    state["lastSync"] = "2026-12-07T12:00:00.000Z"
+    save()
+    print("Syncing complete.")
+elif cmd == "list" and args[1:2] == ["items"]:
+    need_session()
+    print(json.dumps(vault["items"]))
+elif cmd == "list" and args[1:2] == ["folders"]:
+    need_session()
+    print(json.dumps(vault.get("folders", [])))
+elif cmd == "get" and args[1:2] == ["item"]:
+    need_session()
+    hits = [i for i in vault["items"] if i["id"] == args[2]]
+    if not hits:
+        fail("Not found.")
+    print(json.dumps(hits[0]))
+else:
+    with open(home / "calls.jsonl", "a") as f:
+        f.write(json.dumps({"write_attempt": sys.argv[1:]}) + "\n")
+    fail(f"test: bw {' '.join(args)} is not something the extension may run")
