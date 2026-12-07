@@ -145,8 +145,9 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       `herald bitwarden open` restores them); "remember this device" ticked
 - [x] guard: `safety.secret_programs` (bw), `secret_endpoints` (DevTools
       port), secret paths for bw's data and saved sessions
-- [x] image: Debian Chromium + Playwright's Python client, `bw` 2026.11.1
-      pinned by sha256; `--disable-dev-shm-usage` in the container
+- [x] image: `bw` 2026.11.1 (oss) pinned by sha256 (Playwright and its
+      Chromium were already added in 631ffa6/67099da);
+      `--disable-dev-shm-usage` in the container
 - [x] tests: `tests/test_browse_login.py` (real Chromium: fill, seal, OTP
       boxes, passkey signature + counter 0, sessions, guard),
       `extensions/bitwarden/tests/` (fake `bw`, whole multi-step login in a
@@ -748,11 +749,12 @@ B8. **Guard.** New settings `safety.secret_programs` (["bw"]) and
     paths `$HERALD_HOME/bitwarden/cli` and `$HERALD_HOME/browser/sessions`. A
     tripwire, as every guard rule: a same-uid shell that builds the port or
     path at runtime is not stopped (S3).
-B9. **Browser in the image.** C2 kept browsers out of the image for Canvas;
-    this request needs one, so the image gets Debian's `chromium` (works with
-    Playwright over CDP; Playwright's own build is not downloaded) and the
-    `playwright` Python package. Headless; the live screen for
-    `herald browse login` is still not set up in the container.
+B9. **Browser in the image.** Playwright and its Chromium are in the image
+    since 631ffa6 (C2 only kept a browser out of the Canvas plan). Headless;
+    the live screen for `herald browse login` is still not set up in the
+    container. `HERALD_BROWSER_EXECUTABLE` can point `herald browse` at
+    another Chromium (used to test on the Alpine dev pod); the image does not
+    set it.
 
 ## Needs from Angad
 

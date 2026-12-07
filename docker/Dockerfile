@@ -29,14 +29,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bubblewrap ca-certificates curl git jq less openssh-client \
       poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata unzip \
-      chromium fonts-liberation fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/*
-
-# `herald browse` drives Debian's Chromium over DevTools through Playwright's
-# Python client (installed below without Playwright's own browser download).
-# It runs headless: the live screen `herald browse login` hands to a person
-# needs Xvfb, x11vnc, websockify and an ingress, none of which is here.
-ENV HERALD_BROWSER_EXECUTABLE=/usr/bin/chromium
 
 # bw, pinned by digest. Run only by the bitwarden extension; the guard keeps
 # sessions from running it themselves.
@@ -69,14 +62,15 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash herald
 COPY requirements.txt /opt/herald/requirements.txt
 RUN python3 -m venv /opt/herald/venv \
  && /opt/herald/venv/bin/pip install --no-cache-dir --upgrade pip \
- && /opt/herald/venv/bin/pip install --no-cache-dir -r /opt/herald/requirements.txt \
- && /opt/herald/venv/bin/pip install --no-cache-dir "playwright>=1.62"
+ && /opt/herald/venv/bin/pip install --no-cache-dir -r /opt/herald/requirements.txt
 
 # The browser for `herald browse` (lib/herald/browse_daemon.py imports
 # playwright). Installed as root, with Chromium's system libraries, into a
 # fixed path the herald user can read: without it the browse daemon dies on
 # "No module named 'playwright'". Kept out of requirements.txt because only the
-# image needs it (requirements-optional.txt says why).
+# image needs it (requirements-optional.txt says why). It runs headless: the
+# live screen `herald browse login` hands to a person needs Xvfb, x11vnc,
+# websockify and an ingress, none of which is here.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 # libatomic1 first: Playwright's bundled Node driver links against it and
 # trixie-slim lacks it, and that driver is what runs `install --with-deps`,

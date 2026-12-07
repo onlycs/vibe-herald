@@ -10,8 +10,8 @@ Upstream's image was an operating system and nothing else: the first start
 cloned a release into the volume and `herald update` fast-forwarded it there.
 This image (`docker/Dockerfile`, published as `ghcr.io/onlycs/vibe-herald`)
 holds the checkout at `/opt/herald` with its virtualenv, plus signal-cli's
-native build, Debian's Chromium (driven by `herald browse` through Playwright's
-Python client) and Bitwarden's `bw` CLI (for the bitwarden extension). The volume, mounted at `/home/herald`, holds only the person:
+native build, Playwright with its Chromium (for `herald browse`) and
+Bitwarden's `bw` CLI (for the bitwarden extension). The volume, mounted at `/home/herald`, holds only the person:
 `HERALD_HOME` (`/home/herald/.herald`: config, secrets, the ledger) and
 signal-cli's account data under it.
 

@@ -68,7 +68,7 @@ has one. `herald bitwarden sessions` lists them, `forget <item>` drops them.
 | What | Where |
 |---|---|
 | `bw` | in the image (`docker/Dockerfile`, bw-oss-linux pinned by sha256); elsewhere set `bitwarden.cli` |
-| Chromium + Playwright | in the image (Debian `chromium`, `HERALD_BROWSER_EXECUTABLE`) |
+| Chromium + Playwright | in the image (`herald browse`, Playwright's Chromium) |
 | `bitwarden.server_url` | config: the Vaultwarden URL |
 | `bitwarden.client_id`, `bitwarden.client_secret` | secrets, `herald secret request` (web vault: Account settings, Security, Keys, View API key) |
 | `bitwarden.master_password` | secret, `herald secret request` |

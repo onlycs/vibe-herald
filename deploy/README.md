@@ -17,9 +17,9 @@ If the package is private, the cluster needs an image pull secret for
 Runs as uid/gid 1000 (`herald`), entrypoint `tini -- /opt/herald/docker/entrypoint.sh`,
 which runs `setup/container_defaults.py` and then `bin/herald-supervisor`.
 
-It carries Debian's Chromium with Playwright's Python client (`herald browse`,
-headless; `HERALD_BROWSER_EXECUTABLE=/usr/bin/chromium`) and Bitwarden's `bw`
-CLI (`bw-oss-linux`, pinned by sha256) for the bitwarden extension.
+It carries Playwright with its Chromium (`herald browse`, headless,
+`PLAYWRIGHT_BROWSERS_PATH=/opt/playwright`) and Bitwarden's `bw` CLI
+(`bw-oss-linux`, pinned by sha256) for the bitwarden extension.
 
 ## Workload shape
 
