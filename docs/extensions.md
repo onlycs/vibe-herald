@@ -16,7 +16,7 @@ ledger, and the program stays general.
 | Layer | Use it when | Where it lives |
 |---|---|---|
 | Core | Most installs want it on day one, or other features build on it | the checkout |
-| Bundled extension | General, but optional or tied to one platform (iMessage, Cloudflare) | `extensions/` in the checkout, off by default (this fork turns canvas, umd, transit and purelymail on) |
+| Bundled extension | General, but optional or tied to one platform (iMessage, Cloudflare) | `extensions/` in the checkout, off by default (this fork turns canvas, umd, transit, purelymail and bitwarden on) |
 | Published extension | Tied to one service, region or institution (Canvas, a city's buses) | its own `herald-<name>` repository |
 | Personal extension | Only your accounts could use it | `$HERALD_HOME/extensions/`, unpublished |
 | Setting | A preference or a value, not code | `config.json` or `identity/constitution.md` |
@@ -103,7 +103,7 @@ than in their manifest, so a `git pull` can never switch one on.
 
 This fork is a single-user install, so `config/defaults.json` (which
 config.json is merged over) sets `extensions.<name>.enabled` for canvas, umd,
-transit and purelymail, and `capabilities.<key>` for their capabilities. Your
+transit, purelymail and bitwarden, and `capabilities.<key>` for their capabilities. Your
 config.json still wins: `herald ext disable umd` writes `false` there. A
 bundled extension is never installed, so nothing writes its manifest's setting
 defaults or links its commands; `setup/container_defaults.py`, run by the

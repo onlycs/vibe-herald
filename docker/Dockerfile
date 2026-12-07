@@ -17,13 +17,40 @@ FROM debian:trixie-slim
 ARG HERALD_COMMIT=unknown
 ARG SIGNAL_CLI_VERSION=0.14.10
 ARG SIGNAL_CLI_SHA256=db9297789c5bbc6131df505d2f37abe43efa0b54200585f5e56b478e1cd93916
+# Bitwarden's CLI (the OSS build; Vaultwarden needs nothing more), for the
+# bitwarden extension. Digests from the GitHub release's asset list.
+ARG BW_VERSION=2026.11.1
+ARG BW_SHA256_AMD64=242d77fa741230cbc2f4972eecfc709c73e431cb46adfbd6dade1f367e5a5262
+ARG BW_SHA256_ARM64=02682ca2198ebe10072e33e27964bf33a964c53910657a568ebcf419c3800f3f
+ARG TARGETARCH=amd64
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bubblewrap ca-certificates curl git jq less openssh-client \
-      poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata \
+      poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata unzip \
+      chromium fonts-liberation fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/*
+
+# `herald browse` drives Debian's Chromium over DevTools through Playwright's
+# Python client (installed below without Playwright's own browser download).
+# It runs headless: the live screen `herald browse login` hands to a person
+# needs Xvfb, x11vnc, websockify and an ingress, none of which is here.
+ENV HERALD_BROWSER_EXECUTABLE=/usr/bin/chromium
+
+# bw, pinned by digest. Run only by the bitwarden extension; the guard keeps
+# sessions from running it themselves.
+RUN case "${TARGETARCH}" in \
+      amd64) asset="bw-oss-linux-${BW_VERSION}.zip"; sum="${BW_SHA256_AMD64}" ;; \
+      arm64) asset="bw-oss-linux-arm64-${BW_VERSION}.zip"; sum="${BW_SHA256_ARM64}" ;; \
+      *) echo "no bw build for ${TARGETARCH}"; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/bw.zip "https://github.com/bitwarden/clients/releases/download/cli-v${BW_VERSION}/${asset}" \
+ && echo "${sum}  /tmp/bw.zip" | sha256sum -c - \
+ && unzip -o /tmp/bw.zip bw -d /usr/local/bin \
+ && chmod 0755 /usr/local/bin/bw \
+ && rm /tmp/bw.zip \
+ && /usr/local/bin/bw --version
 
 # signal-cli, the GraalVM native build: no JRE needed. Its data directory is
 # set per account at run time to $HERALD_HOME/signal-cli, on the volume.
@@ -42,7 +69,8 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash herald
 COPY requirements.txt /opt/herald/requirements.txt
 RUN python3 -m venv /opt/herald/venv \
  && /opt/herald/venv/bin/pip install --no-cache-dir --upgrade pip \
- && /opt/herald/venv/bin/pip install --no-cache-dir -r /opt/herald/requirements.txt
+ && /opt/herald/venv/bin/pip install --no-cache-dir -r /opt/herald/requirements.txt \
+ && /opt/herald/venv/bin/pip install --no-cache-dir "playwright>=1.62"
 
 COPY --chown=herald:herald . /opt/herald
 # Herald writes into its checkout at run time: the `ledger` symlink into

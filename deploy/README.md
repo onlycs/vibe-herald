@@ -17,6 +17,10 @@ If the package is private, the cluster needs an image pull secret for
 Runs as uid/gid 1000 (`herald`), entrypoint `tini -- /opt/herald/docker/entrypoint.sh`,
 which runs `setup/container_defaults.py` and then `bin/herald-supervisor`.
 
+It carries Debian's Chromium with Playwright's Python client (`herald browse`,
+headless; `HERALD_BROWSER_EXECUTABLE=/usr/bin/chromium`) and Bitwarden's `bw`
+CLI (`bw-oss-linux`, pinned by sha256) for the bitwarden extension.
+
 ## Workload shape
 
 - **One replica, `Recreate` strategy** (or a StatefulSet). Two copies would
@@ -26,8 +30,11 @@ which runs `setup/container_defaults.py` and then `bin/herald-supervisor`.
   `allowPrivilegeEscalation: false`, capabilities drop `ALL`. A writable root
   filesystem is needed (`/opt/herald` is written at run time: the `ledger`
   symlink, generated `CLAUDE.md`, skill links).
-- Resources: 512Mi request / 2Gi limit is a reasonable start. Collectors and
-  the chat bridge are light; model work happens on the OpenCode server.
+- Resources: 1Gi request / 3Gi limit. Collectors and the chat bridge are
+  light and model work happens on the OpenCode server, but `herald browse`
+  runs Chromium in this pod (a few hundred MB per open site). Chromium is
+  started with `--disable-dev-shm-usage` in the container, so the default
+  64Mi `/dev/shm` is enough.
 - Healthcheck: the image's `HEALTHCHECK` is `bin/herald-supervisor --healthy`.
   As a Kubernetes liveness probe: `exec: ["/opt/herald/venv/bin/python",
   "/opt/herald/bin/herald-supervisor", "--healthy"]`, `periodSeconds: 60`,
@@ -277,6 +284,16 @@ Herald generates and keeps in the volume's `secrets.json`: the VAPID key
 pair (`bridge.push.vapid_*`), device token hashes (`bridge.devices.*`) and
 push subscriptions (`bridge.push.subscriptions.*`). `herald bridge status`
 lists them; `herald bridge revoke <device>` forgets one.
+
+**Bitwarden** (bundled, on by default; `extensions/bitwarden/README.md`):
+config `bitwarden.server_url` (the Vaultwarden URL; the pod needs HTTPS egress
+to it), secrets `bitwarden.client_id` and `bitwarden.client_secret` (web
+vault: Account settings, Security, Keys, View API key) and
+`bitwarden.master_password`, each through `herald secret request`. Then
+`herald bitwarden sync` builds the index (a job rebuilds it every 6 hours)
+and `herald bitwarden coverage` lists which sites a vault passkey or TOTP
+covers. bw's data, the index and saved site sessions live on the volume
+(`$HERALD_HOME/bitwarden`, `$HERALD_HOME/browser/sessions`).
 
 **Other extensions**: transit
 needs `transit.wmata_api_key`; umd needs `umd.contact_email`, a CalDAV
