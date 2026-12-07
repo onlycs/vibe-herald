@@ -162,7 +162,12 @@ posts is refused, because it would go around the check below.
 ## Signing in
 
 Never type a password, create an account or accept terms: protected fields are
-refused. When a page needs the user signed in:
+refused. If the site is in the password vault (`herald bitwarden match <url>`),
+use the bitwarden skill: `herald bitwarden open <item>` restores a saved
+session, and `herald bitwarden login <tab> <item> --reason ...` signs in after
+one tap without any value reaching you. A tab it filled is sealed (`eval`,
+`html` and response bodies are refused there) until the page moves on or
+`herald browse unseal <tab>`. Otherwise, when a page needs the user signed in:
 
 1. `herald browse open <login page>` (not `--clean`)
 2. `herald browse login <tab> --why "Handshake, to read the postings you're eligible for" --wait 600`

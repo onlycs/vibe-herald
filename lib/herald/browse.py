@@ -168,11 +168,24 @@ def view_base() -> str | None:
     return str(url).rstrip("/") if url else None
 
 
+def configured_executable() -> str | None:
+    """`browser.executable`, else `HERALD_BROWSER_EXECUTABLE` (the container
+    image sets it to Debian's Chromium), else None for Playwright's own."""
+    exe = config.get("browser.executable") or os.environ.get("HERALD_BROWSER_EXECUTABLE")
+    return str(exe) if exe else None
+
+
+def container_args() -> list[str]:
+    """In a container /dev/shm is usually 64 MB, which Chromium outgrows and
+    crashes on; this makes it use /tmp instead."""
+    return ["--disable-dev-shm-usage"] if os.environ.get("HERALD_CONTAINER") else []
+
+
 def executable() -> str:
     """The Chromium to run: the configured one, else Playwright's own."""
-    exe = config.get("browser.executable")
+    exe = configured_executable()
     if exe:
-        return str(exe)
+        return exe
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         return p.chromium.executable_path
@@ -226,7 +239,7 @@ def chrome_args(*, headless: bool, workspace=None) -> list[str]:
             "--disable-popup-blocking", "--disable-prompt-on-repost",
             "--password-store=basic",
             # Hides the "unsupported command-line flag" bar --no-sandbox brings.
-            "--test-type",
+            "--test-type", *container_args(),
             "--window-position=0,0",
             f"--window-size={','.join(str(n) for n in screen_size())}"]
     if not config.get("browser.sandbox", False):
