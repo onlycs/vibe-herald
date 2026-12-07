@@ -127,7 +127,7 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       HOME=/data and the personal-path scan counts every /data path; CI and the
       container are unaffected)
 
-### 7. Bitwarden/Vaultwarden logins (branch: wip/bitwarden)
+### 7. Bitwarden/Vaultwarden logins (branch: wip/bitwarden -> main, ca45e8a)
 - [x] `extensions/bitwarden/` (bundled, on by default): `bw` wrapper that
       refuses every non-read subcommand, unlock per use and lock in `finally`
       (`lib/bitwarden_vault.py`); free index of names/URIs/usernames
