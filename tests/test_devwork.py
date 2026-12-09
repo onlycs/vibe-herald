@@ -63,13 +63,19 @@ class Filing(unittest.TestCase):
 
     def test_expiry(self):
         aid = devwork.file("dev", "x", asker="a")
-        self.assertEqual(devwork.expire_old(now=time.time() + devwork.TTL + 1), 1)
+        # Other tests may have left pending cards in the shared database; this
+        # one only answers for its own.
+        self.assertGreaterEqual(devwork.expire_old(now=time.time() + devwork.TTL + 1), 1)
         self.assertEqual(approvals.get(aid)["state"], "expired")
 
 
 class Approving(BridgeCase):
     def setUp(self):
         super().setUp()
+        from herald import agenttoken, db
+        with db.session() as con:          # a run left by another test would hold the dev queue
+            con.execute("DELETE FROM agent_runs")
+        agenttoken._reset_for_tests()
         self.runs = []
         self.result = {"ok": True, "text": "Done; committed abc1234.", "session_id": "ses_dev"}
 
@@ -92,9 +98,14 @@ class Approving(BridgeCase):
         worker = self.b.accept(ev, self.state)
         if worker:
             worker.join(10)
-        for t in list(__import__("threading").enumerate()):
-            if t.name.startswith("devwork-"):
-                t.join(10)
+        threading = __import__("threading")
+        deadline = time.time() + 15
+        while time.time() < deadline:      # a run thread starts the pump, which may start more
+            alive = [t for t in threading.enumerate() if t.name.startswith("devwork-")]
+            if not alive:
+                break
+            for t in alive:
+                t.join(max(0.1, deadline - time.time()))
 
     def approval(self, card):
         aid = int(card["options"][0][1].split(":")[1])
