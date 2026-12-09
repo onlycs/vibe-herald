@@ -49,6 +49,8 @@ class Queue(BridgeCase):
         super().setUp()
         with db.session() as con:
             con.execute("DELETE FROM agent_runs")
+        from herald import agenttoken
+        agenttoken._reset_for_tests()
         self.b._BRIDGE_STATE["state"] = self.state
         self.addCleanup(self.b._BRIDGE_STATE.clear)
         self.sent: list[tuple] = []
@@ -120,6 +122,10 @@ class Queue(BridgeCase):
         self.assertEqual(st["state"], "running")
         self.assertEqual(st["run"]["id"], id1)
         self.assertEqual([r["id"] for r in st["queue"]], [id2, id3])
+        for _ in range(100):
+            if any(f"#{id3} is queued" in t for t in self.texts()):
+                break
+            time.sleep(0.05)
         self.assertTrue(any(f"#{id3} is queued" in t and f"busy with #{id1}" in t and f"then #{id2}" in t
                             for t in self.texts()))
         self.assertEqual([a for a, _ in self.sent], [id1])
@@ -249,10 +255,18 @@ class AgainstOpenCode(unittest.TestCase):
             self.addCleanup(p.stop)
         with db.session() as con:
             con.execute("DELETE FROM agent_runs")
+        from herald import agenttoken
+        agenttoken._reset_for_tests()
 
     def approve(self, p, kind="dev.request"):
+        """What the bridge does on the owner's 👍: decide, mint the token, run."""
+        from herald import agenttoken
         aid = approvals.request(actor="t", kind=kind, target=p["target"], summary="x", payload=p)
         approvals.decide(aid, approvals.APPROVED, by="signal:owner")
+        token, expiry = agenttoken.mint(aid, **devwork.token_fields(p))
+        with db.session() as con:
+            con.execute("UPDATE approvals SET payload=? WHERE id=?",
+                        (json.dumps(dict(p, token=token, token_expiry=expiry)), aid))
         red.execute(aid, actor="chat")
         return aid
 
@@ -300,7 +314,12 @@ class AgainstOpenCode(unittest.TestCase):
         self.assertNotEqual(devwork.get(fresh)["session_id"], old)
         fid = devwork.file_followup(first, "one more thing", asker="t")
         p = json.loads(approvals.get(fid)["payload"])
+        from herald import agenttoken
         approvals.decide(fid, approvals.APPROVED, by="signal:owner")
+        token, expiry = agenttoken.mint(fid, **devwork.token_fields(p))
+        with db.session() as con:
+            con.execute("UPDATE approvals SET payload=? WHERE id=?",
+                        (json.dumps(dict(p, token=token, token_expiry=expiry)), fid))
         red.execute(fid, actor="chat")
         devwork.pump("dev")
         self.assertEqual(devwork.get(fid)["session_id"], old)

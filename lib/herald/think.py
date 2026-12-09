@@ -2443,6 +2443,59 @@ def delegate_collect(session_id: str, first_message: str, *, poll: float = 15,
         return {"ok": False, "session_id": session_id, "text": "", "rate_limited": False, "error": str(exc)}
 
 
+def ask_fork(parent: str, text: str, *, permissions: list[dict], environment: dict,
+             model: str | None = None, label: str = "ask", timeout: int = 900,
+             on_fork=None, keep: bool = False) -> dict:
+    """Answer `text` in a one-way fork of session `parent` (devwork's
+    read-only asks). The fork gets the parent's whole history; before it is
+    given anything to do, its permission ruleset is replaced with
+    `permissions` and its shell environment with `environment`, so it does
+    not inherit the parent's write access or credentials. If either cannot be
+    set, the fork is deleted unprompted. Nothing is sent to `parent`. The fork
+    is deleted afterwards unless `keep`.
+
+    Returns {"ok", "fork_id", "text", "error", "tail_messages"}."""
+    from . import opencode as oc  # noqa: PLC0415
+    client = oc.Client()
+    started = time.monotonic()
+    state: dict = {"t0": started, "mark": None, "phases": [], "pending_tools": {}, "round_trips": 0}
+    fork = None
+    result = {"ok": False, "fork_id": None, "text": "", "error": None, "tail_messages": []}
+    try:
+        fork = client.fork(parent).get("id")
+        if not fork:
+            raise oc.OpenCodeError("the OpenCode server did not fork the session")
+        result["fork_id"] = fork
+        if on_fork:
+            on_fork(fork)
+        client.set_permissions(fork, permissions)
+        client.set_environment(fork, environment)
+        if model:
+            client.switch_model(fork, oc.model_ref(model))
+        turn = _opencode_turn(client, fork, text, state=state, on_progress=None, cancel_key=None,
+                              timeout=timeout, idle_timeout=min(timeout, 600),
+                              cancelled=threading.Event(), steer_queue=queue.Queue(), delivery="queue")
+        reply = _opencode_reply(client, fork, _message_before(client, fork, turn["first_message"]))
+        result.update(ok=turn["outcome"] == "succeeded" and bool(reply["text"]), text=reply["text"],
+                      error=None if turn["outcome"] == "succeeded" else (turn["error"] or reply["error"]
+                                                                         or f"the fork ended: {turn['outcome']}"))
+        try:
+            result["tail_messages"] = client.messages(fork, limit=60, order="desc")
+        except oc.OpenCodeError:
+            pass
+    except oc.OpenCodeError as exc:
+        result["error"] = str(exc)
+    finally:
+        if fork and not keep:
+            with contextlib.suppress(Exception):
+                client.delete_session(fork)
+    _record(timing={"phases": state.get("phases"), "round_trips": state.get("round_trips")},
+            label=label, engine="opencode", model=model or "inherited", session_id=fork,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            exit_code=0 if result["ok"] else 1, error=(result["error"] or None) and result["error"][:2000])
+    return result
+
+
 def _message_before(client, sid: str, first: str | None) -> str | None:
     """The id that bounds a turn's messages from below: the message just
     before the prompt that opened it, so the prompt itself is inside."""

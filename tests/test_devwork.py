@@ -175,6 +175,13 @@ class Approving(BridgeCase):
         self.assertIn("OpenCode unreachable", report)
 
 
+def tokened(p: dict, approval_id: int) -> dict:
+    """A payload as the bridge leaves it after the owner's 👍: with its token."""
+    from herald import agenttoken
+    token, _ = agenttoken.mint(approval_id, **devwork.token_fields(p))
+    return dict(p, token=token)
+
+
 class Dispatch(unittest.TestCase):
     """devwork.run -> think.delegate against the fake OpenCode server."""
 
@@ -182,6 +189,8 @@ class Dispatch(unittest.TestCase):
         from test_opencode import FakeOpenCode
         self.fake = FakeOpenCode()
         self.addCleanup(self.fake.close)
+        from herald import agenttoken
+        agenttoken._reset_for_tests()
         self.state: dict = {}
         for p in (mock.patch.dict(os.environ, {"HERALD_OPENCODE_URL": self.fake.url,
                                                "OPENCODE_SERVER_PASSWORD": "pw"}),
@@ -193,8 +202,8 @@ class Dispatch(unittest.TestCase):
 
     def test_first_run_makes_a_long_lived_session_and_later_runs_reuse_it(self):
         with mock.patch.object(devwork, "_ensure_location") as ensure:
-            r1 = devwork.run({"target": "dev", "request": "first thing"}, approval_id=1)
-            r2 = devwork.run({"target": "dev", "request": "second thing"}, approval_id=2)
+            r1 = devwork.run(tokened({"target": "dev", "request": "first thing"}, 1), approval_id=1)
+            r2 = devwork.run(tokened({"target": "dev", "request": "second thing"}, 2), approval_id=2)
         ensure.assert_called()
         self.assertTrue(r1["ok"], r1)
         self.assertEqual(r1["session_id"], r2["session_id"])
@@ -213,7 +222,7 @@ class Dispatch(unittest.TestCase):
     def test_homelab_clones_on_first_use_and_prefaces_agents_md(self):
         from herald import opencode
         with mock.patch.object(opencode.Client, "run_shell", return_value=(0, "abc123\n")) as sh:
-            r = devwork.run({"target": "homelab", "request": "check the nodes"}, approval_id=3)
+            r = devwork.run(tokened({"target": "homelab", "request": "check the nodes"}, 3), approval_id=3)
         cmd = sh.call_args.args[0]
         self.assertIn("git clone git@codeberg.org:tendulkar/homelab.git /data/ops/homelab", cmd)
         create = next(c for c in self.fake.calls if c[0] == "POST" and c[1] == "/api/session")
@@ -226,7 +235,7 @@ class Dispatch(unittest.TestCase):
         from herald import opencode
         with mock.patch.object(opencode.Client, "run_shell", return_value=(128, "Permission denied")), \
                 self.assertRaises(RuntimeError):
-            devwork.run({"target": "homelab", "request": "x"}, approval_id=4)
+            devwork.run(tokened({"target": "homelab", "request": "x"}, 4), approval_id=4)
 
 
 if __name__ == "__main__":

@@ -368,9 +368,30 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     interrupt_at  REAL,                  -- `herald agent interrupt` asked
     interrupt_by  TEXT,
     interrupt_done REAL,                 -- the bridge sent the abort
-    cancel_by     TEXT
+    cancel_by     TEXT,
+    token         TEXT,                  -- approval token (lib/herald/agenttoken.py), minted at the 👍
+    token_expiry  REAL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_runs_state ON agent_runs (target, state, queued_at);
+
+-- Read-only questions to a write session (`herald agent ask`): each is answered
+-- by a one-way fork of the session, with write tools denied and a shell
+-- allowlist; nothing goes back to the session. No tap.
+CREATE TABLE IF NOT EXISTS agent_asks (
+    id            INTEGER PRIMARY KEY,
+    target        TEXT NOT NULL,         -- dev | homelab
+    session_id    TEXT,                  -- the write session forked (NULL: its latest)
+    question      TEXT NOT NULL,
+    asker         TEXT,
+    state         TEXT NOT NULL,         -- queued, running, done, failed
+    created_at    REAL NOT NULL,
+    started_at    REAL,
+    finished_at   REAL,
+    fork_id       TEXT,                  -- the fork that answered (deleted after)
+    answer        TEXT,
+    error         TEXT,
+    tail          TEXT
+);
 
 -- Small transport state that must survive restarts: a Matrix sync token, the
 -- last Signal event id, the owner's home room, topic names.
@@ -593,6 +614,8 @@ def _migrate(con: sqlite3.Connection) -> None:
     for col in ("startup_ms", "model_ms", "tool_ms", "round_trips"):
         _add_column_if_missing(con, "runs", col, "INTEGER")
     _add_column_if_missing(con, "actions", "approval_id", "INTEGER")
+    _add_column_if_missing(con, "agent_runs", "token", "TEXT")
+    _add_column_if_missing(con, "agent_runs", "token_expiry", "REAL")
     for col in ("announced_at", "confirmed_at", "asked_at"):
         _add_column_if_missing(con, "commitments", col, "TEXT")
     for col in ("watch_url", "watch_for", "watch_hash", "watch_checked",

@@ -1950,6 +1950,17 @@ def _agent_line(r: dict) -> str:
     return f"#{r['id']} {what}: {devwork._first_line(r['text'], 80)}"
 
 
+def _print_ask(a: dict, *, tail: bool = False) -> int:
+    print(f"ask #{a['id']} to {a['target']} (a read-only fork of {a['session_id'] or '?'}): {a['state']}")
+    if a["state"] == "done":
+        print("\n" + (a["answer"] or "").strip())
+    else:
+        print(f"error: {a['error']}")
+    if tail and a.get("tail"):
+        print("\n--- what the fork did ---\n" + a["tail"])
+    return 0 if a["state"] == "done" else 1
+
+
 def cmd_agent(args) -> int:
     """The dev and homelab agent sessions: what they are doing, their
     reports, stopping a turn, follow-ups and the queue (lib/herald/devwork.py).
@@ -2050,6 +2061,34 @@ def cmd_agent(args) -> int:
             pass
         print(f"cancelled #{r['id']}; it will not be sent")
         return 0
+    if op == "ask":
+        question = " ".join(args.question)
+        try:
+            ask_id = devwork.file_ask(args.target, question, session=args.session, asker=asker)
+        except (ValueError, PermissionError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"ask #{ask_id} to a read-only copy of the {args.target} session; waiting for the answer "
+              f"(up to {args.wait // 60} min)...", flush=True)
+        deadline = time.time() + args.wait
+        a = devwork.get_ask(ask_id)
+        while time.time() < deadline and a["state"] in ("queued", "running"):
+            time.sleep(2)
+            a = devwork.get_ask(ask_id)
+        if a["state"] in ("queued", "running"):
+            print(f"still {a['state']}; `herald agent answer {ask_id}` shows it when it is ready "
+                  "(the chat bridge answers asks; is it running?)")
+            return 3
+        return _print_ask(a, tail=args.tail)
+    if op == "answer":
+        a = devwork.get_ask(args.id)
+        if a is None:
+            print(f"no ask #{args.id}", file=sys.stderr)
+            return 1
+        if a["state"] in ("queued", "running"):
+            print(f"ask #{a['id']} is {a['state']}")
+            return 3
+        return _print_ask(a, tail=args.tail)
     if op == "followup":
         text = " ".join(args.text)
         if args.file:
@@ -3018,6 +3057,16 @@ def main() -> int:
     x.add_argument("--wait", type=int, default=30, help="seconds to wait for the bridge to send it")
     x = ag_sub.add_parser("cancel", help="withdraw a queued prompt before it starts")
     x.add_argument("id", type=int)
+    x = ag_sub.add_parser("ask", help="a read-only question to a write session, answered by a fork "
+                                      "that cannot edit, push or write back (no tap)")
+    x.add_argument("target", choices=["dev", "homelab"])
+    x.add_argument("question", nargs="+")
+    x.add_argument("--session", help="which write session to fork (default: its latest)")
+    x.add_argument("--wait", type=int, default=900, help="seconds to wait for the answer (default 900)")
+    x.add_argument("--tail", action="store_true", help="also show what the fork read and ran")
+    x = ag_sub.add_parser("answer", help="the answer to an earlier ask")
+    x.add_argument("id", type=int)
+    x.add_argument("--tail", action="store_true")
     x = ag_sub.add_parser("followup", help="red: a new prompt into the same session as run <id>, "
                                            "sent only after Angad reacts 👍 to its card")
     x.add_argument("id", type=int)

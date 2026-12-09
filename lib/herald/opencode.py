@@ -37,6 +37,7 @@ from collections.abc import Iterator
 from urllib.parse import quote
 
 import requests
+import urllib3
 
 from . import config
 
@@ -230,6 +231,15 @@ class Client:
         out = self._request("POST", f"/api/session/{quote(session_id)}/interrupt") or {}
         return bool(out.get("interrupted"))
 
+    def set_permissions(self, session_id: str, rules: list[dict]) -> None:
+        """Replace a session's permission ruleset (last matching rule wins)."""
+        self._request("PATCH", f"/api/session/{quote(session_id)}", body={"permissions": rules})
+
+    def set_environment(self, session_id: str, variables: dict) -> None:
+        """Replace the environment the session's shell commands run with."""
+        self._request("PUT", f"/api/session/{quote(session_id)}/environment",
+                      body={"variables": {str(k): str(v) for k, v in variables.items()}})
+
     def fork(self, session_id: str, before: str | None = None) -> dict:
         body = {"before": before} if before else {}
         return (self._request("POST", f"/api/session/{quote(session_id)}/fork", body=body) or {}).get("data") or {}
@@ -314,7 +324,9 @@ class Client:
                     continue
                 if raw.startswith("data:"):
                     data.append(raw[5:].lstrip(" "))
-        except requests.RequestException as exc:
+        except (requests.RequestException, urllib3.exceptions.HTTPError, OSError) as exc:
+            # read1 on the raw stream raises urllib3's errors (a read timeout
+            # when heartbeats stop) and socket errors, not requests' own.
             raise OpenCodeError(f"OpenCode event stream broke: {exc}") from exc
         finally:
             r.close()

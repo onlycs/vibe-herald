@@ -56,7 +56,7 @@ from datetime import datetime
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
 from herald import activity, approvals, chat, config, db, obligations, questions, sessioninfo, study, think  # noqa: E402
-from herald import devwork, handoff, limitchoice, limitresume, private as private_mod, red, routing, secretintake, topicstatus, usage  # noqa: E402
+from herald import agenttoken, devwork, handoff, limitchoice, limitresume, private as private_mod, red, routing, secretintake, topicstatus, usage  # noqa: E402
 from herald.chat import cards, commands as chatcommands, log as chatlog, markdown, outbox, sessions, state as chatstate, turns  # noqa: E402
 from herald.chat.base import Event, key_for, split_key  # noqa: E402
 
@@ -2810,7 +2810,11 @@ def _post_devwork_card(row: dict | None) -> None:
         return
     if card is None:
         return
-    p.update(topic=topic, card_message=card["message_id"], card_code=card["code"])
+    # A MAC over what this card shows (lib/herald/agenttoken.py), checked when
+    # the 👍 arrives, so a payload edited after posting is never approved.
+    p.update(topic=topic, card_message=card["message_id"], card_code=card["code"],
+             card_mac=agenttoken.card_mac(row["id"], **devwork.token_fields(p)))
+    p.pop("token", None)
     with db.session() as con:
         con.execute("UPDATE approvals SET payload=? WHERE id=?", (json.dumps(p), row["id"]))
 
@@ -2819,6 +2823,16 @@ def _devwork_decision(card: dict, data: str, by: str) -> None:
     action, _, raw = data.partition(":")
     approval_id = int(raw)
     approve = action == "react-approve"
+    row = approvals.get(approval_id)
+    p = json.loads((row or {}).get("payload") or "{}")
+    if approve and row and row["state"] == approvals.PENDING and not agenttoken.card_ok(
+            approval_id, p.get("card_mac"), **devwork.token_fields(p)):
+        # The prompt changed after this card was posted, or Herald restarted
+        # since (a new key). Show what is there now and ask again.
+        close_card(card, "this card no longer matches what would be sent (or Herald restarted); "
+                         "a fresh card follows. Nothing was run.")
+        _post_devwork_card(row)
+        return
     if not approvals.decide(approval_id, approvals.APPROVED if approve else approvals.DENIED, by=by):
         row = approvals.get(approval_id)
         close_card(card, f"already {row['state']}" if row else "that request is gone")
@@ -2826,6 +2840,12 @@ def _devwork_decision(card: dict, data: str, by: str) -> None:
     if not approve:
         close_card(card, "rejected")
         return
+    # The approval token: minted here, where the owner's 👍 was recorded, over
+    # exactly what the card showed; devwork.run refuses a prompt without it.
+    token, expiry = agenttoken.mint(approval_id, **devwork.token_fields(p))
+    p.update(token=token, token_expiry=expiry)
+    with db.session() as con:
+        con.execute("UPDATE approvals SET payload=? WHERE id=?", (json.dumps(p), approval_id))
     close_card(card, "approved")
     threading.Thread(target=_run_devwork, args=(approval_id, card), daemon=True,
                      name=f"devwork-{approval_id}").start()
@@ -2914,6 +2934,15 @@ def _devwork_interrupts() -> None:
                       reply_to=row.get("card_message"))
 
 
+def _run_ask(ask: dict) -> None:
+    """A read-only question, answered in a fork; `herald agent ask` waits for the row."""
+    try:
+        devwork.run_ask(ask)
+    except Exception as exc:  # noqa: BLE001 -- the asker is waiting on the row
+        devwork._update_ask(ask["id"], state="failed", error=f"{type(exc).__name__}: {exc}",
+                            finished_at=time.time())
+
+
 def _devwork_loop() -> None:
     """Post cards for prompts filed elsewhere (`herald dev`, `herald agent
     followup` in a session's shell), expire old ones, act on interrupts,
@@ -2921,10 +2950,14 @@ def _devwork_loop() -> None:
     restart interrupted)."""
     for approval_id, info in list(devwork.pending_runs().items()):
         threading.Thread(target=_resume_devwork, args=(int(approval_id), info), daemon=True).start()
+    devwork.fail_stale_asks()
     last_slow = 0.0
     while True:
         try:
             _devwork_interrupts()
+            for ask in devwork.claim_asks():
+                threading.Thread(target=_run_ask, args=(ask,), daemon=True,
+                                 name=f"devwork-ask-{ask['id']}").start()
             if time.monotonic() - last_slow >= 15:
                 last_slow = time.monotonic()
                 devwork.expire_old()

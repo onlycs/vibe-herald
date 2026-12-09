@@ -184,6 +184,19 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       interrupt, follow-up session and restart collection against the fake
       OpenCode server; the CLI), tests/test_devwork.py updated
 
+### 10. Read-only asks and approval tokens (branch: wip/agent-ask)
+- [x] `herald agent ask|answer` (one-way fork, ruleset and environment set
+      before the prompt, banner, fork deleted), `devwork.write_session_ok`
+- [x] approval tokens on every write prompt (dev, homelab, follow-up), card
+      MAC, check in `devwork.run`; check.py: only devwork.py may call
+      `think.delegate`/`think.ask_fork`
+- [x] tests: tests/test_agent_ask.py (fake server applies the ruleset; ask can
+      quote, cannot edit/push, parent unchanged; untokened/altered/replayed/
+      re-pointed/pre-restart refused; edited card re-posted); live probe of
+      the rules against the real OpenCode server
+- [ ] homelab: proxy holding the OpenCode password; read-only SA for asks;
+      read-only repository mount for asks (D6)
+
 ## Branch state (updated 2026-12-04, evening)
 
 All four branches are merged into `main` (wip/opencode c51c24e, wip/ext
@@ -678,6 +691,67 @@ D5. **`herald agent`** (wip/agent-control). Approved prompts become rows of
     `devwork.wake: false` turns it off; never in a private conversation).
     Requests are now serialized per target where before each approval sent
     its prompt at once with OpenCode's server-side queue.
+
+D6. **Read-only asks and approval tokens** (wip/agent-ask).
+    *Asks:* `herald agent ask` queues a row in `agent_asks`; the bridge forks
+    the write session (`POST /api/session/{id}/fork`, full history), then,
+    before any prompt, replaces the fork's permission ruleset
+    (`PATCH /api/session/{id}`) and its shell environment
+    (`PUT /api/session/{id}/environment`), prompts it once behind the
+    `READ-ONLY question` banner, stores the answer and deletes the fork. The
+    parent is never prompted. Ruleset (`devwork.ask_permissions`): deny `*`;
+    allow read/glob/grep (paths outside the location go through
+    `external_directory`, denied); shell allowlist `git log/show/diff/grep`,
+    `rg`, `cat`, `ls` (+ `kubectl get/describe/logs` for homelab); then deny
+    `*>*`, absolute paths (`* /*`, `*=/*`), `..`, `~`, `$`, backticks,
+    `--output`, `--pre`, pager and external-diff/textconv options; deny edit,
+    subagent (a subagent has its own permissions), Code Mode. Checked against
+    the live server (2026-12-09) with a model told to try: writes, compound
+    commands, commit/push, `--output`, `rg --pre`, outside reads all refused;
+    two holes found and closed on the way: `cat a > b` passed `cat *` (a
+    redirection is not a subcommand) and `cat /proc/1/environ` passed (shell
+    paths are not reliably checked against external_directory; that file is
+    the server's environment with its password). Environment: no OpenCode
+    password, HOME outside /data (no keys), `GIT_SSH_COMMAND=false`,
+    `GIT_CONFIG_GLOBAL=/dev/null`; homelab: the in-cluster account, or
+    `devwork.homelab.ask_kubeconfig`. Only sessions whose OpenCode metadata
+    says Herald made them for that target (`herald.delegate = "<target>:…"`,
+    the target's location) can be asked or prompted (`write_session_ok`).
+    *Not done, and what it would take:* a read-only mount of the checkout (the
+    fork runs in the same OpenCode server process, as root, on the same disk;
+    a separate OpenCode server for asks with the repository mounted readOnly,
+    i.e. a homelab change); a dedicated read-only service account for homelab
+    asks (today they use the OpenCode pod's account, which can also patch the
+    herald Deployment; the allowlist is what keeps asks to get/describe/logs;
+    a `view`-only SA plus a kubeconfig at `devwork.homelab.ask_kubeconfig`
+    closes it).
+    *Tokens* (lib/herald/agenttoken.py): HMAC-SHA256 over approval id, target,
+    kind, session, new-session flag, sha256(exact text) and expiry; minted in
+    the bridge when the owner's 👍 is recorded (after checking a `card_mac`
+    taken when the card was posted, so an edit between card and 👍 re-posts
+    the card); checked and consumed in `devwork.run` before anything is sent.
+    Untokened, altered, re-pointed, replayed, expired and pre-restart prompts
+    are refused (`refused` state, reported under the card). The key is 32
+    random bytes in the bridge process's memory, in the `herald` container;
+    chat-turn sessions run their tools in the `mcp` sidecar, a different
+    container with its own PID namespace (no `shareProcessNamespace`), which
+    can write the database but cannot read that memory. Same uid, so this is
+    "another container", not "another uid or pod". A restart makes a new key
+    (queued prompts are refused and must be refiled; pending cards re-post).
+    *What it does not cover, plainly:* the OpenCode password is the master
+    key and bypasses the token: the bridge's container has it in its
+    environment, so code that runs there (a personal extension or hook on the
+    shared volume, which the sidecar can write) could prompt any session; so
+    can anything in the OpenCode pod. And the bridge trusts Signal events from
+    signal-cli on 127.0.0.1:8080, which the sidecar shares: while signal-cli is
+    down the sidecar could bind that port and feed a forged 👍. *What it
+    would take:* a small proxy in its own pod (own service account and
+    Secret) that alone holds the OpenCode password, verifies these tokens for
+    write-session prompts (dev/homelab locations) and passes Herald's other
+    traffic; the bridge holds only the token key (a Secret mounted in the
+    herald container and the proxy, not the sidecar); no executable code from
+    the shared volume in the herald container (personal extensions in the
+    sidecar or disabled); signal-cli on a unix socket or with an auth token.
 
 ### Chat status as reactions, parallel turns (wip/reactions)
 
