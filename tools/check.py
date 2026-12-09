@@ -122,6 +122,20 @@ def main() -> int:
     c.check("only lib/herald/think.py sends a prompt to the OpenCode server", not prompters,
             ", ".join(sorted(set(prompters))[:3]) + ". Route it through think.think() instead.")
 
+    # Prompts to the dev and homelab write sessions carry an approval token
+    # that devwork.run checks before sending (lib/herald/agenttoken.py), and
+    # read-only asks go through devwork's ruleset. A second caller of either
+    # door would go around both.
+    doors = []
+    for p in files:
+        if p.name in ("think.py", "devwork.py") or "tests" in p.parts:
+            continue
+        if re.search(r"\bthink\.(delegate|ask_fork)\(|\bfrom \.?think import .*\b(delegate|ask_fork)\b",
+                     p.read_text()):
+            doors.append(str(p.relative_to(ROOT)))
+    c.check("only lib/herald/devwork.py prompts the agent write sessions (token-checked)", not doors,
+            ", ".join(doors[:3]) + ". Go through devwork.run / devwork.run_ask.")
+
     bare = [str(p.relative_to(ROOT)) for p in files if "--bare" in p.read_text()]
     c.check("no --bare anywhere", not bare,
             f"{', '.join(bare)} — bare mode does not read the subscription login, "

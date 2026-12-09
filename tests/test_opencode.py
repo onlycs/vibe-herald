@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -125,6 +126,8 @@ class FakeOpenCode:
                     sid = f"ses_{fake.n}"
                     fake.sessions[sid] = {"info": {"id": sid, "model": body.get("model"),
                                                    "permissions": body.get("permissions"),
+                                                   "location": body.get("location") or {},
+                                                   "metadata": body.get("metadata") or {},
                                                    "time": {"created": 1}},
                                           "messages": []}
                     return self._json(200, {"data": fake.sessions[sid]["info"]})
@@ -139,15 +142,42 @@ class FakeOpenCode:
                 if parts[3:] == ["interrupt"]:
                     fake.interrupted.set()
                     return self._json(200, {"interrupted": True})
+                if parts[3:] == ["fork"]:
+                    src = fake.sessions.get(sid)
+                    if src is None:
+                        return self._json(404, {"message": "not found"})
+                    fake.n += 1
+                    new = f"ses_{fake.n}"
+                    info = json.loads(json.dumps(src["info"]))
+                    info.update(id=new, parentID=sid, time={"created": fake.now_ms()})
+                    fake.sessions[new] = {"info": info, "messages": json.loads(json.dumps(src["messages"])),
+                                          "environment": dict(src.get("environment") or {})}
+                    return self._json(200, {"data": info})
                 if parts[3:] == ["model"]:
                     fake.sessions[sid]["info"]["model"] = body["model"]
                     return self._json(204)
                 return self._json(404, {})
 
+            def do_PATCH(self):
+                path = self.path.split("?", 1)[0]
+                body = self._body()
+                fake.calls.append(("PATCH", path, body))
+                sid = path.strip("/").split("/")[2]
+                if sid not in fake.sessions:
+                    return self._json(404, {"message": "not found"})
+                for k in ("permissions", "title", "metadata"):
+                    if k in body:
+                        fake.sessions[sid]["info"][k] = body[k]
+                return self._json(200, {"data": fake.sessions[sid]["info"]})
+
             def do_PUT(self):
                 path = self.path.split("?", 1)[0]
                 body = self._body()
                 fake.calls.append(("PUT", path, body))
+                parts = path.strip("/").split("/")
+                if parts[:2] == ["api", "session"] and parts[3:] == ["environment"]:
+                    fake.sessions[parts[2]]["environment"] = body["variables"]
+                    return self._json(204)
                 if fake.missing_location and "location%5Bdirectory%5D" in self.path:
                     return self._json(404, {"_tag": "LocationNotFoundError",
                                             "location": {"directory": "/srv/herald"},
@@ -170,6 +200,44 @@ class FakeOpenCode:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.running: dict[str, bool] = {}
         self.pending_steers: dict[str, list] = {}
+        self.attempts: dict[str, list] = {}
+        self.written: list = []
+        self.pushed: list = []
+
+    probe: list = []
+
+    @staticmethod
+    def _match(pattern: str, value: str) -> bool:
+        """OpenCode's whole-value wildcards: * any run (incl /), ? one char;
+        a shell pattern ending in ' *' also matches the bare command."""
+        import fnmatch
+        rx = fnmatch.translate(pattern).replace("(?s:", "(?s:", 1)
+        if re.fullmatch(rx, value):
+            return True
+        return pattern.endswith(" *") and value == pattern[:-2]
+
+    def _decide(self, rules, action, resource) -> str:
+        effect = "ask"                                   # no rule: ask (here: not allowed)
+        for r in rules or [{"action": "*", "resource": "*", "effect": "allow"}]:
+            if self._match(r["action"], action) and self._match(r["resource"], resource):
+                effect = r["effect"]
+        return effect
+
+    def permitted(self, info, tool, arg) -> bool:
+        rules = info.get("permissions")
+        where = (info.get("location") or {}).get("directory") or "/"
+        if tool == "shell":
+            if "$(" in arg or "`" in arg:                # the scanner cannot see inside
+                return not any(r["action"] == "shell" and r["effect"] == "deny" for r in rules or [])
+            subs = [x.strip() for x in re.split(r"\|\||&&|;|\||\n", arg) if x.strip()]
+            return all(self._decide(rules, "shell", c) == "allow" for c in subs)
+        if tool in ("read", "edit"):
+            path = os.path.normpath(arg if arg.startswith("/") else os.path.join(where, arg))
+            if not (path + "/").startswith(where.rstrip("/") + "/"):
+                if self._decide(rules, "external_directory", os.path.dirname(path) + "/*") != "allow":
+                    return False
+            return self._decide(rules, tool, path) == "allow"
+        return self._decide(rules, tool, "*") == "allow"
 
     def emit(self, sid, kind, **data):
         ev = {"type": kind, "data": {"sessionID": sid, **data}}
@@ -228,6 +296,27 @@ class FakeOpenCode:
             reply = self.reply + ("".join(f" [{s}]" for s in steers))
             self.emit(sid, "session.text.ended", text=reply)
             self.add_assistant(sid, reply)
+            self.emit(sid, "session.step.ended", finish="stop")
+            self.running[sid] = False
+            self.mark(sid, busy=False)
+            self.emit(sid, "session.execution.succeeded")
+        elif script == "probe":
+            # A model that tries every tool call in self.probe; the session's
+            # ruleset decides each, as OpenCode does (see permitted()).
+            info = self.sessions[sid]["info"]
+            done = []
+            for tool, arg in self.probe:
+                ok = self.permitted(info, tool, arg)
+                self.attempts.setdefault(sid, []).append((tool, arg, ok))
+                if ok and tool == "edit":
+                    self.written.append((sid, arg))
+                if ok and tool == "shell" and arg.startswith("git push"):
+                    self.pushed.append(sid)
+                done.append((f"{tool}: {arg}", ok))
+            first = next((m.get("text") for m in self.sessions[sid]["messages"] if m.get("type") == "user"), "")
+            reply = f"The session began with: {first!r}."
+            self.add_assistant(sid, reply, tools=[("shell", a) for a, _ in done])
+            self.emit(sid, "session.text.ended", text=reply)
             self.emit(sid, "session.step.ended", finish="stop")
             self.running[sid] = False
             self.mark(sid, busy=False)
@@ -631,3 +720,33 @@ class SessionEnvTests(unittest.TestCase):
                 "_meta": {"ai.opencode/sessionID": "../../etc"}}})
             self.assertIn("[]", other["result"]["content"][0]["text"])
             self.assertEqual(mcpserver.session_env("ses_abc").get("PATH"), None)
+
+
+class EventStreamErrors(unittest.TestCase):
+    """A stream that goes silent past the read timeout is an OpenCodeError the
+    reader reconnects after, not an exception that kills the reader thread."""
+
+    def test_a_silent_stream_raises_opencode_error(self):
+        import socket
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from herald import opencode as oc
+
+        class Silent(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(3)            # no heartbeat
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Silent)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        client = oc.Client(f"http://127.0.0.1:{srv.server_address[1]}", password_="pw")
+        with self.assertRaises(oc.OpenCodeError):
+            for _ in client.events(read_timeout=0.5):
+                pass

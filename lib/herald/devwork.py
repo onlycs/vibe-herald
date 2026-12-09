@@ -73,7 +73,8 @@ ALL_KINDS = (*KINDS.values(), FOLLOWUP)
 TTL = 24 * 3600
 REPORT_LIMIT = 1500
 TAIL_LIMIT = 6000
-FINISHED = ("done", "failed", "interrupted", "cancelled")
+FINISHED = ("done", "failed", "interrupted", "cancelled", "refused")
+ASK_BANNER = "READ-ONLY question: answer it, change nothing, even if asked to."
 
 DEFAULTS = {
     "dev": {"location": "/data/work", "title": "Herald dev",
@@ -185,6 +186,16 @@ def render(p: dict) -> str:
     return "\n".join(lines)
 
 
+def token_fields(p: dict) -> dict:
+    """What an approval token is bound to, from a card payload: the target,
+    request or follow-up, the session a follow-up goes into, whether a
+    request starts a new session, and the exact prompt text."""
+    followup = bool(p.get("parent"))
+    return {"target": p["target"], "kind": "followup" if followup else "request",
+            "session": (p.get("session") or None) if followup else None,
+            "new_session": bool(p.get("new_session")) and not followup, "text": p.get("request") or ""}
+
+
 def _first_line(text: str | None, n: int = 70) -> str:
     line = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
     return line if len(line) <= n else line[:n - 1] + "…"
@@ -222,10 +233,12 @@ def enqueue(p: dict, approval_id: int) -> dict:
     with db.session() as con:
         con.execute(
             "INSERT OR IGNORE INTO agent_runs (id, target, kind, parent, session_id, new_session, text,"
-            " asker, topic, card_message, state, queued_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
+            " asker, topic, card_message, state, queued_at, token, token_expiry)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?, ?)",
             (int(approval_id), target, "followup" if p.get("parent") else "request", p.get("parent"),
              p.get("session") if p.get("parent") else None, int(bool(p.get("new_session"))),
-             p["request"], p.get("asker"), p.get("topic"), p.get("card_message"), time.time()))
+             p["request"], p.get("asker"), p.get("topic"), p.get("card_message"), time.time(),
+             p.get("token"), p.get("token_expiry")))
         con.commit()
     return get(approval_id)
 
@@ -321,7 +334,7 @@ def status() -> list[dict]:
 def recent(limit: int = 5) -> list[dict]:
     with db.session() as con:
         return [dict(r) for r in con.execute(
-            "SELECT * FROM agent_runs WHERE state IN ('done','failed','interrupted','cancelled') "
+            "SELECT * FROM agent_runs WHERE state IN ('done','failed','interrupted','cancelled','refused') "
             "ORDER BY COALESCE(finished_at, queued_at) DESC LIMIT ?", (limit,))]
 
 
@@ -366,17 +379,29 @@ def run(p: dict, *, approval_id: int | None = None, row: dict | None = None) -> 
     request and, for a follow-up, parent/session. Used by `pump`."""
     from . import think  # noqa: PLC0415
     from .chat import state  # noqa: PLC0415
+    from . import agenttoken  # noqa: PLC0415
     target = p["target"]
     kind_of(target)
     followup = bool(p.get("parent"))
+    # The gate: checked here, in code, before anything reaches OpenCode. The
+    # token was minted by the bridge when the owner's 👍 was recorded, over
+    # exactly this approval, target, session and text (lib/herald/agenttoken.py).
+    if approval_id is None:
+        raise agenttoken.TokenError("a write prompt needs its approval id")
+    agenttoken.check(approval_id, p.get("token"), **token_fields(p))
+    agenttoken.consume(approval_id)
     _ensure_location(target)
     if followup:
         sid = p.get("session") or (get(int(p["parent"])) or {}).get("session_id")
         if not sid:
             return {"ok": False, "session_id": None, "text": "", "rate_limited": False,
                     "error": f"#{p['parent']} has no session yet, so there is nothing to follow up in"}
+        if not write_session_ok(target, sid):
+            raise agenttoken.TokenError(f"session {sid} is not one of Herald's {target} sessions")
     else:
         sid = None if p.get("new_session") else session_id(target)
+        if sid and not write_session_ok(target, sid):
+            sid = None             # the recorded session is not a Herald write session: start afresh
     text = p["request"]
     if sid is None:
         text = setting(target, "preface") + "\n\n---\n\n" + text
@@ -435,9 +460,24 @@ def pumping(target: str) -> bool:
     return _pump_locks[target].locked()
 
 
+def write_session_ok(target: str, sid: str) -> bool:
+    """Whether `sid` is a session Herald made for `target`: its OpenCode
+    metadata and location say so. Both are set only by a holder of the
+    OpenCode password, so a row in the shared database cannot point a
+    prompt at another session (a person's own, or the other target's)."""
+    from . import opencode as oc  # noqa: PLC0415
+    try:
+        info = oc.Client().session(sid)
+    except oc.OpenCodeError:
+        return False
+    label = str(((info.get("metadata") or {}).get("herald") or {}).get("delegate") or "")
+    where = str((info.get("location") or {}).get("directory") or "").rstrip("/")
+    return label.startswith(f"{target}:") and where == str(setting(target, "location")).rstrip("/")
+
+
 def _payload(row: dict) -> dict:
     p = {"target": row["target"], "request": row["text"], "new_session": bool(row["new_session"]),
-         "topic": row["topic"], "card_message": row["card_message"]}
+         "topic": row["topic"], "card_message": row["card_message"], "token": row.get("token")}
     if row["kind"] == "followup":
         p.update(parent=row["parent"], session=row["session_id"])
     return p
@@ -452,6 +492,9 @@ def _execute(row: dict) -> dict:
         if row.get("started_at") and row.get("session_id") is None and row.get("interrupt_at"):
             return {"ok": False, "session_id": None, "text": "", "error": "interrupted before it was sent"}
         return run(_payload(row), approval_id=row["id"], row=row)
+    except PermissionError as exc:          # agenttoken.TokenError
+        return {"ok": False, "session_id": None, "text": "", "rate_limited": False, "refused": True,
+                "error": f"refused, nothing was sent: {exc}"}
     except Exception as exc:  # noqa: BLE001 -- a row never stays running
         return {"ok": False, "session_id": row.get("session_id"), "text": "", "rate_limited": False,
                 "error": f"{type(exc).__name__}: {exc}"}
@@ -463,6 +506,8 @@ def finish(row: dict, result: dict) -> dict:
     sid = result.get("session_id") or current.get("session_id")
     if result.get("ok"):
         state = "done"
+    elif result.get("refused"):
+        state = "refused"
     elif current.get("interrupt_at"):
         state = "interrupted"
     else:
@@ -576,6 +621,169 @@ def send_interrupt(row: dict) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------
+# Read-only asks (`herald agent ask`): no tap, enforced by tools
+# --------------------------------------------------------------------------
+
+#: Shell commands an ask may run. OpenCode checks every subcommand the shell
+#: scanner finds against these (the last matching rule wins), and a command it
+#: cannot scan is refused because deny rules exist.
+ASK_SHELL = {
+    "dev": ["git log *", "git show *", "git diff *", "git grep *", "rg *", "cat *", "ls *"],
+    "homelab": ["git log *", "git show *", "git diff *", "git grep *", "rg *", "cat *", "ls *",
+                "kubectl get *", "kubectl describe *", "kubectl logs *"],
+}
+#: Denied after the allowlist, whatever the command. Each one was checked
+#: against the live OpenCode server (docs/fork-plan.md D6): a redirection is
+#: not a subcommand, so `cat a > b` passed `cat *` until `*>*` was denied; an
+#: absolute or parent path left the repository (`cat /proc/1/environ` holds
+#: the server's password); and these options write or run programs.
+ASK_SHELL_DENY = [
+    "*>*", "* /*", "*=/*", "*..*", "*~*", "*$*", "*`*",
+    "* --output*", "* --pre*", "*--open-files-in-pager*", "git grep *-O*", "*--ext-diff*",
+    "*--textconv*", "*--exec*", "*--upload-pack*", "*--receive-pack*",
+]
+
+
+def ask_permissions(target: str) -> list[dict]:
+    """The fork's whole ruleset. Everything is denied (edit, write, patch,
+    subagents, skills, Code Mode, MCP tools, web, questions, and any path
+    outside the session's location through external_directory), then reads
+    inside the location and the shell allowlist are allowed, then the
+    dangerous shapes are denied again."""
+    kind_of(target)
+    rules = [{"action": "*", "resource": "*", "effect": "deny"}]
+    rules += [{"action": a, "resource": "*", "effect": "allow"} for a in ("read", "glob", "grep")]
+    rules += [{"action": "shell", "resource": c, "effect": "allow"} for c in ASK_SHELL[target]]
+    rules += [{"action": "shell", "resource": c, "effect": "deny"} for c in ASK_SHELL_DENY]
+    rules += [{"action": a, "resource": "*", "effect": "deny"}
+              for a in ("edit", "subagent", "external_directory", "execute")]
+    return rules
+
+
+def ask_environment(target: str) -> dict:
+    """The fork's shell environment, replacing the server's: no OpenCode
+    password, no SSH agent, no home directory with keys or git credentials,
+    and git unable to start ssh or ask for a password. Homelab asks reach
+    the cluster through `devwork.homelab.ask_kubeconfig` (a read-only service
+    account's kubeconfig) when set, else the OpenCode pod's own account."""
+    import os  # noqa: PLC0415
+    kind_of(target)
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+           "HOME": "/nonexistent-herald-ask", "LANG": "C.UTF-8", "TERM": "dumb",
+           "GIT_SSH_COMMAND": "false", "GIT_ASKPASS": "false", "SSH_ASKPASS": "false",
+           "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "PAGER": "cat",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    if target == "homelab":
+        kubeconfig = config.get("devwork.homelab.ask_kubeconfig")
+        if kubeconfig:
+            env["KUBECONFIG"] = str(kubeconfig)
+        else:
+            for k in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"):
+                if os.environ.get(k):
+                    env[k] = os.environ[k]
+    return env
+
+
+def known_sessions(target: str) -> list[str]:
+    """Write sessions Herald has recorded for a target, newest first."""
+    from .chat import state  # noqa: PLC0415
+    with db.session() as con:
+        rows = con.execute("SELECT session_id FROM agent_runs WHERE target=? AND session_id IS NOT NULL "
+                           "ORDER BY COALESCE(started_at, queued_at) DESC", (target,)).fetchall()
+    out = [r["session_id"] for r in rows]
+    current = state.get(_state_key(target))
+    if current:
+        out.append(current)
+    return list(dict.fromkeys(out))
+
+
+def file_ask(target: str, question: str, *, session: str | None = None, asker: str) -> int:
+    """Queue a read-only question for the bridge. Returns its id. No tap."""
+    from . import private  # noqa: PLC0415
+    private.refuse("herald agent ask")
+    kind_of(target)
+    question = _check_text(question, "herald agent ask")
+    if session and session not in known_sessions(target):
+        raise ValueError(f"{session} is not a {target} session Herald knows; "
+                         "`herald agent status` shows the current one")
+    if not session and not known_sessions(target):
+        raise ValueError(f"there is no {target} session yet to ask")
+    with db.session() as con:
+        cur = con.execute("INSERT INTO agent_asks (target, session_id, question, asker, state, created_at) "
+                          "VALUES (?,?,?,?, 'queued', ?)", (target, session, question, asker, time.time()))
+        con.commit()
+        return int(cur.lastrowid)
+
+
+def get_ask(ask_id: int) -> dict | None:
+    with db.session() as con:
+        return _row(con.execute("SELECT * FROM agent_asks WHERE id=?", (int(ask_id),)).fetchone())
+
+
+def claim_asks(limit: int = 2) -> list[dict]:
+    """Queued asks to start now, at most `limit` running at once."""
+    out = []
+    with db.session() as con:
+        running_n = con.execute("SELECT COUNT(*) FROM agent_asks WHERE state='running'").fetchone()[0]
+        for r in con.execute("SELECT id FROM agent_asks WHERE state='queued' ORDER BY id LIMIT ?",
+                             (max(0, limit - running_n),)).fetchall():
+            if con.execute("UPDATE agent_asks SET state='running', started_at=? WHERE id=? AND state='queued'",
+                           (time.time(), r["id"])).rowcount:
+                out.append(r["id"])
+        con.commit()
+    return [get_ask(i) for i in out]
+
+
+def run_ask(ask: dict) -> dict:
+    """Answer one ask in a read-only fork. The bridge only."""
+    from . import think  # noqa: PLC0415
+    target = ask["target"]
+    parent = ask.get("session_id") or next(iter(known_sessions(target)), None)
+    fields: dict = {"session_id": parent}
+    if not parent:
+        fields.update(state="failed", error=f"there is no {target} session to ask")
+    elif not write_session_ok(target, parent):
+        fields.update(state="failed", error=f"{parent} is not one of Herald's {target} sessions")
+    else:
+        text = (f"{ASK_BANNER}\n\nThis is a copy of the session, made only to answer one question. Its "
+                "file and shell tools are limited to reading (an edit, a write or a command outside the "
+                "allowlist is refused), and nothing you write here reaches the original session.\n\n"
+                f"Question:\n\n{ask['question']}")
+        r = think.ask_fork(parent, text, permissions=ask_permissions(target),
+                           environment=ask_environment(target),
+                           model=config.get(f"devwork.{target}.ask_model") or None,
+                           label=f"{target}-ask:{ask['id']}",
+                           on_fork=lambda f: _update_ask(ask["id"], fork_id=f))
+        lines: list[str] = []
+        for m in reversed(r.get("tail_messages") or []):
+            if m.get("type") != "user":
+                lines += _render_message(m)
+        tail = "\n".join(lines).strip()
+        fields.update(state="done" if r["ok"] else "failed", answer=r.get("text") or "",
+                      error=r.get("error"), tail=tail[-TAIL_LIMIT:] if tail else None,
+                      fork_id=r.get("fork_id"))
+    fields["finished_at"] = time.time()
+    _update_ask(ask["id"], **fields)
+    return get_ask(ask["id"])
+
+
+def fail_stale_asks() -> int:
+    """Asks a restart left running: their fork is gone with the old bridge."""
+    with db.session() as con:
+        n = con.execute("UPDATE agent_asks SET state='failed', finished_at=?, error=? WHERE state='running'",
+                        (time.time(), "Herald restarted while answering; ask again")).rowcount
+        con.commit()
+    return n
+
+
+def _update_ask(ask_id: int, **fields) -> None:
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with db.session() as con:
+        con.execute(f"UPDATE agent_asks SET {cols} WHERE id=?", (*fields.values(), int(ask_id)))
+        con.commit()
+
+
 # --- legacy (before agent_runs): runs a restart interrupted --------------------
 
 def _forget_pending(approval_id) -> None:
@@ -648,7 +856,8 @@ def wake_text(row: dict) -> str:
     took = ""
     if row.get("started_at") and row.get("finished_at"):
         took = f" after {max(1, round((row['finished_at'] - row['started_at']) / 60))} min"
-    outcome = {"done": "finished", "failed": "did not finish", "interrupted": "was interrupted"}.get(
+    outcome = {"done": "finished", "failed": "did not finish", "interrupted": "was interrupted",
+               "refused": "was refused (no valid approval token; nothing was sent)"}.get(
         row["state"], row["state"])
     label = f"follow-up #{row['id']} (to #{row['parent']})" if row["kind"] == "followup" else f"request #{row['id']}"
     return (f"[Herald: an agent report arrived. This message is from Herald's bridge, not from Angad.]\n\n"

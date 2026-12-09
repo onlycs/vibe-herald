@@ -63,7 +63,29 @@ herald agent followup <N> 'text'    # a new prompt into the same session as #N
 herald agent interrupt <N> --why '...'   # abort #N's running turn
 herald agent cancel <N>             # withdraw #N while it is still queued
 herald agent queue                  # approved prompts waiting, in order
+herald agent ask <dev|homelab> "question" [--session ID]   # read-only, no tap
+herald agent answer <ask id>        # an earlier ask's answer
 ```
+
+- **Ask before you follow up.** `herald agent ask dev "why did you skip the
+  migration?"` is answered by a copy (fork) of the write session's whole
+  history, so it knows what was asked, done and decided. It needs no tap
+  because it cannot change anything: the copy's edit/write tools are denied,
+  its shell runs only `git log/show/diff/grep`, `rg`, `cat`, `ls` (homelab also
+  `kubectl get/describe/logs`) inside the repository, without credentials, and
+  it is deleted afterwards. Nothing goes back: the write session never sees the
+  question, the answer or that you asked. So an ask cannot tell the session
+  anything; to have it act, file a follow-up. Do not word an ask as an
+  instruction ("fix X"): it will refuse, and nothing would change anyway.
+  `--session` picks an older write session (`herald agent status` and
+  `report` show their ids); by default it is the target's latest.
+- **Approval tokens.** Every write prompt (a request or a follow-up) carries a
+  token the chat bridge mints when Angad's 👍 is recorded, over exactly the
+  text, target and session the card showed; the runner refuses a prompt
+  without one, with edited text, sent before, or from before a restart. A
+  refused run reports `refused` and nothing was sent; if it was legitimate
+  (say Herald restarted while it was queued), file it again. Never try to put
+  a prompt in front of an agent session any other way.
 
 - **A follow-up is red.** It posts a card with the exact text; it is sent only
   after the user's 👍 on that card (a typed yes does not count), and goes into
