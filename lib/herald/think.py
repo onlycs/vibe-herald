@@ -596,6 +596,10 @@ class Result:
     context_tokens: int | None = None
     context_window: int | None = None
     credits_used: float | None = None
+    #: Set when the provider's safeguards refused the turn (see `safeguard`):
+    #: {"category", "request_id", "message_id" (the user message that began
+    #: the turn, where the engine knows it), "session_id"}.
+    safeguard: dict | None = None
 
     def json(self) -> dict | None:
         """The reply parsed as JSON, whether it came back structured or fenced."""
@@ -1963,6 +1967,55 @@ def _opencode_window(client, ref: dict) -> int | None:
     return window
 
 
+# Anthropic's safeguards refusing a turn ("API Error: Opus 5.5's safeguards
+# flagged this session ... Details: `[cyber]`"). The flagged message stays in
+# the session, so every later turn fails the same way until it is removed
+# (9 Dec 2026: four in a row in one Signal topic). Matched narrowly, on the
+# phrase alone; never retried, resent or moved to another model here.
+_SAFEGUARD = re.compile(r"safeguards\s+flagged", re.I)
+_SAFEGUARD_DETAILS = re.compile(r"Details:\W*\[([^\]\n]{1,60})\]")
+_REQUEST_ID = re.compile(r"\breq_[A-Za-z0-9]{8,}")
+_SAFEGUARD_MODEL = re.compile(r"([A-Z][\w .\-]{0,30}?)['’]s\s+safeguards\s+flagged")
+
+
+def safeguard(text: str | None) -> dict | None:
+    """{"category", "request_id", "model"} when `text` is a safeguards refusal,
+    else None. `model` is the name the provider used ("Opus 5.5")."""
+    if not text or not _SAFEGUARD.search(text):
+        return None
+    cat = _SAFEGUARD_DETAILS.search(text)
+    rid = _REQUEST_ID.search(text)
+    who = _SAFEGUARD_MODEL.search(text)
+    return {"category": cat.group(1).strip() if cat else None,
+            "request_id": rid.group(0) if rid else None,
+            "model": who.group(1).strip() if who else None}
+
+
+def safeguard_reason(info: dict) -> str:
+    """How a flagged turn is booked (runs.error, chat_turns.error)."""
+    bits = ["safeguard"]
+    if info.get("category"):
+        bits.append(f"[{info['category']}]")
+    if info.get("request_id"):
+        bits.append(info["request_id"])
+    return " ".join(bits)
+
+
+def revert_turn(session_id: str | None, message_id: str | None) -> bool:
+    """Take a turn the safeguards refused out of its OpenCode session: the user
+    message that began it and everything after it (its error, any steering
+    delivered into it). Earlier turns are untouched, files too. True if done."""
+    if not session_id or not message_id:
+        return False
+    from . import opencode as oc  # noqa: PLC0415
+    try:
+        oc.Client().revert(session_id, message_id)
+        return True
+    except oc.OpenCodeError as exc:
+        print(f"could not revert {message_id} in {session_id}: {exc}", file=sys.stderr)
+        return False
+
+
 def _opencode_turn(client, sid: str, text: str, *, state: dict, on_progress,
                    cancel_key: str | None, timeout: int, idle_timeout: int,
                    cancelled: threading.Event, steer_queue: queue.Queue,
@@ -2173,6 +2226,11 @@ def _opencode_reply(client, sid: str, since: str | None) -> dict:
     context = None
     limited = False
     error = None
+    for m in turn:
+        if m.get("error") and m.get("type") != "assistant":
+            # an idle (end of execution) message can carry the failure too
+            err = m["error"]
+            error = err if isinstance(err, str) else json.dumps(err)[:2000]
     if assistants:
         last = assistants[-1]
         t = last.get("tokens") or {}
@@ -2268,10 +2326,13 @@ def _run_opencode(prompt: str, *, model: str | None, effort: str | None, cwd: Pa
         reply = _opencode_reply(client, sid, _message_before(client, sid, turn["first_message"]))
         if turn["outcome"] != "succeeded":
             message = turn["error"] or reply["error"] or f"OpenCode execution {turn['outcome']}"
-            limited = state.get("rate_limited") or reply["rate_limited"]
-            return (1, {"is_error": True, "session_id": sid, "result": message,
-                        "api_error_status": 429 if limited else None,
-                        "usage": reply["usage"]}, reply["context_tokens"], out, message, False)
+            flagged = safeguard(" ".join(filter(None, (turn["error"], reply["error"]))))
+            limited = (state.get("rate_limited") or reply["rate_limited"]) and not flagged
+            failure = {"is_error": True, "session_id": sid, "result": message,
+                       "api_error_status": 429 if limited else None, "usage": reply["usage"]}
+            if flagged:
+                failure["safeguard"] = dict(flagged, message_id=turn["first_message"], session_id=sid)
+            return (1, failure, reply["context_tokens"], out, message, False)
         final = reply["text"]
         structured = None
         extra = {"usage": reply["usage"], "cost": reply["cost"]}
@@ -3458,11 +3519,27 @@ def think(prompt: str, *, label: str,
     # cswap emits a launch notice on stderr even when Claude returns a
     # structured failure. Do not let that notice hide the actual quota error.
     engine_error = (payload or {}).get("result") or (stderr or "").strip() or f"exit {code}"
+    failed_session = (payload or {}).get('session_id') or _session_from_stream(out) or resume
+    flagged = (payload or {}).get("safeguard") or safeguard(engine_error)
+    if flagged:
+        # Not a quota problem and not worth another attempt: the same words
+        # (or the same context) are refused again. The caller decides.
+        flagged = dict(flagged)
+        flagged.setdefault("session_id", failed_session)
+        flagged.setdefault("message_id", None)
+        _record(timing=timing, label=label, engine=engine, model=model,
+                duration_ms=elapsed, exit_code=code, session_id=failed_session,
+                context_tokens=context_tokens,
+                error=f"{safeguard_reason(flagged)}: {engine_error}"[:2000])
+        return Result(ok=False, engine=engine, model=model, duration_ms=elapsed,
+                      session_id=failed_session, safeguard=flagged,
+                      error=f"{safeguard_reason(flagged)}: the provider's safeguards refused "
+                            f"this request ({engine_error[:300]})",
+                      context_tokens=context_tokens)
     limited = _looks_rate_limited(code, payload, stderr)
     if limited:
         engine_error = f"{engine.capitalize()} is rate limited or out of quota: {engine_error}"
 
-    failed_session = (payload or {}).get('session_id') or _session_from_stream(out) or resume
     _record(timing=timing, label=label, engine=engine, model=model,
             duration_ms=elapsed, exit_code=code, session_id=failed_session,
             context_tokens=context_tokens,

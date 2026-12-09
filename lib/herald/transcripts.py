@@ -131,6 +131,36 @@ def turns(path: pathlib.Path) -> list[dict]:
     return out
 
 
+def opencode_turns(session_id: str, *, exclude=()) -> list[dict]:
+    """[{ts, user, reply}] of an OpenCode session, read from the server: it
+    keeps no transcript file. User messages in `exclude` (turns the provider's
+    safeguards refused, by id) and the replies to them are left out, in case
+    one could not be taken out of the session itself."""
+    from . import opencode  # noqa: PLC0415
+    try:
+        rows = opencode.Client().messages(session_id, limit=200, order="desc")
+    except opencode.OpenCodeError:
+        return []
+    out: list[dict] = []
+    skipping = False
+    for m in reversed(rows):
+        kind = m.get("type") or ("user" if "text" in m and "content" not in m else "")
+        if kind == "user":
+            skipping = m.get("id") in set(exclude)
+            said = "" if skipping else clean_user(m.get("text") or "")
+            if said:
+                out.append({"ts": (m.get("time") or {}).get("created"),
+                            "user": said[:MAX_TURN_CHARS], "reply": ""})
+            elif not skipping:
+                skipping = True      # wrapper-only text: not a turn of its own
+        elif kind == "assistant" and out and not skipping:
+            text = "\n\n".join((c.get("text") or "") for c in m.get("content") or []
+                               if isinstance(c, dict) and c.get("type") == "text").strip()
+            if text:
+                out[-1]["reply"] = text[:MAX_TURN_CHARS]
+    return out
+
+
 def locate(session_ids=None) -> dict[str, pathlib.Path]:
     """{session id: transcript}, for sessions run from this checkout."""
     found = {}
