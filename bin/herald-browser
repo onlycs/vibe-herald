@@ -20,6 +20,12 @@ and a restart of either side left the other holding a dead one.
 
 Every route is keyed by an unguessable token that expires. An unknown,
 expired or closed token gets the same plain 404. Nothing typed is logged.
+
+The page binds to `surfaces.browser_view.bind` (lib/herald/bindaddr.py:
+loopback by default, the pod's address in a cluster). x11vnc and websockify
+stay on 127.0.0.1 whatever that is; the page proxies its `vnc_path` (`/vnc/`)
+to websockify, so one port carries the view and the live screen, and a
+screen connection still needs the token websockify's TokenFile holds.
 """
 
 from __future__ import annotations
@@ -28,16 +34,18 @@ import html
 import json
 import os
 import pathlib
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
-from herald import browse, browse_daemon, config, db  # noqa: E402
+from herald import bindaddr, browse, browse_daemon, config, db  # noqa: E402
 
 HEADERS = {
     "Cache-Control": "no-store",
@@ -110,11 +118,41 @@ class Chrome:
         self.ws = None
         self.clip = browse.screen_size()
 
+    def _replace_headless(self) -> None:
+        """A headless browser someone's `ensure` started before this service
+        ran has no screen to show. Close it so a headed one takes its place,
+        unless it holds something unfinished (sign-ins are in the profile and
+        survive; open tabs do not)."""
+        from herald import browse_cdp
+        try:
+            version = browse_cdp.http_json(browse._port(self.workspace), "/json/version", 3)
+        except Exception:
+            return
+        if "headless" not in str(version.get("Browser", "")).lower():
+            return
+        why = browse.may_restart(self.workspace)
+        if why:
+            print(f"herald-browser: a headless browser is running and {why}; the live screen waits "
+                  "until it can be restarted", flush=True)
+            return
+        try:
+            with browse_cdp.Connection(browse._port(self.workspace)) as c:
+                c.send("Browser.close")
+        except Exception:
+            return
+        for _ in range(40):
+            if not browse.alive(self.workspace):
+                print("herald-browser: replaced a headless browser with a headed one", flush=True)
+                return
+            time.sleep(0.25)
+
     def start(self) -> None:
+        headed = bool(config.get("browser.headed", True)) and shutil.which("Xvfb")
+        if headed and self.proc is None and browse.alive(self.workspace):
+            self._replace_headless()
         if browse.alive(self.workspace):
             return  # something (a session's `ensure`) already started one
         env = dict(os.environ)
-        headed = bool(config.get("browser.headed", True)) and shutil.which("Xvfb")
         if headed:
             if self.xvfb is None or self.xvfb.poll() is not None:
                 from herald import browser_workspaces as bw
@@ -220,7 +258,67 @@ class Handler(BaseHTTPRequestHandler):
         rec = browse.view(token)
         return token, rec, (parts[2] if len(parts) > 2 else "")
 
+    def _vnc_path(self) -> str | None:
+        """The path below the live-screen prefix, if this request is for it."""
+        prefix = str(config.get("surfaces.browser_view.vnc_path") or "").strip("/")
+        if not prefix:
+            return None
+        path = self.path
+        if path == f"/{prefix}" or path.startswith(f"/{prefix}/") or path.startswith(f"/{prefix}?"):
+            rest = path[len(prefix) + 1:]
+            return rest if rest.startswith("/") else "/" + rest
+        return None
+
+    def _proxy_vnc(self, path: str) -> None:
+        """Hand this request to websockify on loopback and relay both ways.
+
+        Static noVNC files go through as they are; a WebSocket upgrade is
+        relayed for as long as it lasts. websockify refuses any connection
+        whose token is not in the TokenFile directory, so this adds no way in.
+        """
+        self.close_connection = True
+        try:
+            up = socket.create_connection(("127.0.0.1", browse.ws_port()), timeout=10)
+        except OSError:
+            return self._send(502, b"the live screen is not running", "text/plain")
+        upgrade = "websocket" in (self.headers.get("Upgrade") or "").lower()
+        lines = [f"GET {path} HTTP/1.1"]
+        for k, v in self.headers.items():
+            if k.lower() == "connection" and not upgrade:
+                continue
+            lines.append(f"{k}: {v}")
+        if not upgrade:
+            lines.append("Connection: close")
+        client = self.connection
+        try:
+            up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            up.settimeout(None)
+            client.settimeout(None)
+            socks = [client, up]
+            while True:
+                ready, _, broken = select.select(socks, [], socks, 600)
+                if broken or not ready:
+                    break
+                done = False
+                for r in ready:
+                    data = r.recv(65536)
+                    if not data:
+                        done = True
+                        break
+                    (up if r is client else client).sendall(data)
+                if done:
+                    break
+        except OSError:
+            pass
+        finally:
+            up.close()
+
     def do_GET(self):
+        if self.path == "/healthz":
+            return self._send(200, b"ok", "text/plain")
+        vnc = self._vnc_path()
+        if vnc is not None:
+            return self._proxy_vnc(vnc)
         token, rec, sub = self._route()
         if not rec:
             return self._send(404, b"not found", "text/plain")
@@ -344,10 +442,13 @@ def main() -> int:
     chrome = CHROME = Chrome()
     chrome.start()
     threading.Thread(target=chrome.watch, daemon=True).start()
-    # Single-threaded on purpose: one person driving one tab does not need
-    # concurrency, and each request is at most one short call to the daemon.
-    srv = HTTPServer(("127.0.0.1", browse.view_port()), Handler)
-    print(f"herald-browser: CDP {browse.cdp_url()}, view on 127.0.0.1:{browse.view_port()}",
+    # Threaded, because a live-screen WebSocket relayed through /vnc/ lasts as
+    # long as the person is looking; each other request is one short call to
+    # the daemon, which keeps a tab to one command at a time.
+    host = bindaddr.for_surface("browser_view")
+    srv = bindaddr.server(host, browse.view_port(), Handler)
+    print(f"herald-browser: CDP {browse.cdp_url()}, view on {host}:{browse.view_port()}, live screen "
+          f"{'on 127.0.0.1:' + str(browse.ws_port()) if browse.vnc_enabled() else 'off (no x11vnc/noVNC)'}",
           flush=True)
     srv.serve_forever()
     return 0

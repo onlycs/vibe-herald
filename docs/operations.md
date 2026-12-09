@@ -613,12 +613,16 @@ With `x11vnc` and `novnc` installed (`sudo apt install x11vnc novnc`), a
 login link opens a live remote screen of the browser instead of the polled
 screenshot page. The service runs x11vnc on the Xvfb display
 (127.0.0.1:5993) and websockify (127.0.0.1:6093), which serves the noVNC page
-and admits a connection only with a token `herald browse login` wrote. Mount it
-under the same URL:
+and admits a connection only with a token `herald browse login` wrote. The view
+page relays `/vnc/` (`surfaces.browser_view.vnc_path`) to websockify itself,
+so serving 8793 is enough; mounting websockify directly under the same URL
+(`tailscale serve --bg --https=8449 --set-path /vnc http://127.0.0.1:6093`)
+still works and takes precedence.
 
-```bash
-tailscale serve --bg --https=8449 --set-path /vnc http://127.0.0.1:6093
-```
+`surfaces.browser_view.bind` (and `surfaces.secret_intake.bind`) move the page
+off loopback where whatever fronts it cannot reach 127.0.0.1, as in a
+Kubernetes pod: `0.0.0.0`, `pod` or a private address; a public one is
+refused. x11vnc and websockify stay on 127.0.0.1 either way.
 
 The display is portrait (`browser.screen`, 820x1180) because the person
 signing in is usually on a phone.

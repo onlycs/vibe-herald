@@ -61,8 +61,20 @@ Back up the PVC; it is the whole person. The program is in the image.
 |---|---|---|
 | 8790 | `bin/herald-mcp`, Herald's tools for OpenCode sessions (`/mcp`, `/mcp-private`, `/healthz`) | ClusterIP Service `herald` in `assistant`; the OpenCode pod must reach it. Nothing outside the cluster should. A NetworkPolicy allowing only the OpenCode pod is recommended: the endpoint is a shell, protected by a bearer token. |
 | 8791 | `bin/herald-bridge`, the browser bridge: `/v1/pair`, `/v1/cookies/<integration>`, `/v1/push/subscribe`, `/push/` (page + service worker), `/healthz` | **The one port to publish through an ingress** (TLS, any hostname, e.g. `herald-bridge.<your domain>`): the canvas-bridge extension and the `/push/` page run in Angad's browser, wherever it is. Everything on it needs a device token except pairing (one-time codes, rate limited), the push page and health. Service port `bridge` on the same `herald` Service is fine. |
+| 8792 | `bin/herald-secrets`, the secret paste page (`/s/<one-time token>`, `/healthz`); runs once `surfaces.secret_intake.url` is set | Only to Angad's devices: a **private** ingress (tailnet, VPN or LAN-only entrypoint), TLS, hostname = `surfaces.secret_intake.url`. Needs `surfaces.secret_intake.bind: "0.0.0.0"` (or env `HERALD_SURFACES_BIND=0.0.0.0`) so the Service can reach it; tokens are single use and expire. Never on the public ingress. |
+| 8793 | `bin/herald-browser`, the browser view for `herald browse login` (`/v/<token>/...`, `/healthz`) **and** the live screen at `/vnc/` (relayed inside the pod to websockify on 127.0.0.1:6093, which needs the same token); runs once `surfaces.browser_view.url` is set | Same as 8792: private ingress only, TLS, hostname = `surfaces.browser_view.url`, route `/` (including `/vnc/` and WebSocket upgrades) to 8793 with no path rewriting. `surfaces.browser_view.bind: "0.0.0.0"`. |
+| 5993, 6093 | x11vnc and websockify/noVNC, always 127.0.0.1 inside the pod | never; 8793 relays `/vnc/` |
+| 9333 | the profile browser's DevTools, 127.0.0.1 | never |
 | 8799 | setup page (`herald setup --web`, only while it runs) | not exposed; use `kubectl port-forward` |
 | 8080 | signal-cli JSON-RPC daemon, bound to 127.0.0.1 inside the pod | never |
+
+`surfaces.*.bind` takes `127.0.0.1` (default), `0.0.0.0`, `pod` (the pod's IP
+from `$POD_IP`, set it with the downward API) or a private address; a public
+address is refused. Prefer `0.0.0.0`: with `pod`, `kubectl port-forward` and
+in-pod checks on 127.0.0.1 no longer reach the page. Both pages answer only
+their tokens (everything else is a plain 404) and log no token or value.
+Expose them only where Angad's own devices reach them, never on the public
+`herald.<domain>` ingress that carries 8791.
 
 With the Service named `herald` the default `HERALD_MCP_URL`
 (`http://herald.assistant.svc.cluster.local:8790/mcp`) is already right.

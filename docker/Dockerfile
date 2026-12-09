@@ -29,7 +29,16 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bubblewrap ca-certificates curl git jq less openssh-client \
       poppler-utils python3 python3-venv ripgrep sqlite3 tini tmux tzdata unzip \
- && rm -rf /var/lib/apt/lists/*
+      xvfb x11vnc novnc websockify \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix \
+ && test -f /usr/share/novnc/vnc.html && command -v x11vnc websockify Xvfb
+
+# The live screen for `herald browse login` (bin/herald-browser): the profile
+# browser runs headed in Xvfb, x11vnc serves that display and websockify
+# serves noVNC, both on 127.0.0.1; the view page proxies /vnc/ to websockify.
+# Xvfb running as the herald user cannot create /tmp/.X11-unix itself, and
+# without it the display has no socket at all (-nolisten tcp).
 
 # bw, pinned by digest. Run only by the bitwarden extension; the guard keeps
 # sessions from running it themselves.
@@ -68,9 +77,8 @@ RUN python3 -m venv /opt/herald/venv \
 # playwright). Installed as root, with Chromium's system libraries, into a
 # fixed path the herald user can read: without it the browse daemon dies on
 # "No module named 'playwright'". Kept out of requirements.txt because only the
-# image needs it (requirements-optional.txt says why). It runs headless: the
-# live screen `herald browse login` hands to a person needs Xvfb, x11vnc,
-# websockify and an ingress, none of which is here.
+# image needs it (requirements-optional.txt says why). Headless until
+# surfaces.browser_view.url is set; then bin/herald-browser runs it in Xvfb.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 # libatomic1 first: Playwright's bundled Node driver links against it and
 # trixie-slim lacks it, and that driver is what runs `install --with-deps`,
@@ -105,9 +113,11 @@ ENV HOME=/home/herald \
 VOLUME /home/herald
 # 8790 Herald's MCP server, which the OpenCode server calls: cluster-internal
 # only, it is a shell. 8791 the browser bridge (lib/herald/browserbridge.py):
-# the one port meant to be published through an ingress. 8799 the setup page
-# (`herald setup --web`), reach it with a port-forward only.
-EXPOSE 8790 8791 8799
+# meant to be published through an ingress. 8792 the secret paste page and
+# 8793 the browser view (with the live screen under /vnc/): token-guarded,
+# loopback unless surfaces.*.bind says otherwise, for a private ingress only.
+# 8799 the setup page (`herald setup --web`), reach it with a port-forward only.
+EXPOSE 8790 8791 8792 8793 8799
 
 HEALTHCHECK --interval=60s --timeout=30s --start-period=5m --retries=3 \
   CMD /opt/herald/venv/bin/python /opt/herald/bin/herald-supervisor --healthy
