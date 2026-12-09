@@ -27,6 +27,13 @@ sys.path.insert(0, str(ROOT / "lib"))
 from herald import config, mcpserver, opencode, think  # noqa: E402
 
 
+SAFEGUARD_ERROR = (
+    "API Error: Opus 5.5's safeguards flagged this session as potentially violating our Usage "
+    "Policy. Claude Code can't respond to your last message with Opus 5.5. Try rephrasing the "
+    "request in a new session or change your model. request_id: req_011CabcDEF123456 "
+    "Details: `[cyber]`")
+
+
 class FakeOpenCode:
     def __init__(self):
         self.sessions: dict[str, dict] = {}
@@ -156,6 +163,16 @@ class FakeOpenCode:
                 if parts[3:] == ["model"]:
                     fake.sessions[sid]["info"]["model"] = body["model"]
                     return self._json(204)
+                if parts[3:] == ["revert", "stage"]:
+                    fake.sessions[sid]["info"]["revert"] = {"messageID": body["messageID"], "files": []}
+                    return self._json(200, {"data": {"messageID": body["messageID"], "files": []}})
+                if parts[3:] == ["revert", "commit"]:
+                    staged = (fake.sessions[sid]["info"].pop("revert", None) or {}).get("messageID")
+                    msgs = fake.sessions[sid]["messages"]
+                    cut = next((i for i, m in enumerate(msgs) if m["id"] == staged), None)
+                    if cut is not None:
+                        del msgs[cut:]
+                    return self._json(200)
                 return self._json(404, {})
 
             def do_PATCH(self):
@@ -342,6 +359,25 @@ class FakeOpenCode:
             self.emit(sid, "session.execution.succeeded")
         elif script == "rewrite":
             self.add_assistant(sid, "Plain rewrite.")
+            self.emit(sid, "session.step.ended", finish="stop")
+            self.running[sid] = False
+            self.mark(sid, busy=False)
+            self.emit(sid, "session.execution.succeeded")
+        elif script == "flagged" or (script == "flag-word" and "FLAGME" in text):
+            # As the claude-agent provider reports it: an idle message with the
+            # error, and a failed execution.
+            self.n += 1
+            self.mark(sid)
+            self.sessions[sid]["messages"].append({
+                "id": f"msg_{self.n:04d}", "type": "idle", "time": {"created": self.now_ms()},
+                "error": {"type": "provider.unknown", "message": SAFEGUARD_ERROR}})
+            self.running[sid] = False
+            self.mark(sid, busy=False)
+            self.emit(sid, "session.execution.failed",
+                      error={"type": "provider.unknown", "message": SAFEGUARD_ERROR})
+        elif script == "flag-word":
+            self.add_assistant(sid, self.reply)
+            self.emit(sid, "session.text.ended", text=self.reply)
             self.emit(sid, "session.step.ended", finish="stop")
             self.running[sid] = False
             self.mark(sid, busy=False)
