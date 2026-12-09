@@ -157,6 +157,22 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       `ledger/state/areas/accounts.md` was not readable from the dev pod, so
       this was built from the request's summary: check it against the spec
 
+### 8. Browser sign-in view and secret page in the container (branch: wip/browser-view)
+- [x] image: xvfb, x11vnc, novnc, websockify; /tmp/.X11-unix made (non-root
+      Xvfb cannot, and with -nolisten tcp it then has no socket at all)
+- [x] the supervisor already runs bin/herald-browser and bin/herald-secrets
+      from the launchd table once `surfaces.browser_view.url` /
+      `surfaces.secret_intake.url` are set; no systemd involved (verified)
+- [x] `surfaces.*.bind` (lib/herald/bindaddr.py; env HERALD_SURFACES_BIND):
+      127.0.0.1 default, 0.0.0.0, `pod`, or a private address; public refused
+- [x] the view page relays `/vnc/` to websockify on 127.0.0.1:6093, so one
+      port (8793) carries the view and the live screen; x11vnc and websockify
+      never leave loopback; `/healthz` on 8793 and 8792
+- [x] herald-browser replaces a headless profile browser started before it
+      (nothing unfinished in it) with a headed one
+- [ ] homelab: private ingress for 8793 and 8792, URLs and binds in the
+      ConfigMap (deploy/README.md "Ports")
+
 ## Branch state (updated 2026-12-04, evening)
 
 All four branches are merged into `main` (wip/opencode c51c24e, wip/ext

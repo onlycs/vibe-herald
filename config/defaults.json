@@ -365,14 +365,18 @@
     "secret_intake": {
       "_comment": "The one-time page a secret is pasted into (`herald secret request`). bin/herald-secrets listens on 127.0.0.1:port; `url` is where the user's phone reaches it, e.g. through `tailscale serve`. Off until url is set.",
       "url": null,
-      "port": 8792
+      "port": 8792,
+      "_bind_comment": "Where it listens: 127.0.0.1 (default), 0.0.0.0 or pod (the pod's address, $POD_IP) when an ingress in a cluster must reach it, or a private address. A public address is refused. HERALD_SURFACES_BIND overrides this and browser_view.bind.",
+      "bind": "127.0.0.1"
     },
     "browser_view": {
       "_comment": "The page the user drives the server's browser from, for signing in to sites (`herald browse login`). bin/herald-browser listens on 127.0.0.1:port; `url` is where the user's phone reaches it, e.g. through `tailscale serve`. The browser service is off until url is set; `herald browse` still works without it, headless.",
       "url": null,
       "port": 8793,
+      "_bind_comment": "Where the view page listens, as for secret_intake.bind. x11vnc and websockify always stay on 127.0.0.1; the page relays vnc_path to websockify, so this one port carries the live screen too.",
+      "bind": "127.0.0.1",
       "vnc_path": "/vnc",
-      "_vnc_comment": "With x11vnc and noVNC installed, login links open a live screen through websockify on 127.0.0.1:browser.ws_port, which must be reachable at url + vnc_path (e.g. `tailscale serve --https=8449 --set-path /vnc http://127.0.0.1:6093`)."
+      "_vnc_comment": "With x11vnc and noVNC installed, login links open a live screen through websockify on 127.0.0.1:browser.ws_port. The view page relays url + vnc_path to it, so putting the view page's port behind url is enough; a proxy that sends vnc_path to websockify directly (`tailscale serve --set-path /vnc http://127.0.0.1:6093`) also works."
     }
   }
 }

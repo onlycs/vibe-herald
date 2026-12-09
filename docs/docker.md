@@ -52,9 +52,14 @@ and expects an OpenCode server reachable from the container.
 
 ## What does not work in it
 
-The browser runs headless: `herald browse login` (handing a tab to a person on
-a live screen) needs Xvfb, x11vnc, websockify and an ingress, none of which is
-in the image.
+The browser runs headless until `surfaces.browser_view.url` is set. Then the
+supervisor runs `bin/herald-browser` (and `bin/herald-secrets` once
+`surfaces.secret_intake.url` is set; neither needs systemd): the profile
+browser moves into Xvfb, x11vnc and websockify/noVNC (all in the image) serve
+its screen on 127.0.0.1, and the view page on 8793 relays `/vnc/` to them. In
+a pod set `surfaces.browser_view.bind` and `surfaces.secret_intake.bind` to
+`0.0.0.0` so a Service reaches 8793 and 8792; see deploy/README.md for what to
+expose (privately).
 
 Private sessions have no bubblewrap sandbox unless the pod allows user
 namespaces; the private shell then accepts only read-only commands (see
