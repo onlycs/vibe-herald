@@ -170,6 +170,10 @@ Keep it current: tick items as they land on `main`, add commit hashes.
       never leave loopback; `/healthz` on 8793 and 8792
 - [x] herald-browser replaces a headless profile browser started before it
       (nothing unfinished in it) with a headed one
+- [x] CI smoke test of the built image before it is pushed (docker/smoke.sh:
+      real entrypoint and supervisor, dummy URLs, bind 0.0.0.0; 8793/8792
+      answer on the container IP, 6093/5993 only on loopback, a link's token
+      reaches x11vnc through 8793/vnc/ and a wrong one does not)
 - [ ] homelab: private ingress for 8793 and 8792, URLs and binds in the
       ConfigMap (deploy/README.md "Ports")
 

@@ -49,6 +49,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Build once into the local daemon and smoke-test it (the sign-in view
+      # and secret page under the supervisor, docker/smoke.sh); the push
+      # below reuses the cached layers, so nothing untested is published.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            HERALD_COMMIT=${{ github.sha }}
+          tags: vibe-herald:smoke
+          cache-from: type=gha
+      - name: Smoke test
+        run: docker/smoke.sh vibe-herald:smoke
       - uses: docker/build-push-action@v6
         with:
           context: .
