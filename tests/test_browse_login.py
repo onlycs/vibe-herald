@@ -271,8 +271,10 @@ class InBrowser(unittest.IsolatedAsyncioTestCase):
         await self.page.evaluate("window.result = null")
         await self.page.click("#b")
         await self.page.wait_for_function("window.result", timeout=20000)
-        self.assertEqual((await self.page.evaluate("window.result")).get("error"), "NotAllowedError",
-                         "after removal the passkey is gone")
+        # Gone: no authenticator answers. Which error says so depends on the
+        # build (NotAllowedError here, NotSupportedError in CI's headless shell).
+        self.assertIn((await self.page.evaluate("window.result")).get("error"),
+                      ("NotAllowedError", "NotSupportedError"), "after removal the passkey is gone")
 
     async def test_site_session_round_trip(self):
         home = pathlib.Path(tempfile.mkdtemp())
