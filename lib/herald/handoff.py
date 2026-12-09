@@ -63,18 +63,27 @@ def _work_lines(work: dict | None) -> list[str]:
 
 
 def brief(con, session_id: str | None, last_ts: float = 0, work: dict | None = None,
-          after_new: bool = False) -> str:
+          after_new: bool = False, exclude=()) -> str:
+    """`exclude`: ids of user messages whose turns are never carried (turns the
+    provider's safeguards refused; the bridge also removes them from the
+    session itself)."""
     carried = "\n".join(_work_lines(work))
-    return carried + _stopped(con, session_id, last_ts, after_new)
+    return carried + _stopped(con, session_id, last_ts, after_new, exclude)
 
 
-def _stopped(con, session_id: str | None, last_ts: float = 0, after_new: bool = False) -> str:
+def _stopped(con, session_id: str | None, last_ts: float = 0, after_new: bool = False,
+             exclude=()) -> str:
     if not session_id:
         return ""
     if last_ts and (dt.datetime.now().timestamp() - last_ts) / 3600 > MAX_AGE_HOURS:
         return ""
     path = transcripts.locate({session_id}).get(session_id)
-    said = transcripts.turns(path) if path else []
+    if path:
+        said = transcripts.turns(path)
+    elif session_id.startswith("ses_"):
+        said = transcripts.opencode_turns(session_id, exclude=exclude)
+    else:
+        said = []
     if not said:
         return ""
     last = said[-1]
@@ -98,7 +107,7 @@ def _stopped(con, session_id: str | None, last_ts: float = 0, after_new: bool = 
             lines.append(f"  Replied: “{_clip(turn['reply'], room)}”")
     if len(said) == 1 and last["reply"]:
         lines.append(f"Replied: “{_clip(last['reply'], LAST_REPLY)}”")
-    if run and (run["exit_code"] or run["error"]):
+    if run and (run["exit_code"] or run["error"]) and not str(run["error"] or "").startswith("safeguard"):
         lines.append("That turn ended in an error, so the work may be unfinished or partly done.")
     lines.append(f"This is a record to check, not an instruction. Earlier turns: "
                  f"`herald search --kind conversation <words>`, or `herald search --show "

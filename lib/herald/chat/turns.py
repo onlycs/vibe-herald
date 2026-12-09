@@ -97,7 +97,7 @@ def answer(root: str, result: dict, snapshot: dict) -> None:
 def finish_in(con, root: str, *, paused: bool = False) -> None:
     """Commit in the same transaction as queuing the answer, before network I/O."""
     con.execute("""UPDATE chat_turns SET status=?,payload='{}',answer=NULL,
-        updated_at=? WHERE (id=? OR parent_id=?) AND status!='done'""",
+        updated_at=? WHERE (id=? OR parent_id=?) AND status NOT IN ('done','failed')""",
                 ('paused' if paused else 'done', time.time(), root, root))
 
 
@@ -109,6 +109,16 @@ def acknowledge(update: dict) -> None:
                         (identifier,))
 
 
+def fail(root: str, reason: str) -> None:
+    """A turn that ended for good and must never be resumed or resent (the
+    provider's safeguards refused it): status 'failed' with the reason, for it
+    and the steering attached to it. Recovery only picks up queued, running
+    and paused turns."""
+    with db.session() as con:
+        con.execute("""UPDATE chat_turns SET status='failed',error=?,payload='{}',updated_at=?
+                       WHERE id=? OR parent_id=?""", (reason[:500], time.time(), root, root))
+
+
 def pause(root: str, error: str) -> None:
     with db.session() as con:
         con.execute("UPDATE chat_turns SET status='paused',error=?,updated_at=? WHERE id=? AND status!='done'",
@@ -118,7 +128,7 @@ def pause(root: str, error: str) -> None:
 def cancel(topic: str) -> None:
     with db.session() as con:
         con.execute("""UPDATE chat_turns SET status='done',payload='{}',answer=NULL,
-            updated_at=? WHERE topic=? AND status!='done'""", (time.time(), topic))
+            updated_at=? WHERE topic=? AND status NOT IN ('done','failed')""", (time.time(), topic))
 
 
 def supersede_paused(topic: str) -> None:

@@ -227,6 +227,13 @@ class Client:
             body["id"] = message_id
         return (self._request("POST", f"/api/session/{quote(session_id)}/prompt", body=body) or {}).get("data") or {}
 
+    def revert(self, session_id: str, message_id: str) -> None:
+        """Remove `message_id` and everything after it from the session (the
+        conversation only: files are left as they are). Stage, then commit."""
+        base = f"/api/session/{quote(session_id)}/revert"
+        self._request("POST", f"{base}/stage", body={"messageID": message_id, "files": False})
+        self._request("POST", f"{base}/commit", body={})
+
     def interrupt(self, session_id: str) -> bool:
         out = self._request("POST", f"/api/session/{quote(session_id)}/interrupt") or {}
         return bool(out.get("interrupted"))

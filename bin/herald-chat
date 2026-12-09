@@ -1005,7 +1005,8 @@ def orientation_for(ts: dict, fresh: bool) -> str | None:
             if not ts.get("handoff_after_new"):
                 handoff.absorb(ts, ts.get("handoff_from"))
             text += handoff.brief(con, ts.get("handoff_from"), ts.get("last_ts", 0), ts.get("work"),
-                                  after_new=bool(ts.get("handoff_after_new")))
+                                  after_new=bool(ts.get("handoff_after_new")),
+                                  exclude=ts.get("safeguard_reverted") or ())
     except Exception as exc:  # noqa: BLE001
         print(f"orientation unavailable ({type(exc).__name__}: {exc})")
         return None
@@ -1364,6 +1365,7 @@ def handle(update: dict, state: dict) -> None:
                                  f"so I'm continuing on {engine.capitalize()}.")
             _move_to(ts, engine, key, "at limit before the turn")
             reason, resume = "moved provider", None
+    work_named = "request" in (ts.get("work") or {})
     if pv is None and not side:
         handoff.begin(ts, text or "(a file)")
     frozen = update.get("_model_snapshot") or {}
@@ -1479,6 +1481,11 @@ def handle(update: dict, state: dict) -> None:
             ts["session_id"] = result.session_id or ts.get("session_id")
             ts["turns"] = 1 if reason else ts.get("turns", 0) + 1
             ts.pop(limitresume.ATTEMPTS, None)
+        elif getattr(result, "safeguard", None):
+            if not work_named:
+                (ts.get("work") or {}).pop("request", None)     # it named nothing
+            posted += _safeguard_turn(key, ts, result, event, journal_root, pv,
+                                      fresh=bool(reason), resume=resume)
         elif result.cancelled:
             if journal_root:
                 with db.session() as con:
@@ -1498,6 +1505,8 @@ def handle(update: dict, state: dict) -> None:
             elif reason:
                 ts["session_id"] = None
         ts["last_ts"] = time.time()
+        if not getattr(result, "safeguard", None):
+            ts.pop("safeguard_streak", None)
         if not result.ok and not result.cancelled and result.rate_limited and pv is None:
             if getattr(result, "context_tokens", None):
                 ts["context_tokens"] = result.context_tokens
@@ -1509,7 +1518,10 @@ def handle(update: dict, state: dict) -> None:
                                           hard_limit=limitchoice.hard_quota(result.error))
             _checkpoint(state)
         if pv is None:
-            _remember_turn(key, result.session_id or resume, ts, posted, turns_=ts.get("turns", 0))
+            # A flagged turn's messages resume what the session is now (after
+            # the revert), never the refused state.
+            filed = ts.get("session_id") if getattr(result, "safeguard", None) else result.session_id or resume
+            _remember_turn(key, filed, ts, posted, turns_=ts.get("turns", 0))
         if side and result.ok and real_ts.get("session_id") == side.get("parent"):
             # Fold back: the topic's next main turn hears what was answered here,
             # and a reply to this answer resumes the fork (chat_messages).
@@ -1520,6 +1532,57 @@ def handle(update: dict, state: dict) -> None:
             _checkpoint(state)
         if req:
             req.clear()
+
+
+def _safeguard_turn(key: str, ts: dict, result, event: Event, root: str | None, pv: dict | None, *,
+                    fresh: bool, resume: str | None) -> list[str]:
+    """The provider's safeguards refused this turn (think.safeguard).
+
+    The flagged message would otherwise stay in the topic's session and every
+    later message there would be refused too (9 Dec 2026: four in a row). So
+    this turn alone is taken out of the session: the user message that began
+    it and everything after it, steering included, so the session is as it was
+    before the message. Nothing is resent, rephrased or summarised, and no
+    other model or engine is tried: the user decides. The turn is journaled
+    as failed ('failed', never resumed) and its runs row says "safeguard".
+    """
+    sg = result.safeguard
+    session = sg.get("session_id") or result.session_id or resume
+    engine = result.engine or ts.get("engine") or config.default_engine()
+    reverted = engine == "opencode" and think.revert_turn(session, sg.get("message_id"))
+    if sg.get("message_id"):
+        # Never carried into a later session (/new), even if the revert failed.
+        ts["safeguard_reverted"] = [*ts.get("safeguard_reverted", []), sg["message_id"]][-20:]
+    streak = ts.get("safeguard_streak", 0) + 1
+    ts["safeguard_streak"] = streak
+    if reverted and fresh:
+        # This turn's session held only the flagged message (and the
+        # orientation that came with it), so the next message starts a new one.
+        ts["session_id"] = None
+    else:
+        ts["session_id"] = session or ts.get("session_id")
+    who = sg.get("model") or topicstatus.model_name(engine, result.model or ts.get("model"))
+    category = f" (category: {sg['category']})" if sg.get("category") else ""
+    lines = [f"{who}'s safeguards flagged this message{category}, so it got no answer."]
+    if reverted:
+        lines.append("Herald removed it from this conversation, so the conversation is as it "
+                     "was before you sent it.")
+    elif engine == "opencode":
+        lines.append("Herald could not remove it from this conversation, so later messages here "
+                     "may be refused too until you start fresh with /new.")
+    lines.append("You can rephrase it, switch model with /models, or start fresh with /new.")
+    if streak >= 2:
+        lines.append("This is the second message in a row it flagged here, so the earlier "
+                     "conversation is probably what triggers it, not just this message. "
+                     "/new starts fresh, without the flagged messages.")
+    reason = think.safeguard_reason(sg)
+    print(f"[{key}] {reason}; {'reverted' if reverted else 'not reverted'} "
+          f"{sg.get('message_id')} in {session}")
+    posted = send(key, "\n\n".join(lines), durable=pv is None, session_id=ts.get("session_id"),
+                  turn_root=root, reply_to=event.message_id)
+    if root:
+        turns.fail(root, reason)
+    return posted
 
 
 # -- settings commands -------------------------------------------------------

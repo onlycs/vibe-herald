@@ -879,6 +879,38 @@ B9. **Browser in the image.** Playwright and its Chromium are in the image
     another Chromium (used to test on the Alpine dev pod); the image does not
     set it.
 
+### Safeguard flags (wip/safeguard-revert)
+
+SG1. Detection (`think.safeguard`): an OpenCode execution failure whose error
+     (the execution.failed event, or an assistant/idle message's error)
+     contains "safeguards flagged"; nothing broader. Records the `Details:
+     [..]` category, the `req_..` request id and the model name the provider
+     used. `Result.safeguard` carries them plus the user message that began
+     the turn. Never counted as a rate limit, never retried; `anchors._ping`
+     does not fall back to another model on it. runs.error starts
+     `safeguard [<category>] <request id>`. `herald think` and cycles just
+     fail with that reason (a one-shot session has nothing to revert).
+SG2. Chat (`_safeguard_turn`): `think.revert_turn` stages a revert to the
+     turn's first user message (files false) and commits, so the topic's
+     session is as before that message; steering delivered into the turn goes
+     with it, earlier turns are untouched. The reply quotes the user's
+     message: the model's safeguards flagged it (category), Herald removed it,
+     rephrase / `/models` / `/new`. The journal row is status `failed` with the
+     reason (recovery ignores `failed`, so it is never resent); the reaction
+     is cleared. No resend, rephrase, split, summary or model/engine switch.
+     A flagged first turn of a fresh session leaves `session_id` None (the
+     reverted session lost its orientation with the message). A failed revert
+     is said plainly, with /new suggested.
+SG3. Two flags in a row in one topic (`safeguard_streak`, reset by any other
+     outcome): the reply says the earlier conversation is probably the
+     trigger and suggests /new.
+SG4. `/new` carry-over: handoff read transcript files only, and OpenCode keeps
+     none, so for OpenCode topics nothing was carried at all. It now reads the
+     session's turns from the server (`transcripts.opencode_turns`), which no
+     longer holds a reverted turn, and also skips the user messages listed in
+     `safeguard_reverted` (and their replies) in case a revert failed. A
+     safeguard error on the last run does not add "ended in an error".
+
 ## Needs from Angad
 
 - Bitwarden: `herald config set bitwarden.server_url https://<vaultwarden>`,

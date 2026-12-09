@@ -172,7 +172,8 @@ def _ping(engine: str, *, account: str | None = None) -> think.Result:
 
     result = call(model)
     # A plan may not offer the cheap model. Its usual one opens the window too.
-    return call(None) if model and not result.ok and not result.rate_limited else result
+    retry = model and not result.ok and not result.rate_limited and not result.safeguard
+    return call(None) if retry else result
 
 
 def maintain(con, snapshots: dict[str, dict], plan: dict | None,
