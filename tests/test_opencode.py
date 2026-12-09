@@ -132,7 +132,8 @@ class FakeOpenCode:
                 if parts[3:] == ["prompt"]:
                     fake.n += 1
                     mid = f"msg_{fake.n:04d}"
-                    fake.sessions[sid]["messages"].append({"id": mid, "type": "user", "text": body["text"]})
+                    fake.sessions[sid]["messages"].append({"id": mid, "type": "user", "text": body["text"],
+                                                           "time": {"created": fake.now_ms()}})
                     threading.Thread(target=fake.play, args=(sid, mid, body["text"]), daemon=True).start()
                     return self._json(200, {"data": {"id": mid, "delivery": body.get("delivery")}})
                 if parts[3:] == ["interrupt"]:
@@ -176,11 +177,28 @@ class FakeOpenCode:
             for q in self.listeners:
                 q.put(ev)
 
-    def add_assistant(self, sid, text, rate="allowed"):
+    @staticmethod
+    def now_ms():
+        return int(time.time() * 1000)
+
+    def mark(self, sid, *, busy=None):
+        """Session times as the real server keeps them (ms): busy when a turn
+        starts, idle when it ends, updated on any activity."""
+        t = self.sessions[sid]["info"].setdefault("time", {})
+        now = self.now_ms()
+        t["updated"] = now
+        if busy is True:
+            t["busy"] = now
+        elif busy is False:
+            t["idle"] = max(now, t.get("busy", 0) + 1)
+
+    def add_assistant(self, sid, text, rate="allowed", tools=()):
         self.n += 1
+        self.mark(sid)
         self.sessions[sid]["messages"].append({
-            "id": f"msg_{self.n:04d}", "type": "assistant",
-            "content": [{"type": "text", "text": text}] if text else [],
+            "id": f"msg_{self.n:04d}", "type": "assistant", "time": {"created": self.now_ms()},
+            "content": [{"type": "tool", "name": name, "state": {"status": "completed", "input": {"command": cmd}}}
+                        for name, cmd in tools] + ([{"type": "text", "text": text}] if text else []),
             "tokens": {"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 100, "write": 20}},
             "cost": 0.01, "native": {"rateLimit": {"status": rate}}})
 
@@ -193,6 +211,7 @@ class FakeOpenCode:
         if busy:
             return
         self.running[sid] = True
+        self.mark(sid, busy=True)
         self.emit(sid, "session.execution.started")
         script = self.script
         if "JSON" in text and "Reply again" in text:
@@ -211,32 +230,39 @@ class FakeOpenCode:
             self.add_assistant(sid, reply)
             self.emit(sid, "session.step.ended", finish="stop")
             self.running[sid] = False
+            self.mark(sid, busy=False)
             self.emit(sid, "session.execution.succeeded")
         elif script == "hang":
             self.emit(sid, "session.tool.called", id="t1", input={"command": "sleep 600"})
+            self.add_assistant(sid, "Working on it.", tools=[("shell", "sleep 600")])
             self.interrupted.wait(10)
             self.running[sid] = False
+            self.mark(sid, busy=False)
             self.emit(sid, "session.execution.interrupted")
         elif script == "bad-json":
             self.add_assistant(sid, "Sure! Here it is: not json")
             self.emit(sid, "session.step.ended", finish="stop")
             self.running[sid] = False
+            self.mark(sid, busy=False)
             self.emit(sid, "session.execution.succeeded")
         elif script == "json-fixed":
             self.add_assistant(sid, '{"count": 3}')
             self.emit(sid, "session.step.ended", finish="stop")
             self.running[sid] = False
+            self.mark(sid, busy=False)
             self.emit(sid, "session.execution.succeeded")
         elif script == "rewrite":
             self.add_assistant(sid, "Plain rewrite.")
             self.emit(sid, "session.step.ended", finish="stop")
             self.running[sid] = False
+            self.mark(sid, busy=False)
             self.emit(sid, "session.execution.succeeded")
         elif script == "limited":
             self.add_assistant(sid, "", rate="rejected")
             self.emit(sid, "session.step.ended", finish="error",
                       native={"rateLimit": {"status": "rejected"}})
             self.running[sid] = False
+            self.mark(sid, busy=False)
             self.emit(sid, "session.execution.failed", error={"message": "usage limit reached"})
 
     def close(self):

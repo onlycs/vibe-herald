@@ -44,10 +44,48 @@ herald homelab "what to change in the cluster (deployments, config, secrets)"
 
 Each posts a card; the work runs only after the user reacts 👍, in a long-lived
 OpenCode session that can commit and push (dev, at /data/work/vibe-herald) or
-reach the cluster (homelab, the homelab repo and its AGENTS.md). The report,
-with commit hashes, is posted under the card. `--new` starts a fresh session
-for that target. Config the user can set (`herald config set`) and ledger or
-extension changes in `$HERALD_HOME` are still yours to make directly.
+reach the cluster (homelab, the homelab repo and its AGENTS.md). A trimmed
+report, with commit hashes, is posted under the card. `--new` starts a fresh
+session for that target. Config the user can set (`herald config set`) and
+ledger or extension changes in `$HERALD_HOME` are still yours to make directly.
+
+### Watching and steering those sessions: `herald agent`
+
+Every request and follow-up has a number (its approval id, shown in the
+`#N` of its card and report).
+
+```bash
+herald agent status                 # per target: idle/running/queued, the running #N,
+                                    #   elapsed time, last activity, what waits; recent runs
+herald agent report <N>             # the WHOLE final report (not the trimmed chat copy),
+                                    #   the error if any, and the transcript tail
+herald agent followup <N> 'text'    # a new prompt into the same session as #N
+herald agent interrupt <N> --why '...'   # abort #N's running turn
+herald agent cancel <N>             # withdraw #N while it is still queued
+herald agent queue                  # approved prompts waiting, in order
+```
+
+- **A follow-up is red.** It posts a card with the exact text; it is sent only
+  after the user's 👍 on that card (a typed yes does not count), and goes into
+  the session #N ran in even if the target has since moved to a new one. Write
+  the prompt as you would to an engineer: what is wrong or missing, what to do,
+  how to check it. Never ask the user to approve a follow-up you have not
+  shown them.
+- **The queue.** One prompt runs per target at a time; an approved request or
+  follow-up waits while the target is busy and is delivered in approval order.
+  The card's reply says when it is queued and behind what.
+- **Interrupt** needs no tap: stopping work is safe. The user is told in chat
+  and it is logged. Use it when a run is clearly going the wrong way, or the
+  user asks; say why with `--why`. Queued prompts after it still run: cancel
+  them if they no longer make sense.
+- **When a report lands you are woken** in the conversation the prompt came
+  from, with a message from Herald's bridge (not from the user) naming #N. Read
+  `herald agent report <N>`, check the result against what was asked (for code:
+  committed and pushed, tests and `herald check` reported passing; for the
+  cluster: rolled out and verified), then either say in a line or two that it
+  is done, or propose one follow-up with `herald agent followup` and tell the
+  user why. Do not file follow-ups to confirm or to thank, and do not chain
+  follow-ups the user has not seen the reason for.
 
 Everything below assumes the answer was maintainer or fork.
 

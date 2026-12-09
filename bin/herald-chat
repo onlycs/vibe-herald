@@ -2826,32 +2826,123 @@ def _devwork_decision(card: dict, data: str, by: str) -> None:
     if not approve:
         close_card(card, "rejected")
         return
-    close_card(card, "approved; running")
+    close_card(card, "approved")
     threading.Thread(target=_run_devwork, args=(approval_id, card), daemon=True,
                      name=f"devwork-{approval_id}").start()
 
 
 def _run_devwork(approval_id: int, card: dict) -> None:
+    """Queue the approved prompt, say so if it waits, and run the queue."""
     key = key_for(card["transport"], card["conversation"])
     try:
-        red.execute(approval_id, actor="chat")      # posts the report itself
+        red.execute(approval_id, actor="chat")      # joins agent_runs as queued
     except Exception as exc:  # noqa: BLE001 -- never dropped silently
-        send(key, f"{card['code']}: the request could not run: {type(exc).__name__}: {exc}")
+        send(key, f"{card['code']}: the request could not be queued: {type(exc).__name__}: {exc}")
+        return
+    row = devwork.get(approval_id)
+    if row is None:
+        return
+    busy = devwork.running(row["target"])
+    if busy and busy["id"] != row["id"]:
+        ahead = [r["id"] for r in devwork.queued(row["target"]) if r["id"] != row["id"]
+                 and (r["queued_at"], r["id"]) < (row["queued_at"], row["id"])]
+        chat.send(key, f"#{row['id']} is queued: the {row['target']} session is busy with #{busy['id']}"
+                       + (f", then {', '.join(f'#{i}' for i in ahead)}" if ahead else "")
+                       + f". `herald agent cancel {row['id']}` withdraws it before it starts.",
+                  reply_to=card["message_id"])
+    _pump_devwork(row["target"])
+
+
+def _pump_devwork(target: str) -> None:
+    devwork.pump(target, on_finished=_devwork_finished)
+
+
+def _devwork_finished(row: dict, result: dict) -> None:
+    """Post the trimmed report under the prompt's card, then wake Herald in
+    the conversation the prompt came from."""
+    p = {"target": row["target"], "parent": row["parent"]}
+    topic = row.get("topic") if row.get("topic") and ":" in str(row.get("topic")) else chat.home_topic()
+    if not topic:
+        return
+    chat.send(topic, devwork.report(p, result, row["id"]), reply_to=row.get("card_message"))
+    _wake_for_report(topic, row)
+
+
+def _wake_for_report(key: str, row: dict) -> None:
+    """A turn in the originating conversation, without a message from the
+    owner, so Herald can check the report and propose a follow-up. Every
+    follow-up it files still needs the owner's 👍."""
+    if config.get("devwork.wake", True) is False or key in _private or row["state"] == "cancelled":
+        return
+    state = _BRIDGE_STATE.get("state")
+    if state is None:
+        return
+    transport, conversation = split_key(key)
+    fake = {"id": None, "_trusted": True,
+            "event": Event(transport=transport, conversation=conversation, text=devwork.wake_text(row),
+                           ts=time.time(), sender=owner_of(key) or "").to_dict()}
+
+    def run():
+        try:
+            if not _try_steer(fake, key, state):
+                with _lock_for(key):
+                    handle(fake, state)
+        except Exception as e:  # noqa: BLE001
+            print(f"devwork wake error [{key}]: {e}", file=sys.stderr)
+    threading.Thread(target=run, daemon=True, name=f"devwork-wake-{row['id']}").start()
+
+
+_BRIDGE_STATE: dict = {}
+
+
+def _devwork_interrupts() -> None:
+    """Abort the turns `herald agent interrupt` asked for, and say so."""
+    for row in devwork.due_interrupts():
+        try:
+            if not devwork.send_interrupt(row):
+                continue
+        except Exception as exc:  # noqa: BLE001
+            print(f"devwork interrupt #{row['id']}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            continue
+        topic = row.get("topic") if row.get("topic") and ":" in str(row.get("topic")) else chat.home_topic()
+        if topic:
+            waiting = [f"#{r['id']}" for r in devwork.queued(row["target"])]
+            chat.send(topic, f"Stopped {row['target']} #{row['id']} ({devwork._first_line(row['text'])}): "
+                             f"interrupted by {row.get('interrupt_by') or 'Herald'}."
+                             + (f" Still queued, and next: {', '.join(waiting)} "
+                                f"(`herald agent cancel <id>` withdraws one)." if waiting else ""),
+                      reply_to=row.get("card_message"))
 
 
 def _devwork_loop() -> None:
-    """Post cards for requests filed elsewhere (`herald dev` in a session's
-    shell), expire old ones, and pick up runs a restart interrupted."""
+    """Post cards for prompts filed elsewhere (`herald dev`, `herald agent
+    followup` in a session's shell), expire old ones, act on interrupts,
+    keep running rows' activity fresh, and run queues (including runs a
+    restart interrupted)."""
     for approval_id, info in list(devwork.pending_runs().items()):
         threading.Thread(target=_resume_devwork, args=(int(approval_id), info), daemon=True).start()
+    last_slow = 0.0
     while True:
         try:
-            devwork.expire_old()
-            for row in devwork.unposted():
-                _post_devwork_card(row)
+            _devwork_interrupts()
+            if time.monotonic() - last_slow >= 15:
+                last_slow = time.monotonic()
+                devwork.expire_old()
+                for row in devwork.unposted():
+                    _post_devwork_card(row)
+                for target in devwork.KINDS:
+                    run = devwork.running(target)
+                    if run:
+                        try:
+                            devwork.refresh(run)
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"devwork refresh #{run['id']}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    if (run or devwork.queued(target)) and not devwork.pumping(target):
+                        threading.Thread(target=_pump_devwork, args=(target,), daemon=True,
+                                         name=f"devwork-pump-{target}").start()
         except Exception as exc:  # noqa: BLE001
             print(f"devwork: {type(exc).__name__}: {exc}", file=sys.stderr)
-        time.sleep(15)
+        time.sleep(3)
 
 
 def _resume_devwork(approval_id: int, info: dict) -> None:
@@ -2979,6 +3070,7 @@ def main() -> int:
     if swept:
         print(f"deleted {swept} private session(s) left by the last run")
     state = load_state()
+    _BRIDGE_STATE["state"] = state
     print(f"herald-chat up on {', '.join(names)} "
           f"({len(state.get('threads', {}))} conversation(s))", flush=True)
     threading.Thread(target=_resume_after_limits, args=(state,), daemon=True).start()

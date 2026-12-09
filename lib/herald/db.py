@@ -338,6 +338,40 @@ CREATE TABLE IF NOT EXISTS chat_log (
 CREATE INDEX IF NOT EXISTS idx_chat_log_ts ON chat_log (ts);
 CREATE INDEX IF NOT EXISTS idx_chat_log_message ON chat_log (transport, conversation, message_id);
 
+-- Work handed to the dev and homelab agent sessions (lib/herald/devwork.py,
+-- `herald agent`). One row per approved prompt: a request (dev.request,
+-- homelab.request) or a follow-up into a session (agent.followup); `id` is its
+-- approval. Rows wait as queued while their target is busy and run one at a
+-- time per target, oldest first. The chat bridge (the only process with the
+-- OpenCode password) runs them and keeps state, activity, the transcript tail
+-- and the full report here; `herald agent` reads it from any process.
+CREATE TABLE IF NOT EXISTS agent_runs (
+    id            INTEGER PRIMARY KEY,   -- the approval id
+    target        TEXT NOT NULL,         -- dev | homelab
+    kind          TEXT NOT NULL,         -- request | followup
+    parent        INTEGER,               -- a follow-up: the run whose session it continues
+    session_id    TEXT,                  -- the OpenCode session, once known
+    new_session   INTEGER NOT NULL DEFAULT 0,
+    text          TEXT NOT NULL,         -- the prompt, as approved
+    asker         TEXT,
+    topic         TEXT,                  -- the chat topic it came from
+    card_message  TEXT,
+    state         TEXT NOT NULL,         -- queued, running, done, failed, interrupted, cancelled
+    queued_at     REAL NOT NULL,
+    started_at    REAL,
+    finished_at   REAL,
+    last_activity REAL,
+    first_message TEXT,                  -- the prompt's message id in the session
+    report        TEXT,                  -- the whole final reply
+    error         TEXT,
+    tail          TEXT,                  -- the transcript's end, rendered
+    interrupt_at  REAL,                  -- `herald agent interrupt` asked
+    interrupt_by  TEXT,
+    interrupt_done REAL,                 -- the bridge sent the abort
+    cancel_by     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_state ON agent_runs (target, state, queued_at);
+
 -- Small transport state that must survive restarts: a Matrix sync token, the
 -- last Signal event id, the owner's home room, topic names.
 CREATE TABLE IF NOT EXISTS chat_state (

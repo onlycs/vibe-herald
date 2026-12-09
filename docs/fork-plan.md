@@ -177,6 +177,13 @@ Keep it current: tick items as they land on `main`, add commit hashes.
 - [ ] homelab: private ingress for 8793 and 8792, URLs and binds in the
       ConfigMap (deploy/README.md "Ports")
 
+### 9. Agent session control (branch: wip/agent-control)
+- [x] `herald agent status|report|interrupt|followup|cancel|queue`, the
+      `agent_runs` queue, wake-up turn on reports (D5); herald-self skill
+- [x] tests: tests/test_agent_sessions.py (bridge with a stand-in run; pump,
+      interrupt, follow-up session and restart collection against the fake
+      OpenCode server; the CLI), tests/test_devwork.py updated
+
 ## Branch state (updated 2026-12-04, evening)
 
 All four branches are merged into `main` (wip/opencode c51c24e, wip/ext
@@ -649,6 +656,28 @@ D4. Report: final message trimmed to ~1500 chars (links removed when long) +
     commit hashes, as a reply to the card; failures (error, usage limit, 8 h
     still running) reported the same way. A run in flight survives a bridge
     restart (`devwork.pending` in chat_state; `think.delegate_collect`).
+
+D5. **`herald agent`** (wip/agent-control). Approved prompts become rows of
+    `agent_runs` (id = approval id): state queued, running, done, failed,
+    interrupted or cancelled. The bridge runs one row per target at a time,
+    oldest approval first (`devwork.pump`); a row left running by a restart is
+    collected (`delegate_collect`), never sent twice. Everything `herald agent`
+    does is a read or a conditional UPDATE of that table, so it works from
+    herald-mcp's shell without the OpenCode password; the bridge does the
+    OpenCode side. `status` (state, running id, elapsed, last activity from
+    the session's `time.updated`, queue), `report` (whole reply, error,
+    transcript tail rendered from the session's messages, refreshed every
+    15 s while running), `cancel` (queued only; amber action), `interrupt`
+    (no tap: the bridge calls `/interrupt` within 3 s, posts a notice under
+    the card, logs an amber `agent.interrupt`; later queued rows still run),
+    `followup` (new kind `agent.followup`, reaction-only like dev.request,
+    card shows the exact text; goes into the session of the run it follows,
+    and does not move the target's current session). When a run finishes the
+    bridge posts the trimmed report under its card and wakes a turn in the
+    originating topic with a bridge-authored message (`devwork.wake_text`;
+    `devwork.wake: false` turns it off; never in a private conversation).
+    Requests are now serialized per target where before each approval sent
+    its prompt at once with OpenCode's server-side queue.
 
 ### Chat status as reactions, parallel turns (wip/reactions)
 
