@@ -73,7 +73,7 @@ class Approving(BridgeCase):
         self.runs = []
         self.result = {"ok": True, "text": "Done; committed abc1234.", "session_id": "ses_dev"}
 
-        def fake_run(p, approval_id=None):
+        def fake_run(p, approval_id=None, **kw):
             self.runs.append((p, approval_id))
             return self.result
         p = mock.patch.object(devwork, "run", side_effect=fake_run)
@@ -116,7 +116,7 @@ class Approving(BridgeCase):
         p, aid = self.runs[0]
         self.assertEqual(p["request"], "fix the backoff")
         self.assertEqual(approvals.get(aid)["state"], "done")
-        report_mid = next(mid for conv, text, mid in self.signal.sent if text.startswith("dev finished"))
+        report_mid = next(mid for conv, text, mid in self.signal.sent if text.startswith(f"dev #{aid} finished"))
         self.assertEqual(self.signal.reply_to[report_mid], card["message_id"])
         self.assertIn("Commits: abc1234", self.signal.texts()[-1])
         from herald import db
@@ -170,8 +170,9 @@ class Approving(BridgeCase):
         self.result = {"ok": False, "error": "OpenCode unreachable", "session_id": None}
         card = self.file_and_post()
         self.react(card, "👍")
-        self.assertIn("dev did not finish", self.texts()[-1])
-        self.assertIn("OpenCode unreachable", self.texts()[-1])
+        report = next(t for t in self.texts() if "did not finish" in t)
+        self.assertRegex(report, r"^dev #\d+ did not finish")
+        self.assertIn("OpenCode unreachable", report)
 
 
 class Dispatch(unittest.TestCase):
@@ -208,7 +209,6 @@ class Dispatch(unittest.TestCase):
         self.assertIn("docs/fork-plan.md", prompts[0]["text"])     # preface on first use only
         self.assertNotIn("docs/fork-plan.md", prompts[1]["text"])
         self.assertEqual(self.state["devwork.dev.session"], r1["session_id"])
-        self.assertEqual(self.state.get("devwork.pending"), {})
 
     def test_homelab_clones_on_first_use_and_prefaces_agents_md(self):
         from herald import opencode

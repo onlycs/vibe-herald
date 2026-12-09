@@ -368,28 +368,21 @@ def _render_devwork(p: dict) -> str:
 
 
 def _perform_devwork(p: dict) -> tuple[str, str]:
-    """Runs in the chat bridge (the only process with the OpenCode password),
-    after the owner's 👍 on the card. Posts the report as a reply to the card."""
-    from . import chat, devwork  # noqa: PLC0415
+    """After the owner's 👍 on its card: the prompt joins its target's queue
+    (agent_runs). The chat bridge runs the queue, one prompt per target at a
+    time, and posts each report as a reply to its card (devwork.pump)."""
+    from . import devwork  # noqa: PLC0415
     approval_id = acting()
-    try:
-        result = devwork.run(p, approval_id=approval_id)
-    except Exception as exc:  # noqa: BLE001 -- reported, never dropped
-        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "session_id": None}
-    text = devwork.report(p, result)
-    topic = p.get("topic") or chat.home_topic()
-    if topic:
-        chat.send(topic, text, reply_to=p.get("card_message"))
-    target = p.get("target")
-    outcome = "finished" if result.get("ok") else "failed"
-    return (f"{target} request {outcome}: {p.get('request', '')[:80]}",
-            f"opencode:{result.get('session_id') or '?'}")
+    row = devwork.enqueue(p, approval_id)
+    what = f"{row['target']} follow-up to #{row['parent']}" if row["kind"] == "followup" else f"{row['target']} request"
+    return (f"queued {what} #{row['id']}: {p.get('request', '')[:80]}", f"agent:{row['id']}")
 
 
 KINDS = {
     "mail.send": (_render_mail, _perform_mail),
     "dev.request": (_render_devwork, _perform_devwork),
     "homelab.request": (_render_devwork, _perform_devwork),
+    "agent.followup": (_render_devwork, _perform_devwork),
     "drill": (_render_drill, _perform_drill),
     "safety.allow": (_render_safety_allow, _perform_safety_allow),
     "github.pr": (_render_pr, _perform_pr),
@@ -399,7 +392,7 @@ KINDS = {
 
 
 #: Kinds that only the owner's 👍 reaction on their card can approve.
-REACTION_ONLY = {"dev.request", "homelab.request"}
+REACTION_ONLY = {"dev.request", "homelab.request", "agent.followup"}
 
 _EXTENSION_KINDS: dict | None = None
 

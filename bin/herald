@@ -1931,6 +1931,142 @@ def cmd_devwork(args) -> int:
     return 0
 
 
+def _ago(ts, now=None) -> str:
+    if not ts:
+        return "-"
+    secs = max(0, (now or time.time()) - float(ts))
+    if secs < 90:
+        return f"{secs:.0f}s"
+    if secs < 5400:
+        return f"{secs / 60:.0f}m"
+    if secs < 2 * 86400:
+        return f"{secs / 3600:.1f}h"
+    return f"{secs / 86400:.0f}d"
+
+
+def _agent_line(r: dict) -> str:
+    from herald import devwork  # noqa: PLC0415
+    what = f"follow-up to #{r['parent']}" if r["kind"] == "followup" else "request"
+    return f"#{r['id']} {what}: {devwork._first_line(r['text'], 80)}"
+
+
+def cmd_agent(args) -> int:
+    """The dev and homelab agent sessions: what they are doing, their
+    reports, stopping a turn, follow-ups and the queue (lib/herald/devwork.py).
+    Reads and asks through the database; the chat bridge does the OpenCode
+    side, so this works from any shell."""
+    from herald import devwork, notify  # noqa: PLC0415
+    op = args.op
+    asker = devwork.asker_from_env()
+    if op == "status":
+        rows = devwork.status()
+        if args.json:
+            print(json.dumps({"sessions": rows, "recent": devwork.recent(args.recent)}, indent=1, default=str))
+            return 0
+        for st in rows:
+            run = st["run"]
+            head = f"{st['target']:<8} {st['state']:<8} session {st['session'] or '(none yet)'}"
+            if run:
+                head += (f"\n         running #{run['id']} for {_ago(run['started_at'])}, last activity "
+                         f"{_ago(run['last_activity'])} ago: {_agent_line(run)}")
+                if run.get("interrupt_at"):
+                    head += f"\n         interrupt asked {_ago(run['interrupt_at'])} ago" + \
+                            (" and sent" if run.get("interrupt_done") else ", not sent yet")
+            print(head)
+            for i, q in enumerate(st["queue"], 1):
+                print(f"         queued {i}: {_agent_line(q)} (approved {_ago(q['queued_at'])} ago)")
+        recent = devwork.recent(args.recent)
+        if recent:
+            print("recent:")
+            for r in recent:
+                print(f"  {r['target']:<8} {r['state']:<11} {_ago(r['finished_at'])} ago  {_agent_line(r)}")
+        return 0
+    if op == "queue":
+        rows = devwork.queued()
+        for r in rows:
+            print(f"{r['target']:<8} {_agent_line(r)} (approved {_ago(r['queued_at'])} ago)")
+        if not rows:
+            print("nothing queued")
+        return 0
+    if op == "report":
+        r = devwork.get(args.id)
+        if r is None:
+            print(f"no agent run #{args.id}", file=sys.stderr)
+            return 1
+        when = lambda t: dt.datetime.fromtimestamp(t).strftime("%a %d %b %H:%M:%S") if t else "-"  # noqa: E731
+        print(f"#{r['id']}  {r['target']} {r['kind']}  {r['state']}  session {r['session_id'] or '-'}")
+        if r["parent"]:
+            print(f"follows #{r['parent']}")
+        print(f"asked by {r['asker'] or '-'}; approved {when(r['queued_at'])}, started {when(r['started_at'])}, "
+              f"finished {when(r['finished_at'])}, last activity {when(r['last_activity'])}")
+        if r["started_at"]:
+            print(f"elapsed {_ago(r['started_at'], r['finished_at'] or time.time())}")
+        if r["interrupt_at"]:
+            print(f"interrupt asked by {r['interrupt_by']} at {when(r['interrupt_at'])}")
+        if r["cancel_by"]:
+            print(f"cancelled by {r['cancel_by']}")
+        print("\n--- prompt ---\n" + r["text"])
+        if r["state"] in ("queued", "running"):
+            print(f"\n--- final report ---\n(not yet: {r['state']})")
+        else:
+            print("\n--- final report ---\n" + ((r["report"] or "").strip() or "(no reply text)"))
+            if r["error"]:
+                print(f"\nerror: {r['error']}")
+            hashes = devwork.commits(r["report"] or "")
+            if hashes:
+                print("commits: " + ", ".join(hashes))
+        if not args.no_tail:
+            print("\n--- transcript tail" + (" (refreshed every 15 s while it runs)" if r["state"] == "running" else "")
+                  + " ---\n" + ((r["tail"] or "").strip() or "(none recorded)"))
+        return 0
+    if op == "interrupt":
+        try:
+            r = devwork.request_interrupt(args.id, by=asker + (f": {args.why}" if args.why else ""))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        deadline = time.time() + args.wait
+        while time.time() < deadline and not (devwork.get(args.id) or {}).get("interrupt_done"):
+            time.sleep(1)
+        r = devwork.get(args.id) or r
+        if r.get("interrupt_done"):
+            print(f"interrupt sent to {r['target']} #{r['id']} (session {r['session_id']}); Angad was told in chat. "
+                  f"`herald agent report {r['id']}` shows where it stopped once the turn has ended.")
+        else:
+            print(f"interrupt recorded for #{r['id']}; the chat bridge sends it within a few seconds"
+                  + ("" if r.get("session_id") else " once the prompt has reached the session") + ".")
+        return 0
+    if op == "cancel":
+        try:
+            r = devwork.cancel(args.id, by=asker)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        topic = r.get("topic") if r.get("topic") and ":" in str(r.get("topic")) else None
+        try:
+            notify.send(f"Cancelled queued {r['target']} #{r['id']} before it started "
+                        f"({devwork._first_line(r['text'])}).", topic=topic)
+        except Exception:  # noqa: BLE001 -- the cancel stands either way
+            pass
+        print(f"cancelled #{r['id']}; it will not be sent")
+        return 0
+    if op == "followup":
+        text = " ".join(args.text)
+        if args.file:
+            text = pathlib.Path(args.file).expanduser().read_text()
+        try:
+            aid = devwork.file_followup(args.id, text, asker=asker, topic=args.topic or notify.own_topic())
+        except (ValueError, PermissionError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"filed follow-up #{aid} to #{args.id}. It is sent only after Angad reacts 👍 to its card "
+              f"(posted within a few seconds; the card shows the exact text; it expires in 24 hours), and "
+              f"waits its turn if the session is busy. Its report comes back under that card.")
+        return 0
+    print(f"unknown op {op}", file=sys.stderr)
+    return 1
+
+
 def cmd_bridge(args) -> int:
     """The browser bridge. See lib/herald/browserbridge.py."""
     from herald import browserbridge as bb  # noqa: PLC0415
@@ -2864,6 +3000,31 @@ def main() -> int:
         dv.add_argument("--new", action="store_true", help=f"start a fresh {target} session for it")
         dv.add_argument("--topic", default=None, help="chat topic for the card (default: this turn's)")
         dv.set_defaults(fn=cmd_devwork, target=target)
+
+    ag = sub.add_parser("agent", help="the dev/homelab agent sessions: status, reports, interrupt, "
+                                      "follow-ups (each needs Angad's 👍), the queue")
+    ag_sub = ag.add_subparsers(dest="op", required=True)
+    x = ag_sub.add_parser("status", help="each session: idle/running/queued, the running prompt, "
+                                         "elapsed time, last activity, and what waits")
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--recent", type=int, default=5, help="finished runs to list (default 5)")
+    ag_sub.add_parser("queue", help="approved prompts waiting for a busy session, in order")
+    x = ag_sub.add_parser("report", help="a run's whole final report and its transcript tail")
+    x.add_argument("id", type=int)
+    x.add_argument("--no-tail", action="store_true")
+    x = ag_sub.add_parser("interrupt", help="abort a running turn (no tap; Angad is told in chat)")
+    x.add_argument("id", type=int)
+    x.add_argument("--why", default="")
+    x.add_argument("--wait", type=int, default=30, help="seconds to wait for the bridge to send it")
+    x = ag_sub.add_parser("cancel", help="withdraw a queued prompt before it starts")
+    x.add_argument("id", type=int)
+    x = ag_sub.add_parser("followup", help="red: a new prompt into the same session as run <id>, "
+                                           "sent only after Angad reacts 👍 to its card")
+    x.add_argument("id", type=int)
+    x.add_argument("text", nargs="*", help="the prompt, exactly as it should be sent")
+    x.add_argument("--file", help="read the prompt from a file instead")
+    x.add_argument("--topic", default=None, help="chat topic for the card (default: this turn's)")
+    ag.set_defaults(fn=cmd_agent)
 
     br = sub.add_parser("bridge", help="the browser bridge: pair the extension, push subscriptions")
     br_sub = br.add_subparsers(dest="op", required=True)

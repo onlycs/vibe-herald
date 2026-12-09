@@ -148,6 +148,10 @@
     "purelymail": true,
     "bitwarden": true
   },
+  "devwork": {
+    "_comment": "`herald dev`, `herald homelab` and `herald agent` (lib/herald/devwork.py). Every prompt to an agent session needs Angad's 👍 on its card; approved prompts queue per target and run one at a time. wake: when a report lands, start a Herald turn in the conversation the prompt came from so it can check the result and propose a follow-up. devwork.<target>.location/model/preface/repo override the built-in defaults.",
+    "wake": true
+  },
   "extensions": {
     "_comment": "Bundled extensions this install runs. Upstream Herald ships every bundled extension off and leaves enablement to config.json; this fork is a single-user install, so these are on by default, and `herald ext disable <name>` (extensions.<name>.enabled false in config.json) still wins. setup/container_defaults.py writes their setting defaults and links their commands and skills.",
     "canvas": {"enabled": true},
