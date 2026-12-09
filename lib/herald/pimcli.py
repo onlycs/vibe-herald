@@ -34,6 +34,38 @@ def _body(args) -> str:
     return args.body or ""
 
 
+def _live(args) -> bool:
+    """Whether the command names a live message (`--uid`, or `--folder`)
+    rather than a collected fact."""
+    return getattr(args, "uid", None) is not None or bool(getattr(args, "src_folder", None))
+
+
+def _resolve(con, args, message: str | None) -> tuple[str | None, dict | None]:
+    """(fact id, live read or None) for a command's message reference.
+
+    A live reference (an id `mail list` printed plus --folder, or --uid with
+    --folder) is read over IMAP read-only and upserted as a fact (see
+    pim.store_live), so pimwrite finds it as it finds collected mail."""
+    from herald import pim  # noqa: PLC0415
+    if _live(args):
+        if getattr(args, "uid", None) is not None and not args.src_folder:
+            raise ValueError("--uid needs --folder (the folder the UID belongs to)")
+        if getattr(args, "uid", None) is None and not message:
+            raise ValueError("name the message: an id from `mail list`, or --uid")
+        item = pim.live(folder=args.src_folder, uid=args.uid, key=message, acct=args.account,
+                        days=args.days or None)
+        return item["key"], item
+    if not message:
+        raise ValueError("name the message (a mail fact's id), or use --folder/--uid for one the "
+                         "collector did not read")
+    row = _fact(con, message)
+    if row is None:
+        raise LookupError(f"no mail fact {message!r}. A message in a folder the collector does not "
+                          f"read (Trash, Junk, Archive...) needs --folder: `herald mail show {message} "
+                          f"--folder Trash`, or `--uid N --folder Trash`")
+    return row["external_id"], None
+
+
 def _fact(con, ref: str):
     """A mail fact by external_id, or by `mail:<id>` as candidates name them."""
     ref = ref.split(":", 1)[1] if ref.startswith("mail:") else ref
@@ -68,7 +100,8 @@ def cmd_mail(args) -> int:
         if op == "list":
             since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)
             for m in pim.recent(since, folder=args.folder, limit=args.limit, acct=args.account):
-                _out({"uid": m["uid"], "date": m["ts"], "from": m["from"], "subject": m["subject"],
+                _out({"uid": m["uid"], "folder": args.folder, "date": m["ts"], "from": m["from"],
+                      "subject": m["subject"],
                       "message_id": m["message_id"], "account": m["account"],
                       "id": m["id"], "attachments":
                       [a.get("filename") for a in m["attachments"]]})
@@ -91,17 +124,16 @@ def cmd_mail(args) -> int:
                 _out(pimwrite.mail_folder_create(con, actor=_actor(args), name=args.name,
                                                  account=args.account))
                 return 0
-            row = _fact(con, args.message)
-            if row is None:
-                print(f"no mail fact {args.message!r}", file=sys.stderr)
-                return 1
-            mid = row["external_id"]
+            message, rest = _positionals(args)
+            mid, item = _resolve(con, args, message)
+            if item is not None:
+                pim.store_live(con, item)
             if op == "label":
                 _out(pimwrite.mail_label(con, actor=_actor(args), message=mid,
-                                         label=args.label, remove=args.remove))
+                                         label=rest, remove=args.remove))
             elif op == "move":
                 _out(pimwrite.mail_move(con, actor=_actor(args), message=mid,
-                                        folder=args.folder, create=args.create))
+                                        folder=rest, create=args.create))
             elif op == "trash":
                 _out(pimwrite.mail_trash(con, actor=_actor(args), message=mid))
             elif op == "read":
@@ -116,15 +148,78 @@ def cmd_mail(args) -> int:
     return 0
 
 
+def _positionals(args) -> tuple[str | None, str | None]:
+    """(message, destination or label). `move` and `label` take [message] and
+    a trailing argument; with --uid the message is left out."""
+    refs = list(getattr(args, "refs", None) or [])
+    if args.op in ("move", "label"):
+        what = "folder" if args.op == "move" else "label"
+        if args.uid is not None:
+            if len(refs) != 1:
+                raise ValueError(f"with --uid give only the {what}")
+            return None, refs[0]
+        if len(refs) != 2:
+            raise ValueError(f"give the message and the {what}")
+        return refs[0], refs[1]
+    return getattr(args, "message", None), None
+
+
+def _save(msg, directory: str) -> list[str]:
+    dest = pathlib.Path(directory).expanduser()
+    dest.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for part in msg.walk():
+        name = part.get_filename()
+        if not name:
+            continue
+        target = dest / pathlib.Path(name).name
+        target.write_bytes(part.get_payload(decode=True) or b"")
+        saved.append(str(target))
+    return saved
+
+
+def _show_live(con, args) -> int:
+    """One message from any folder, read without marking it read; printed as
+    a fact would be, and (unless --no-store) kept as one so later commands work."""
+    from email import policy as email_policy  # noqa: PLC0415
+    from email.parser import BytesParser  # noqa: PLC0415
+
+    from herald import pim  # noqa: PLC0415
+    key, item = _resolve(con, args, args.message)
+    parsed, f = item["parsed"], item["folder"]
+    state = pim.flags_state(item["flags"], (item.get("gm") or {}).get("gm_labels"))
+    msg = BytesParser(policy=email_policy.default).parsebytes(item["raw"])
+    out = {"id": key, "date": parsed["ts"], "subject": parsed["subject"],
+           **{k: parsed.get(k) for k in ("from", "to", "cc", "reply_to", "message_id", "references")},
+           "folder": f.name, "labels": sorted(set(state["keywords"]) | {f.name}),
+           "unread": state["unread"], "text": parsed["text"],
+           "attachments": [p.get_filename() for p in msg.walk() if p.get_filename()],
+           "uid": item["uid"], "account": item["account"].id, "live": True}
+    if args.save_attachments:
+        out["saved"] = _save(msg, args.save_attachments)
+    if not args.no_store:
+        pim.store_live(con, item)
+        out["stored"] = True
+    _out(out)
+    return 0
+
+
 def _show(con, args) -> int:
     """One message whole, from the collector's copy; attachments saved on request."""
     from email import policy as email_policy  # noqa: PLC0415
     from email.parser import BytesParser  # noqa: PLC0415
 
     from herald import pim  # noqa: PLC0415
+    if _live(args):
+        return _show_live(con, args)
+    if not args.message:
+        print("name the message, or use --uid N --folder F", file=sys.stderr)
+        return 1
     row = _fact(con, args.message)
     if row is None:
-        print(f"no mail fact {args.message!r}", file=sys.stderr)
+        print(f"no mail fact {args.message!r}. A message in a folder the collector does not read "
+              f"(Trash, Junk, Archive...) needs --folder: `herald mail show {args.message} --folder "
+              f"Trash`, or `--uid N --folder Trash`", file=sys.stderr)
         return 1
     data = json.loads(row["data"] or "{}")
     out = {"id": row["external_id"], "date": row["ts"], "subject": row["title"],
@@ -132,21 +227,11 @@ def _show(con, args) -> int:
                                        "references", "folder", "labels", "unread")},
            "text": row["body"]}
     path = pim.cache_path(row["external_id"])
-    saved = []
     if path.exists():
         msg = BytesParser(policy=email_policy.default).parsebytes(path.read_bytes())
         out["attachments"] = [p.get_filename() for p in msg.walk() if p.get_filename()]
         if args.save_attachments:
-            dest = pathlib.Path(args.save_attachments).expanduser()
-            dest.mkdir(parents=True, exist_ok=True)
-            for part in msg.walk():
-                name = part.get_filename()
-                if not name:
-                    continue
-                target = dest / pathlib.Path(name).name
-                target.write_bytes(part.get_payload(decode=True) or b"")
-                saved.append(str(target))
-            out["saved"] = saved
+            out["saved"] = _save(msg, args.save_attachments)
     else:
         out["attachments"] = [a.get("filename") for a in data.get("attachments") or []]
         out["note"] = "the raw message is not cached; attachments cannot be saved"
@@ -250,9 +335,22 @@ def register(sub) -> None:
     ls.add_argument("--folder", default="INBOX")
     ls.add_argument("--days", type=int, default=3)
     ls.add_argument("--limit", type=int, default=20)
-    sh = ms.add_parser("show", help="read: one message whole, from the collector's copy")
-    sh.add_argument("message", help="a mail fact's external_id (or mail:<fact id>)")
+    live = argparse.ArgumentParser(add_help=False)
+    live.add_argument("--folder", dest="src_folder", metavar="FOLDER",
+                      help="read the message live from this folder (any: Trash, Junk, Archive, "
+                           "a name or \\Trash); then the message is the id `mail list` printed")
+    live.add_argument("--uid", type=int, help="the message's UID in --folder, instead of an id")
+    live.add_argument("--account", default=None, help="mail account id (default: the default account)")
+    live.add_argument("--days", type=int, default=365,
+                      help="how far back to look for an id in --folder (0: the whole folder)")
+    sh = ms.add_parser("show", parents=[live],
+                       help="read: one message whole: a collected fact, or live from any folder "
+                            "(--folder/--uid), never marked read")
+    sh.add_argument("message", nargs="?", help="a mail fact's external_id (or mail:<fact id>), or "
+                                               "with --folder the id `mail list` printed")
     sh.add_argument("--save-attachments", metavar="DIR")
+    sh.add_argument("--no-store", action="store_true",
+                    help="with --folder/--uid: do not keep it as a mail fact")
     d = ms.add_parser("draft", parents=[who, acc],
                       help="green: save a draft in Drafts (a reply: in the account its thread came from)")
     d.add_argument("--to", required=True)
@@ -265,18 +363,19 @@ def register(sub) -> None:
     d.add_argument("--attach", action="append", help="a local file; repeat for more")
     d.add_argument("--replace", metavar="DRAFT_ID",
                    help="the Message-ID of an earlier draft this one replaces")
-    lb = ms.add_parser("label", parents=[who], help="amber: add a label (IMAP keyword)")
-    lb.add_argument("message")
-    lb.add_argument("label")
+    lb = ms.add_parser("label", parents=[who, live], help="amber: add a label (IMAP keyword)")
+    lb.add_argument("refs", nargs="+", metavar="[MESSAGE] LABEL",
+                    help="the message (omit with --uid), then the label")
     lb.add_argument("--remove", action="store_true")
-    mv = ms.add_parser("move", parents=[who], help="amber: file into a folder")
-    mv.add_argument("message")
-    mv.add_argument("folder", help="a folder name, or \\Archive / \\Trash")
+    mv = ms.add_parser("move", parents=[who, live],
+                       help="amber: file into a folder (from any folder with --folder/--uid)")
+    mv.add_argument("refs", nargs="+", metavar="[MESSAGE] DESTINATION",
+                    help="the message (omit with --uid), then a folder name or \\Archive / \\Trash")
     mv.add_argument("--create", action="store_true", help="create the folder if missing")
-    tr = ms.add_parser("trash", parents=[who], help="amber: move to Trash")
-    tr.add_argument("message")
-    rd = ms.add_parser("read", parents=[who], help="amber: mark read (or --unread)")
-    rd.add_argument("message")
+    tr = ms.add_parser("trash", parents=[who, live], help="amber: move to Trash")
+    tr.add_argument("message", nargs="?")
+    rd = ms.add_parser("read", parents=[who, live], help="amber: mark read (or --unread)")
+    rd.add_argument("message", nargs="?")
     rd.add_argument("--unread", action="store_true")
     fo = ms.add_parser("folder", parents=[who, acc], help="amber: create a folder")
     fo.add_argument("name")

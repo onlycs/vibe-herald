@@ -37,7 +37,7 @@ from dataclasses import dataclass
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 
-from herald import changes, config, db, deadlines, extensions, mailreadings, mailtext  # noqa: E402
+from herald import changes, config, db, deadlines, extensions, mailreadings, mailtext, pim  # noqa: E402
 
 
 def _mail_in() -> str:
@@ -560,14 +560,14 @@ def build(con, cycle: str) -> tuple[str, set[str]]:
         fresh = _rows(con, f"""
             SELECT * FROM facts
             WHERE source IN {_mail_in()} AND kind='message' AND ts > ?
-              AND json_extract(data,'$.from_me') = 0
+              AND json_extract(data,'$.from_me') = 0 AND {pim.VIEW_SQL}
             ORDER BY ts DESC LIMIT ?
         """, (since, NEW_MAIL_LIMIT))
     else:
         fresh = _rows(con, f"""
             SELECT * FROM facts
             WHERE source IN {_mail_in()} AND kind='message'
-              AND json_extract(data,'$.from_me') = 0
+              AND json_extract(data,'$.from_me') = 0 AND {pim.VIEW_SQL}
             ORDER BY ts DESC LIMIT ?
         """, (NEW_MAIL_LIMIT,))
     if not fresh:
@@ -817,6 +817,8 @@ def delta(con, prev: dict | None) -> tuple[str | None, dict]:
                 records.append(f"- Your event {op}: {title}; {when}"
                                + (f"; {location}" if location else "") + ".")
             elif source in extensions.mail_sources() and kind == "message":
+                if not pim.in_views(data):
+                    continue           # Trash/Junk, or read on demand from a folder not collected
                 if data.get("bulk") and not MAIL_SIGNAL.search(value.get("title") or ""):
                     quiet_mail += 1
                     continue

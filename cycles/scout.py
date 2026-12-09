@@ -28,7 +28,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 
 from herald import mailreadings  # noqa: E402
-from herald import amber, capabilities, config, db, extensions, mailimages, mailtext, notify, think  # noqa: E402
+from herald import amber, capabilities, config, db, extensions, mailimages, mailtext, notify, pim, think  # noqa: E402
 
 CYCLE = "scout"
 LABEL = f"cycle:{CYCLE}"
@@ -659,9 +659,9 @@ def build_snapshot(con, fresh: set[str]) -> tuple[str, set[str]]:
     since = con.execute("SELECT MAX(ts) FROM runs WHERE label = ?", (LABEL,)).fetchone()[0]
     mail = []
     if label_ids:
-        rows = con.execute("""
+        rows = con.execute(f"""
             SELECT * FROM facts WHERE source='mail' AND kind='message'
-              AND ts > COALESCE(?, datetime('now', '-3 days'))
+              AND ts > COALESCE(?, datetime('now', '-3 days')) AND {pim.VIEW_SQL}
             ORDER BY ts DESC LIMIT 60
         """, (since,)).fetchall()
         for r in rows:

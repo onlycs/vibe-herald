@@ -30,6 +30,27 @@ directly. Use these commands instead; all print JSON.
 `<id>` is a mail fact's `external_id` (or `mail:<fact id>`). Reading never
 marks anything read.
 
+**Folders the collector skips.** The collector reads only INBOX and Sent, so
+mail in Trash, Junk, Archive or any other folder is not in the ledger. Read it
+live, on demand:
+
+    herald mail list --folder Trash --days 30                # its ids and UIDs
+    herald mail show <id from list> --folder Trash           # by that id
+    herald mail show --uid 2987 --folder Trash [--account ID] [--save-attachments DIR]
+
+`--folder` takes a name or a special use (`\Trash`, `\Junk`, `\Archive`). The
+read is EXAMINE plus BODY.PEEK: the message stays unread. It prints the same
+JSON as a stored message (plus `uid`, `account`, `live: true`) and keeps it as
+a mail fact with `data.folder` set (`--no-store` skips that), so plain
+`herald mail show <id>` works afterwards. An id is looked for among the
+folder's last 365 days (`--days N`, `--days 0` for all of it).
+
+Such a fact is marked `data.collected: false`; trashed and junk mail have
+`data.in_trash`/`data.in_spam`. Digests, "awaiting reply", scout and the
+other mail views leave all of these out, so reading the Trash never turns it
+into new mail. Do not add Trash or Junk to `mail.folders` to "see" them; read
+them this way.
+
 **Accounts.** Mail can come from more than one account: the default
 (`purelymail`, the user's own domain) and any in `mail.accounts` (e.g. `umd`,
 the school's Gmail). Every mail fact has `data.account` (the id) and
@@ -46,6 +67,10 @@ school email"). Calendars, tasks and contacts are only on the default account.
     herald mail trash <id>
     herald mail read <id> [--unread]
     herald mail folder NAME                      # create a folder
+
+`label`, `move`, `trash` and `read` also take a live reference, for mail the
+collector did not read: `<id> --folder F` or `--uid N --folder F`. Restore a
+trashed message with `herald mail move --uid 2987 --folder Trash INBOX`.
 
 For a reply, take `message_id` and `references` from the fact
 (`herald mail show`) and pass them, so the reply threads. A reply is drafted

@@ -98,36 +98,10 @@ def _existing(con, key: str) -> dict | None:
     return json.loads(row["data"] or "{}") if row else None
 
 
-def _flags_state(flags: list[str], gm_labels: list[str] | None = None) -> dict:
-    """What a folder's flags say. Gmail's labels (X-GM-LABELS, without its
-    system ones like \\Inbox) count as keywords."""
-    lowered = {f.lower() for f in flags}
-    keywords = sorted({f for f in flags if not f.startswith("\\") and not f.startswith("$")}
-                      | {g for g in (gm_labels or []) if not g.startswith("\\")})
-    return {"unread": "\\seen" not in lowered, "flagged": "\\flagged" in lowered,
-            "answered": "\\answered" in lowered, "keywords": keywords}
-
-
-def _derive(data: dict, folders: dict[str, pim.Folder]) -> dict:
-    """Location-dependent fields, from the set of folders the message is in."""
-    locs = data.get("locations") or {}
-    names = list(locs)
-    uses = {n: folders[n].use() if n in folders else None for n in names}
-    data["in_inbox"] = any(n.upper() == "INBOX" for n in names)
-    data["in_sent"] = any(u == "\\sent" for u in uses.values())
-    data["in_trash"] = any(u == "\\trash" for u in uses.values())
-    data["in_spam"] = any(u == "\\junk" for u in uses.values())
-    primary = next((n for n in names if n.upper() == "INBOX"), names[0] if names else None)
-    data["folder"] = primary
-    if primary:
-        data["uid"] = locs[primary].get("uid")
-        data["uidvalidity"] = locs[primary].get("uidvalidity")
-    keywords = set()
-    for loc in locs.values():
-        keywords |= set(loc.get("keywords") or [])
-    data["labels"] = sorted(keywords | set(names))
-    data["unread"] = any(loc.get("unread") for loc in locs.values()) if locs else data.get("unread", False)
-    return data
+# The fact's shape lives in pim, which live reads (`herald mail show
+# --folder`) share, so the two cannot drift apart.
+_flags_state = pim.flags_state
+_derive = pim.derive
 
 
 def _store(con, key: str, parsed: dict, folder: pim.Folder, uid: int, validity: str,
@@ -136,26 +110,10 @@ def _store(con, key: str, parsed: dict, folder: pim.Folder, uid: int, validity: 
     locations = dict(old.get("locations") or {})
     locations[folder.name] = {"uid": uid, "uidvalidity": validity,
                               **_flags_state(flags, (gm or {}).get("gm_labels"))}
-    text = parsed["text"]
-    data = {
-        "snippet": mailtext.compact(text)[:300],
-        "body_format": parsed["body_format"],
-        "body_truncated": len(text) > mailtext.MAX_CHARS,
-        "attachments": parsed["attachments"],
-        "thread_id": parsed["thread_id"],
-        "message_id": parsed["message_id"],
-        "from": parsed["from"], "to": parsed["to"], "cc": parsed["cc"],
-        "reply_to": parsed["reply_to"], "list_id": parsed["list_id"],
-        "in_reply_to": parsed["in_reply_to"], "references": parsed["references"],
-        "from_me": parsed["from_me"] or folder.use() == "\\sent",
-        "bulk": parsed["bulk"],
-        "account": acct.id,
-        "account_address": acct.address,
-        "locations": locations,
-    }
-    if gm:
-        data.update({k: gm[k] for k in ("gm_msgid", "gm_thrid") if gm.get(k)})
+    data = pim.message_data(parsed, acct, locations, sent=folder.use() == "\\sent", gm=gm)
+    data["collected"] = True          # seen in a folder this collector reads
     _derive(data, folders)
+    text = parsed["text"]
     db.put_fact(con, NAME, "message", external_id=key, ts=parsed["ts"],
                 title=parsed["subject"], body=text[:mailtext.MAX_CHARS] or None, data=data)
 
@@ -206,7 +164,7 @@ def _threads(con) -> tuple[int, int]:
           AND ts >= date('now', '-' || ? || ' days')
     """, (NAME, THREAD_DAYS)):
         d = json.loads(r["data"] or "{}")
-        if d.get("in_trash") or d.get("in_spam"):
+        if not pim.in_views(d):        # Trash, Junk, or read on demand from a folder not collected
             continue
         threads.setdefault(d.get("thread_id") or "?", []).append({
             "account": d.get("account"), "account_address": d.get("account_address"),

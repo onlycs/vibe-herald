@@ -60,6 +60,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import imaplib
+import json
 import re
 import smtplib
 import ssl
@@ -988,10 +989,10 @@ def recent(since: dt.datetime, *, folder: str = "INBOX", limit: int = 20,
         f = by_name(listed, folder) or special(listed, folder.lower(), a)
         if f is None:
             return []
-        select(client, f)
+        validity = select(client, f)
         day = (since.astimezone(dt.timezone.utc) - dt.timedelta(days=1)).strftime("%d-%b-%Y")
         uids = search_uids(client, "SINCE", day)[-limit:]
-        got = fetch(client, uids)
+        got = fetch(client, uids, items=GMAIL_FETCH) if a.gmail and has_gmail_ext(client) else fetch(client, uids)
     out = []
     for uid in sorted(got, reverse=True):
         item = got[uid]
@@ -1000,7 +1001,8 @@ def recent(since: dt.datetime, *, folder: str = "INBOX", limit: int = 20,
         parsed = parse(item["raw"], internaldate=item.get("internaldate"), acct=a,
                        gm_thrid=item.get("gm_thrid"))
         parsed["account"] = a.id
-        parsed["id"] = message_key(parsed["message_id"], "", a, item.get("gm_msgid"))
+        parsed["id"] = message_key(parsed["message_id"], f"{a.username}:{f.name}:{validity}:{uid}", a,
+                                   item.get("gm_msgid"))
         arrived = item.get("internaldate") or parsed["ts"]
         try:
             if arrived and dt.datetime.fromisoformat(arrived) < since:
@@ -1010,3 +1012,182 @@ def recent(since: dt.datetime, *, folder: str = "INBOX", limit: int = 20,
         parsed["uid"] = uid
         out.append(parsed)
     return out
+
+
+# --------------------------------------------------------------------------
+# Fact shape (shared by the collector and live reads) and which facts the
+# digest, awaiting-reply and other mail views may show
+# --------------------------------------------------------------------------
+
+TRASH_NAMES = {"trash", "deleted messages", "deleted items", "bin"}
+JUNK_NAMES = {"junk", "spam", "bulk mail", "junk e-mail", "junk email"}
+
+#: The WHERE clause every view of mail facts uses (digest, awaiting reply,
+#: scout, deadlines, opportunities). A fact read on demand from a folder the
+#: collector does not read (`collected` false), or one in Trash or Junk, is
+#: not new mail and is not waiting on a reply. Facts from before `collected`
+#: existed count as collected.
+VIEW_SQL = ("COALESCE(json_extract(data, '$.collected'), 1) = 1"
+            " AND COALESCE(json_extract(data, '$.in_trash'), 0) = 0"
+            " AND COALESCE(json_extract(data, '$.in_spam'), 0) = 0")
+
+
+def in_views(data: dict) -> bool:
+    """VIEW_SQL, for a fact's data already loaded."""
+    return data.get("collected", True) is not False and not data.get("in_trash") \
+        and not data.get("in_spam")
+
+
+def _leaf(name: str) -> str:
+    return name.lower().split("/")[-1].split(".")[-1]
+
+
+def flags_state(flags: list[str], gm_labels: list[str] | None = None) -> dict:
+    """What a folder's flags say. Gmail's labels (X-GM-LABELS, without its
+    system ones like \\Inbox) count as keywords."""
+    lowered = {f.lower() for f in flags}
+    keywords = sorted({f for f in flags if not f.startswith("\\") and not f.startswith("$")}
+                      | {g for g in (gm_labels or []) if not g.startswith("\\")})
+    return {"unread": "\\seen" not in lowered, "flagged": "\\flagged" in lowered,
+            "answered": "\\answered" in lowered, "keywords": keywords}
+
+
+def derive(data: dict, folders: dict) -> dict:
+    """Location-dependent fields, from the set of folders the message is in.
+    `folders` maps folder names to Folder (for their special use)."""
+    locs = data.get("locations") or {}
+    names = list(locs)
+    uses = {n: folders[n].use() if n in folders else None for n in names}
+    data["in_inbox"] = any(n.upper() == "INBOX" for n in names)
+    data["in_sent"] = any(u == "\\sent" for u in uses.values())
+    data["in_trash"] = any(u == "\\trash" or _leaf(n) in TRASH_NAMES for n, u in uses.items())
+    data["in_spam"] = any(u == "\\junk" or _leaf(n) in JUNK_NAMES for n, u in uses.items())
+    primary = next((n for n in names if n.upper() == "INBOX"), names[0] if names else None)
+    data["folder"] = primary
+    if primary:
+        data["uid"] = locs[primary].get("uid")
+        data["uidvalidity"] = locs[primary].get("uidvalidity")
+    keywords = set()
+    for loc in locs.values():
+        keywords |= set(loc.get("keywords") or [])
+    data["labels"] = sorted(keywords | set(names))
+    data["unread"] = any(loc.get("unread") for loc in locs.values()) if locs else data.get("unread", False)
+    return data
+
+
+def message_data(parsed: dict, acct: Account, locations: dict, *, sent: bool = False,
+                 gm: dict | None = None) -> dict:
+    """A message fact's data, before `derive`."""
+    text = parsed["text"]
+    data = {
+        "snippet": mailtext.compact(text)[:300],
+        "body_format": parsed["body_format"],
+        "body_truncated": len(text) > mailtext.MAX_CHARS,
+        "attachments": parsed["attachments"],
+        "thread_id": parsed["thread_id"],
+        "message_id": parsed["message_id"],
+        "from": parsed["from"], "to": parsed["to"], "cc": parsed["cc"],
+        "reply_to": parsed["reply_to"], "list_id": parsed["list_id"],
+        "in_reply_to": parsed["in_reply_to"], "references": parsed["references"],
+        "from_me": parsed["from_me"] or sent,
+        "bulk": parsed["bulk"],
+        "account": acct.id,
+        "account_address": acct.address,
+        "locations": locations,
+    }
+    if gm:
+        data.update({k: gm[k] for k in ("gm_msgid", "gm_thrid") if gm.get(k)})
+    return data
+
+
+# --------------------------------------------------------------------------
+# Live reads of any folder, on demand (`herald mail show --folder/--uid`)
+# --------------------------------------------------------------------------
+
+def find_folder(listed: list[Folder], name: str, acct: str | Account | None = None) -> Folder | None:
+    """A folder by name, or by special use (\\Trash, \\Junk, \\Archive)."""
+    if name.startswith("\\"):
+        return special(listed, name.lower(), acct)
+    return by_name(listed, name) or special(listed, "\\" + name.lower(), acct)
+
+
+def _key_for(head: bytes, a: Account, fallback: str, gm_msgid: str | None) -> str:
+    msg = BytesParser(policy=email_policy.default).parsebytes(head or b"")
+    return message_key((message_ids(_header(msg, "Message-ID")) or [""])[0], fallback, a, gm_msgid)
+
+
+def live(*, folder: str, uid: int | None = None, key: str | None = None,
+         acct: str | Account | None = None, days: int | None = 365, factory=None) -> dict:
+    """One message from any folder, read over IMAP without changing it: the
+    folder is EXAMINEd (read only) and the body fetched with BODY.PEEK, so the
+    server never sets \\Seen. Name it by UID, or by the id `mail list` prints
+    (searched among the folder's messages of the last `days`, or all of them
+    with days None).
+
+    Returns {"account", "folder", "folder_use", "uid", "uidvalidity", "flags",
+    "key", "raw", "parsed", "gm"}; LookupError if there is no such message."""
+    if uid is None and not key:
+        raise ValueError("name the message: an id from `mail list`, or --uid")
+    a = account(acct)
+    with imap(factory, acct=a) as client:
+        listed = folders(client)
+        f = find_folder(listed, folder, a)
+        if f is None:
+            raise LookupError(f"no folder {folder!r} in {a.id}; `herald mail folders` lists them")
+        validity = select(client, f, readonly=True)
+        gmail = a.gmail and has_gmail_ext(client)
+        if uid is None:
+            uids = search_uids(client, "SINCE", _since_day(days)) if days else search_uids(client, "ALL")
+            items = ("(UID X-GM-MSGID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])" if gmail
+                     else "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            heads = fetch(client, uids, items=items, chunk=200) if uids else {}
+            uid = next((u for u, it in sorted(heads.items(), reverse=True)
+                        if _key_for(it.get("raw") or b"", a, f"{a.username}:{f.name}:{validity}:{u}",
+                                    it.get("gm_msgid")) == key), None)
+            if uid is None:
+                span = f"the last {days} days" if days else "it"
+                raise LookupError(f"no message {key} in {f.name} ({span}); `herald mail list --folder "
+                                  f"{f.name!r}` prints the ids, or use --uid")
+        got = fetch(client, [int(uid)], items=GMAIL_FETCH if gmail else
+                    "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+    item = got.get(int(uid))
+    if not item or not item.get("raw"):
+        raise LookupError(f"no message with UID {uid} in {f.name}")
+    parsed = parse(item["raw"], internaldate=item.get("internaldate"), acct=a,
+                   gm_thrid=item.get("gm_thrid") if gmail else None)
+    found = message_key(parsed["message_id"], f"{a.username}:{f.name}:{validity}:{uid}", a,
+                        item.get("gm_msgid") if gmail else None)
+    gm = {k: item.get(k) for k in ("gm_msgid", "gm_thrid", "gm_labels")} if gmail else None
+    return {"account": a, "folder": f, "folder_use": f.use(), "uid": int(uid), "uidvalidity": validity,
+            "flags": item.get("flags") or [], "key": found, "raw": item["raw"], "parsed": parsed,
+            "gm": gm, "listed": {x.name: x for x in listed}}
+
+
+def _since_day(days: int) -> str:
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%d-%b-%Y")
+
+
+def store_live(con, item: dict) -> str:
+    """Upsert a live read as a mail fact, so `mail move/label/read/trash` and
+    later `show` find it. A message the collector never saw is marked
+    `collected: false`, which keeps it out of every mail view (VIEW_SQL);
+    `data.folder` is the folder it was read in. Returns the fact's id."""
+    from . import db  # noqa: PLC0415
+    a, f = item["account"], item["folder"]
+    row = con.execute("SELECT data FROM facts WHERE source='mail' AND kind='message' AND external_id=?",
+                      (item["key"],)).fetchone()
+    old = json.loads(row["data"] or "{}") if row else {}
+    locations = dict(old.get("locations") or {})
+    locations[f.name] = {"uid": item["uid"], "uidvalidity": item["uidvalidity"],
+                         **flags_state(item["flags"], (item.get("gm") or {}).get("gm_labels"))}
+    data = message_data(item["parsed"], a, locations, sent=f.use() == "\\sent", gm=item.get("gm"))
+    data["collected"] = bool(old.get("collected", True)) if row else False
+    derive(data, item.get("listed") or {f.name: f})
+    # Where it was just seen is where it is.
+    data["folder"], data["uid"], data["uidvalidity"] = f.name, item["uid"], item["uidvalidity"]
+    data["read_live_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    text = item["parsed"]["text"]
+    db.put_fact(con, "mail", "message", external_id=item["key"], ts=item["parsed"]["ts"],
+                title=item["parsed"]["subject"], body=text[:mailtext.MAX_CHARS] or None, data=data)
+    cache_put(item["key"], item["raw"])
+    return item["key"]

@@ -973,7 +973,8 @@ def mail_move(con, *, actor: str, message: str, folder: str, create: bool = Fals
     _update_fact(con, fact, folder=target.name, locations=locations,
                  in_inbox=target.name.upper() == "INBOX" or any(
                      k.upper() == "INBOX" for k in locations),
-                 in_trash="\\trash" in target.flags or target.name.lower() == "trash")
+                 in_trash="\\trash" in target.flags or pim._leaf(target.name) in pim.TRASH_NAMES,
+                 in_spam="\\junk" in target.flags or pim._leaf(target.name) in pim.JUNK_NAMES)
     subject = fact.get("subject") or ""
     kind = "mail.trash" if "\\trash" in target.flags else "mail.move"
     _log(con, actor, tier, kind, target.name,

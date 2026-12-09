@@ -132,6 +132,8 @@ class FakeIMAP:
             if crit and crit[0] == "UID":
                 lo = int(crit[1].split(":")[0])
                 uids = [u for u in uids if u >= lo] or uids[-1:]
+            elif crit and crit[0] == "ALL":
+                pass
             elif crit and crit[0] == "HEADER":
                 want = crit[2].strip('"').lower()
                 uids = [u for u in uids if want.encode() in box.msgs[u]["raw"].lower()]
@@ -143,11 +145,23 @@ class FakeIMAP:
                 m = box.msgs.get(u)
                 if m is None:
                     continue
+                if "BODY[]" in args[1] and "BODY.PEEK[]" not in args[1]:
+                    # A plain BODY[] fetch sets \\Seen, as a real server does,
+                    # unless the folder was EXAMINEd (read-only).
+                    self.log.append(("SEEN-BY-FETCH", box.name, u))
+                    if not self.readonly:
+                        m["flags"] = m["flags"] | {"\\Seen"}
                 flags = " ".join(sorted(m["flags"]))
-                if "BODY.PEEK[]" in args[1]:
+                if "BODY.PEEK[]" in args[1] or "BODY[]" in args[1]:
                     head = (f'{i} (UID {u} FLAGS ({flags}) INTERNALDATE '
                             f'"01-Dec-2026 10:00:00 +0000" BODY[] {{{len(m["raw"])}}}').encode()
                     out += [(head, m["raw"]), b")"]
+                elif "HEADER.FIELDS (MESSAGE-ID)" in args[1]:
+                    mid = next((line for line in m["raw"].split(b"\n")
+                                if line.lower().startswith(b"message-id:")), b"").rstrip(b"\r")
+                    part = mid + b"\r\n\r\n"
+                    head = f"{i} (UID {u} BODY[HEADER.FIELDS (MESSAGE-ID)] {{{len(part)}}}".encode()
+                    out += [(head, part), b")"]
                 else:
                     out.append(f"{i} (UID {u} FLAGS ({flags}))".encode())
             return "OK", out

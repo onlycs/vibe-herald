@@ -86,8 +86,8 @@ def campus_mail(con, folders: list[str], since: dt.datetime) -> list[dict]:
                 d = json.loads(r["data"] or "{}")
             except json.JSONDecodeError:
                 continue
-            if d.get("in_trash") or d.get("in_spam"):
-                continue
+            if d.get("in_trash") or d.get("in_spam") or d.get("collected", True) is False:
+                continue               # Trash/Junk, or read on demand from a folder not collected
             labels = {str(x) for x in d.get("labels") or []}
             if not (_folder_match(d.get("folder") or "", wanted)
                     or labels & label_ids
