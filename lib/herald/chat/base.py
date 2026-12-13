@@ -69,6 +69,11 @@ class Event:
 
     `cursor` is the transport's acknowledgement token (an SSE event id, a
     Matrix sync batch). The bridge saves it only after the event is journaled.
+
+    `expires_in` is the conversation's disappearing-messages timer as the
+    message carries it, in seconds (0: off; None: the network does not say,
+    as on Matrix). Kind `timer` is a change of that timer and nothing else
+    (`expires_in` is the new value).
     """
     transport: str
     conversation: str
@@ -83,12 +88,18 @@ class Event:
     edited: bool = False
     location: dict | None = None
     is_group: bool = False
+    expires_in: int | None = None
     cursor: str | None = None
     extra: dict = dataclasses.field(default_factory=dict)
 
     @property
     def key(self) -> str:
         return key_for(self.transport, self.conversation)
+
+    @property
+    def timed(self) -> bool:
+        """A disappearing message (or a timer turned on): never recorded."""
+        return bool(self.expires_in) and self.expires_in > 0
 
     def to_dict(self) -> dict:
         data = dataclasses.asdict(self)

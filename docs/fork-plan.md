@@ -753,6 +753,27 @@ D6. **Read-only asks and approval tokens** (wip/agent-ask).
     the shared volume in the herald container (personal extensions in the
     sidecar or disabled); signal-cli on a unix socket or with an auth token.
 
+### Disappearing messages are /private (Signal)
+
+DM1. signal.py puts a data message's `expiresInSeconds` on the Event
+     (`expires_in`; None where the network says nothing, as on Matrix) and
+     turns `isExpirationUpdate` into an Event of kind `timer` (it was dropped).
+DM2. In the DM, `timer_transition` (bin/herald-chat) decides at ingress, in
+     `_journal_receive`, before anything records the event: a timer turned on
+     (a timer event, or any message carrying one) starts a private session
+     with `via: timer`; the timer back at 0 (or a message without one) ends it;
+     a /private the owner asked for (`via: manual`, also when sent while the
+     timer is on) is never ended by the timer. A timed event is never written
+     to chat_log (no row at all, not even the private metadata row), never
+     journaled as a turn, and while the timer is on the DM leaves no chat_log
+     rows in either direction. Every timed message carries its timer, so after
+     a restart (all private state was in memory) the first one starts a private
+     session again; a timed message is never handled outside one (no sandbox
+     here: it is refused with a notice). Groups are left alone.
+DM3. Replies use the same timer without Herald setting it: signal-cli stores
+     an incoming message's timer on the contact and puts the contact's timer on
+     every message it sends there (SendHelper, 0.14.10).
+
 ### Chat status as reactions, parallel turns (wip/reactions)
 
 R1. `chat.progress` = `reactions` (default here) | `message`. In reactions

@@ -394,8 +394,19 @@ class SignalTransport(Transport):
         gid = group.get("groupId") or group.get("id")
         conversation = f"g.{gid}" if gid else "dm"
         ts = (data.get("timestamp") or env.get("timestamp") or 0)
+        # The disappearing-messages timer every data message carries (0 when
+        # off). signal-cli also stores it on the contact and puts it on every
+        # message it sends there, which is how replies get the same timer.
+        try:
+            expires = int(data["expiresInSeconds"]) if "expiresInSeconds" in data else None
+        except (TypeError, ValueError):
+            expires = None
         base = dict(transport=NAME, conversation=conversation, sender=sender, ts=ts / 1000,
-                    is_group=bool(gid), cursor=cursor, extra={"aliases": aliases[1:]})
+                    is_group=bool(gid), cursor=cursor, expires_in=expires,
+                    extra={"aliases": aliases[1:]})
+        if data.get("isExpirationUpdate"):
+            # A timer change, not a message: it used to be dropped here.
+            return Event(kind="timer", message_id=str(ts), **{**base, "expires_in": expires or 0})
         if reaction := data.get("reaction"):
             return Event(kind="reaction", text=reaction.get("emoji") or "",
                          reply_to=str(reaction.get("targetSentTimestamp") or ""),

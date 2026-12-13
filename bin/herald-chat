@@ -213,6 +213,15 @@ PRIVATE_ON = (
     "or Herald restarts. The chat network keeps these messages on its side, as "
     "it does any others.")
 
+TIMER_ON = (
+    "Disappearing messages are on, so this is a private session: I can read everything and "
+    "can save or change nothing, and no record of these messages is kept, here or in my "
+    "chat log. My replies disappear on the same timer. Turn the timer off to end it.")
+TIMER_OFF = ("Disappearing messages are off: the private session has ended and its transcript "
+             "is deleted. This chat is back on the conversation it was in before.")
+TIMER_REFUSED = ("Disappearing messages are on, but a private session cannot start here ({why}), "
+                 "so I will not read these messages. Turn the timer off to talk to me normally.")
+
 DOCUMENT_PREAMBLE = """\
 The user has sent you a file. It is already downloaded and archived at the path
 below; the original stays there permanently, so your job is to read it and do
@@ -254,13 +263,67 @@ NETWORK_NAMES = {"signal": "Signal", "matrix": "Matrix"}
 # what `save_state` writes: a private session's pointer exists only here.
 _private: dict[str, dict] = {}
 _ingress_private: set[str] = set()
+# Topic -> why ingress treats it as private: "manual" (/private) or "timer"
+# (Signal's disappearing messages are on in that DM). Decided as each event
+# arrives, before anything records it; memory only, like _private.
+_ingress_via: dict[str, str] = {}
+# DMs whose disappearing-messages timer is on, as the last event said: no
+# chat_log rows there at all, in either direction, whatever the session.
+_timer_on: set[str] = set()
 
 
 def _log_private(key: str) -> bool:
     return key in _private or key in _ingress_private
 
 
+def _log_silent(key: str) -> bool:
+    return key in _timer_on or _ingress_via.get(key) == "timer" \
+        or (_private.get(key) or {}).get("via") == "timer"
+
+
 chatlog.private_topic = _log_private
+chatlog.silent_topic = _log_silent
+
+
+def timer_transition(via: str | None, *, kind: str, expires: int | None) -> tuple[str | None, str | None]:
+    """Disappearing messages -> private sessions, for one DM event.
+
+    `via` is how the topic is private now (None, "manual" or "timer").
+    Returns (action, via after): action "start" (a private session begins,
+    via timer), "end" (the timer's private session ends) or None. A timer
+    turned on (a `timer` event, or any message carrying one) starts one unless
+    the topic is already private; the timer back at 0 (a `timer` event, or a
+    message with no timer) ends one only if the timer started it, never a
+    /private the owner asked for. A network that says nothing about timers
+    (expires None) changes nothing."""
+    if expires is None or kind not in ("timer", "message"):
+        return None, via
+    if expires > 0:
+        return ("start", "timer") if via is None else (None, via)
+    if via == "timer":
+        return "end", None
+    return None, via
+
+
+def _ingress_timer(update: dict) -> None:
+    """Apply a DM event's timer to ingress state, before it is recorded, and
+    tell the worker what to do (`_timer_action`)."""
+    event = event_of(update)
+    if event.is_group or event.conversation != "dm" or event.edited or not from_owner(event):
+        return
+    key = event.key
+    if event.expires_in is not None and event.kind in ("timer", "message"):
+        (_timer_on.add if event.expires_in > 0 else _timer_on.discard)(key)
+    action, via = timer_transition(_ingress_via.get(key), kind=event.kind, expires=event.expires_in)
+    if via is None:
+        _ingress_via.pop(key, None)
+        if action == "end":
+            _ingress_private.discard(key)
+    else:
+        _ingress_via[key] = via
+        _ingress_private.add(key)
+    if action:
+        update["_timer_action"] = action
 _journal_lock = threading.RLock()
 _running_turns: dict[str, str] = {}
 _recovered_ids: set[str] = set()
@@ -1110,31 +1173,75 @@ def _remember_turn(key: str, session_id: str | None, ts: dict, message_ids, *, t
         print(f"turn not filed for reply-resume ({type(exc).__name__}: {exc})")
 
 
+def _start_private(key: str, ts: dict, via: str) -> None:
+    _private[key] = {"scratch": str(private_mod.new_scratch(NAME)), "session_id": None,
+                     "turns": 0, "last_ts": time.time(), "via": via,
+                     **{k: ts[k] for k in ("engine", "model", "effort", "effort_caps")
+                        if ts.get(k) is not None}}
+    print(f"[{key}] private session started ({via})")
+
+
+def _end_private(key: str) -> None:
+    pv = _private.pop(key, None)
+    if pv is not None:
+        private_mod.destroy(pv["scratch"])
+        print(f"[{key}] private session ended ({pv.get('via', 'manual')})")
+
+
 def _handle_private(key: str, arg: str, ts: dict) -> None:
     pv = _private.get(key)
     if arg.lower() in ("off", "end", "stop", "exit", "done"):
         if pv is None:
             send(key, "This topic is not in a private session.")
             return
-        private_mod.destroy(pv["scratch"])
-        del _private[key]
+        timer = pv.get("via") == "timer"
+        _end_private(key)
         send(key, "Private session ended and its transcript deleted. This topic is back on "
-                  "the conversation it was in before.")
-        print(f"[{key}] private session ended")
+                  "the conversation it was in before."
+                  + (" Disappearing messages are still on, so your next message starts a new "
+                     "private session; turn the timer off to leave private mode." if timer else ""))
         return
     if pv is not None:
-        send(key, "This topic is already private. /private off ends it.")
+        if pv.get("via") == "timer":
+            pv["via"] = "manual"
+            send(key, "This topic is already private (disappearing messages). It now stays "
+                      "private when the timer is turned off. /private off ends it.")
+        else:
+            send(key, "This topic is already private. /private off ends it.")
         return
     reason = private_mod.unavailable()
     if reason:
         send(key, reason)
         return
-    _private[key] = {"scratch": str(private_mod.new_scratch(NAME)), "session_id": None,
-                     "turns": 0, "last_ts": time.time(),
-                     **{k: ts[k] for k in ("engine", "model", "effort", "effort_caps")
-                        if ts.get(k) is not None}}
+    _start_private(key, ts, "manual")
     send(key, PRIVATE_ON)
-    print(f"[{key}] private session started")
+
+
+def _apply_timer(update: dict, state: dict) -> bool:
+    """Start or end the timer's private session for a DM event, under the
+    topic's lock. False means the event must go no further (a timer change,
+    or a timed message that cannot be handled privately)."""
+    event = event_of(update)
+    key = event.key
+    action = update.get("_timer_action")
+    if action:
+        with _lock_for(key):
+            if action == "start" and key not in _private:
+                reason = private_mod.unavailable()
+                if reason:
+                    send(key, TIMER_REFUSED.format(why=reason.rstrip(".")))
+                else:
+                    _start_private(key, topic_state(state, key), "timer")
+                    send(key, TIMER_ON)
+            elif action == "end" and (_private.get(key) or {}).get("via") == "timer":
+                _end_private(key)
+                send(key, TIMER_OFF)
+    if event.kind == "timer":
+        return False
+    if event.timed and key not in _private:
+        # Never handled outside a private session, whatever happened above.
+        return False
+    return True
 
 
 # -- the turn ----------------------------------------------------------------
@@ -2555,6 +2662,8 @@ def _dispatch(update: dict, state: dict) -> None:
             print(f"ignoring {event.kind} in {key}: somebody other than the owner is in it",
                   file=sys.stderr)
             return
+        if not _apply_timer(update, state):
+            return
         if event.kind == "message" and not event.edited and event.message_id:
             _mark_read(transport, event)
         if event.kind == "membership":
@@ -2653,7 +2762,8 @@ def _journal_receive(update: dict) -> bool:
     """Persist a model request before the transport's cursor moves past it.
     False means it was already handled (a replayed event)."""
     event = event_of(update)
-    chatlog.received(event)
+    _ingress_timer(update)             # before anything records it
+    chatlog.received(event)            # leaves no row for a timed event or a timer topic
     if event.kind != "message" or event.edited or not from_owner(event):
         return True
     key = event.key
@@ -2662,9 +2772,13 @@ def _journal_receive(update: dict) -> bool:
     if command == "/private":
         if command_arg(text).lower() in ("off", "end", "stop", "exit", "done"):
             _ingress_private.discard(key)
+            _ingress_via.pop(key, None)
         else:
             _ingress_private.add(key)
+            _ingress_via[key] = "manual"
         return True
+    if event.timed:
+        return True                    # never journaled, whatever the topic's state
     if key in _ingress_private or key in _private:
         return True
     if command and command not in PROMPT_COMMANDS:

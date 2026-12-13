@@ -25,6 +25,9 @@ from .. import config, db, private
 
 # Set by the bridge: topic key -> is that topic in a private session?
 private_topic = None
+# Set by the bridge: topic key -> is that topic private because its
+# disappearing-messages timer is on? Such a topic leaves no rows at all.
+silent_topic = None
 
 
 def _is_private(key: str | None) -> bool:
@@ -36,7 +39,16 @@ def _is_private(key: str | None) -> bool:
         return True
 
 
+def _silent(key: str | None) -> bool:
+    try:
+        return bool(silent_topic and key and silent_topic(key))
+    except Exception:  # noqa: BLE001 -- unknown means unrecorded
+        return True
+
+
 def _write(direction, transport, method, conversation, message_id, ok, error, text, extra) -> None:
+    if _silent(f"{transport}:{conversation}" if conversation else None):
+        return
     hidden = _is_private(f"{transport}:{conversation}" if conversation else None)
     try:
         with db.session() as con:
@@ -61,7 +73,10 @@ def sent(transport: str, method: str, conversation: str | None, *, message_id=No
 
 
 def received(event) -> None:
-    """One incoming event: a message, an edit or a reaction."""
+    """One incoming event: a message, an edit or a reaction. A disappearing
+    message, and a change of the timer, leave no row."""
+    if getattr(event, "kind", None) == "timer" or getattr(event, "timed", False):
+        return
     extra = {"from": event.sender}
     if event.attachments:
         extra["files"] = [a.filename or a.content_type for a in event.attachments]
