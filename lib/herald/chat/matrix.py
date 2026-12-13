@@ -459,8 +459,10 @@ class MatrixTransport(Transport):
                 "format": "org.matrix.custom.html", "formatted_body": markdown.to_html(text)}
 
     def send(self, conversation: str, text: str, *, markdown: bool = True,
-             reply_to: str | None = None, txn: str | None = None) -> Sent:
+             reply_to: str | None = None, txn: str | None = None,
+             quote: dict | None = None) -> Sent:
         content = self._content(text, markdown)
+        reply_to = (quote or {}).get("id") or reply_to
         if reply_to:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         return self._send_event(conversation, "m.room.message", content, txn=txn,
@@ -756,6 +758,23 @@ class MatrixTransport(Transport):
         return dest
 
     @staticmethod
+    def _reply_fallback(body: str) -> dict | None:
+        """The quote a client put in front of a reply (`> <@who:hs> text`),
+        as {"author", "text"}, or None."""
+        quoted = []
+        for line in (body or "").split("\n"):
+            if not line.startswith(">"):
+                break
+            quoted.append(line[1:].lstrip(" "))
+        if not quoted:
+            return None
+        m = re.match(r"^(?:\* )?<(@[^>]+)>\s?(.*)$", quoted[0])
+        author = m.group(1) if m else ""
+        if m:
+            quoted[0] = m.group(2)
+        return {"author": author, "text": "\n".join(quoted).strip()}
+
+    @staticmethod
     def _strip_reply_fallback(body: str) -> str:
         lines = (body or "").split("\n")
         while lines and lines[0].startswith(">"):
@@ -794,6 +813,11 @@ class MatrixTransport(Transport):
         if msgtype in ("m.text", "m.notice", "m.emote"):
             body = content.get("body") or ""
             if reply_to:
+                fallback = self._reply_fallback(body)
+                base["extra"] = {**(base.get("extra") or {}), "quote": {
+                    "id": reply_to, "author": (fallback or {}).get("author") or "",
+                    "text": (fallback or {}).get("text") or "",
+                    "from_self": bool(fallback) and fallback.get("author") == self.me()}}
                 body = self._strip_reply_fallback(body)
             return Event(kind="message", text=body, reply_to=reply_to, edited=edited, **base)
         if msgtype in ("m.image", "m.file", "m.video", "m.audio"):

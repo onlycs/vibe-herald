@@ -188,8 +188,16 @@ class SignalTransport(Transport):
     # -- sending -------------------------------------------------------------
 
     def send(self, conversation: str, text: str, *, markdown: bool = True,
-             reply_to: str | None = None, txn: str | None = None) -> Sent:
+             reply_to: str | None = None, txn: str | None = None,
+             quote: dict | None = None) -> Sent:
         params = self._send_params(conversation, text, markdown)
+        if quote and str(quote.get("id") or "").isdigit():
+            # signal-cli's quote: the quoted message's timestamp and author,
+            # and its text, which recipients show above the reply.
+            params["quoteTimestamp"] = int(quote["id"])
+            params["quoteAuthor"] = quote.get("author") or account()
+            if quote.get("text"):
+                params["quoteMessage"] = quote["text"]
         return self._call_send("send", conversation, params, text, "send")
 
     def edit(self, conversation: str, message_id: str, text: str, *, markdown: bool = True) -> Sent:
@@ -430,6 +438,13 @@ class SignalTransport(Transport):
                     pass
             attachments.append(att)
         quote = data.get("quote") or {}
+        if quote.get("id"):
+            # What the quoted message said and who wrote it, as Signal carries
+            # it: the bridge puts it in the turn's prompt.
+            author = quote.get("authorUuid") or quote.get("authorNumber") or quote.get("author") or ""
+            base["extra"] = {**base["extra"], "quote": {
+                "id": str(quote["id"]), "author": author, "text": quote.get("text") or "",
+                "from_self": author.lower() in self._self_ids() if author else False}}
         if not text and not attachments:
             if group.get("type") == "UPDATE" or data.get("groupInfo"):
                 return Event(kind="membership", message_id=str(ts), **base)

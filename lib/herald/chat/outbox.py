@@ -79,7 +79,7 @@ def deliver(identifier: int, get_transport=None):
         result = transport.send(row["conversation"], params.get("text", ""),
                                 markdown=params.get("markdown", True),
                                 reply_to=params.get("reply_to"),
-                                txn=f"outbox-{identifier}")
+                                txn=f"outbox-{identifier}", quote=params.get("quote"))
     else:
         result = transport.edit(row["conversation"], str(params["message_id"]), params.get("text", ""),
                                 markdown=params.get("markdown", True))

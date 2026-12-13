@@ -117,7 +117,8 @@ def updates_topic() -> str | None:
     return None
 
 
-def send(topic: str, text: str, *, as_markdown: bool = True, reply_to: str | None = None) -> Sent:
+def send(topic: str, text: str, *, as_markdown: bool = True, reply_to: str | None = None,
+         quote: dict | None = None) -> Sent:
     """Send Markdown to a topic, split at that network's limit. The result
     lists every message id; `ok` means every piece arrived."""
     transport, conversation = transport_for(topic)
@@ -126,7 +127,8 @@ def send(topic: str, text: str, *, as_markdown: bool = True, reply_to: str | Non
     ok, transient, error = True, False, ""
     for i, piece in enumerate(pieces or [""]):
         sent = transport.send(conversation, piece, markdown=as_markdown,
-                              reply_to=reply_to if i == 0 else None)
+                              reply_to=reply_to if i == 0 else None,
+                              **({"quote": quote} if quote and i == 0 else {}))
         ids += sent.message_ids
         if not sent.ok:
             ok, transient, error = False, sent.transient, sent.error

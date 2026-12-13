@@ -38,6 +38,7 @@ class FakeTransport(Transport):
         self.reaction_ids: dict[str, tuple[str, str, str]] = {}  # reaction event id -> what
         self.reaction_log: list[tuple] = []
         self.reply_to: dict[str, str | None] = {}       # sent message id -> what it replied to
+        self.quotes: dict[str, dict | None] = {}        # sent message id -> the quote it showed
         self.typing_calls: list[tuple[str, bool]] = []
         self.created: list[str] = []
         self.foreign: set[str] = set()
@@ -65,13 +66,14 @@ class FakeTransport(Transport):
             return Sent(ok=False, transient=self.transient, error="down")
         return None
 
-    def send(self, conversation, text, *, markdown=True, reply_to=None, txn=None):
+    def send(self, conversation, text, *, markdown=True, reply_to=None, txn=None, quote=None):
         failed = self._ok()
         if failed:
             return failed
         mid = str(next(_ids))
         self.sent.append((conversation, text, mid))
         self.reply_to[mid] = reply_to
+        self.quotes[mid] = quote
         return Sent(ok=True, message_ids=[mid])
 
     def edit(self, conversation, message_id, text, *, markdown=True):

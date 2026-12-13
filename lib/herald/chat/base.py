@@ -171,9 +171,13 @@ class Transport:
     # -- sending -------------------------------------------------------------
 
     def send(self, conversation: str, text: str, *, markdown: bool = True,
-             reply_to: str | None = None, txn: str | None = None) -> Sent:
+             reply_to: str | None = None, txn: str | None = None,
+             quote: dict | None = None) -> Sent:
         """One message. The caller splits; `text` fits `limit`. `txn` is a
-        stable id for a retried send, where the network can deduplicate."""
+        stable id for a retried send, where the network can deduplicate.
+        `quote` ({"id", "author", "text"}) shows the message as a reply that
+        quotes that earlier one (Signal's quote, Matrix's in-reply-to);
+        `reply_to` alone is the network's default threading, if any."""
         raise NotImplementedError
 
     def edit(self, conversation: str, message_id: str, text: str, *,

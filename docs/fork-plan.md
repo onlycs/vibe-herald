@@ -774,6 +774,27 @@ DM3. Replies use the same timer without Herald setting it: signal-cli stores
      an incoming message's timer on the contact and puts the contact's timer on
      every message it sends there (SendHelper, 0.14.10).
 
+### Reply quoting, both ways
+
+Q1. Inbound (upstream 73c058f, for Telegram, ported to Signal and Matrix):
+    `sent_at_line` now gives the message's own id and, when it quotes or
+    replies to another, that message as a quoted block with who wrote it (the
+    user or Herald) and when, marked as data. Its text comes from the
+    network's copy (Signal's dataMessage.quote, kept in event.extra["quote"];
+    a Matrix reply fallback, which used to be stripped and lost) or else from
+    chat_log by message id, which covers Herald's own replies and messages from
+    earlier sessions within chat.log_days. A Signal message id is its send time,
+    so "when" survives even without a log row; a quote whose text is gone says
+    so. Private topics' log rows have no text, so there only the network's copy
+    is used.
+Q2. Outbound: a turn that starts its answer with `[[reply-to: <id>]]` (the
+    preambles say how) is sent as a reply quoting that message of this
+    conversation: Signal's quoteTimestamp/quoteAuthor/quoteMessage, Matrix's
+    m.in_reply_to. The id must be in chat_log for this conversation (the text
+    is what Signal shows); otherwise the marker is dropped and the answer goes
+    out as usual. `Transport.send(..., quote=)`, carried through the outbox.
+    Default replies are unchanged (Signal still sends them without a quote).
+
 ### Chat status as reactions, parallel turns (wip/reactions)
 
 R1. `chat.progress` = `reactions` (default here) | `message`. In reactions
