@@ -2106,6 +2106,31 @@ def cmd_agent(args) -> int:
     return 1
 
 
+def cmd_egress(args) -> int:
+    """List the hosts the Office VM tried to reach and was refused, by day."""
+    from herald import egress  # noqa: PLC0415
+    with db.session() as con:
+        rows = egress.recent(con, args.days)
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return 0
+    if not rows:
+        print(f"nothing refused in the last {args.days} day(s)")
+        return 0
+    day = None
+    for r in rows:
+        if r.get("day") != day:
+            day = r.get("day")
+            print(_c(day or "?", BOLD))
+        methods = ", ".join(sorted(r.get("methods") or {}))
+        ports = ",".join(str(p) for p in r.get("ports") or [])
+        note = "alerted" if r.get("alerted") else ("over the daily cap" if r.get("over_cap") else "")
+        print(f"  {r.get('host')}  {r.get('count')}x  {methods}{(' :' + ports) if ports else ''}"
+              f"{('  (' + note + ')') if note else ''}")
+    print(_c(f"denied lines (7 days): {egress.raw_dir()}", DIM))
+    return 0
+
+
 def cmd_bridge(args) -> int:
     """The browser bridge. See lib/herald/browserbridge.py."""
     from herald import browserbridge as bb  # noqa: PLC0415
@@ -2842,7 +2867,7 @@ def cmd_search(args) -> int:
 # What `herald` will run from inside a private session: the subcommands that
 # only read. An allowlist, so a subcommand added later is refused there until
 # someone decides it is a read.
-PRIVATE_READS = {"status", "db", "fact", "find", "latency", "session", "check", "context", "search"}
+PRIVATE_READS = {"status", "db", "fact", "find", "latency", "session", "check", "context", "search", "egress"}
 PRIVATE_READ_OPS = {"obligation": ("op", {"list"}), "deadline": ("op", {"list"}),
                     "safety": ("op", {"status", "test"}), "chat": ("op", {"log", "status", "topics"}),
                     "secret": ("op", {"has", "status"}),
@@ -3074,6 +3099,11 @@ def main() -> int:
     x.add_argument("--file", help="read the prompt from a file instead")
     x.add_argument("--topic", default=None, help="chat topic for the card (default: this turn's)")
     ag.set_defaults(fn=cmd_agent)
+
+    eg = sub.add_parser("egress", help="what the Office VM's egress proxy refused (lib/herald/egress.py)")
+    eg.add_argument("--days", type=int, default=7, help="how many days back (default 7)")
+    eg.add_argument("--json", action="store_true")
+    eg.set_defaults(fn=cmd_egress)
 
     br = sub.add_parser("bridge", help="the browser bridge: pair the extension, push subscriptions")
     br_sub = br.add_subparsers(dest="op", required=True)

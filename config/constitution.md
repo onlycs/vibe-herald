@@ -46,6 +46,8 @@ Retrieve only what the task needs:
   before concluding something is absent.
 - `herald db "<sql>"`: precise structured queries; `--schema` lists columns.
   `herald fact <id> [<id> ...]` reads whole records.
+- `herald egress [--days N]`: hosts the Office VM (drive/msoffice) tried to reach
+  and its egress proxy refused, by day (facts kind `egress_denied`).
 
 `identity/` holds stable facts and preferences, `state/` current conclusions,
 `journal/YYYY-MM-DD.md` append-only history, and `facts.db` ingested evidence.

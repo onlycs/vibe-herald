@@ -591,6 +591,8 @@ def handle(message: dict, *, private: bool = False, session: str | None = None) 
         elif method == "tools/call":
             content, is_error = call_tool(params.get("name") or "", params.get("arguments") or {},
                                           private=private)
+            if not private:
+                content = content + _context_note(_call.session)
             result = {"content": content, "isError": is_error}
         elif method in ("resources/list", "prompts/list"):
             result = {method.split("/")[0]: []}
@@ -601,6 +603,19 @@ def handle(message: dict, *, private: bool = False, session: str | None = None) 
         return {"jsonrpc": "2.0", "id": mid,
                 "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}}
     return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+def _context_note(session_id: str | None) -> list[dict]:
+    """The PostToolUse hook's `additionalContext`, here: a session whose
+    context is nearly full is told so with the result of its next tool call
+    (lib/herald/contextwatch.py). Fails open."""
+    try:
+        from . import contextwatch  # noqa: PLC0415
+        chat = bool(session_env(session_id).get("HERALD_CHAT_TOPIC"))
+        text = contextwatch.note(session_id, chat=chat)
+    except Exception:  # noqa: BLE001 -- a usage estimate never fails a tool call
+        return []
+    return [{"type": "text", "text": f"[Herald] {text}"}] if text else []
 
 
 def _version() -> str:
