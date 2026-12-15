@@ -953,7 +953,35 @@ SG4. `/new` carry-over: handoff read transcript files only, and OpenCode keeps
      `safeguard_reverted` (and their replies) in case a revert failed. A
      safeguard error on the last run does not add "ended in an error".
 
+### Office VM egress alerts (wip/egress-alerts)
+
+E1. `bin/herald-egress` (supervised job `com.herald.egress`, on unless
+    `egress_alerts.enabled` is false) listens on TCP 8796 for Squid's native
+    access log from drive/msoffice-egress. 8793 was asked for but is
+    `bin/herald-browser`'s (and 8794 browser review, 8795 `herald debug`), so
+    8796. No auth on the socket: a NetworkPolicy admits only the proxy pod;
+    lines that do not parse are dropped, lines > 4 KB, > 8 connections and
+    > 200 lines/s (token bucket) too.
+E2. Only `TCP_DENIED*` actions. Host from the URL (CONNECT host:port, else the
+    URL's host), validated as a hostname or IP. Per host per day: a 60 s
+    window from the first refusal, then one message with the count; later
+    refusals that day only count. `daily_cap` (10) messages a day, then one
+    summary 10 min after the first host over the cap, then silence until
+    the next day (configured timezone).
+E3. Ledger: fact `egress`/`egress_denied`, external id `<date>:<host>`, with
+    count, methods, ports, codes, up to 5 sample URLs, alerted/over_cap; plus
+    `egress`/`egress_state` per day (alerts sent, overflow, summary_sent), so a
+    restart neither re-alerts nor forgets the cap. Written at most every 10 s
+    and whenever an alert goes out. Denied lines appended to
+    `raw/egress/denied-<date>.log`, 7 days kept. `herald egress [--days N]`
+    lists them (allowed in private sessions; read-only), and the constitution
+    points sessions at it.
+
 ## Needs from Angad
+
+- Office VM egress alerts: on the `herald` Service add port `egress-log` TCP
+  8796; a NetworkPolicy admitting only msoffice-egress to it; Squid
+  `access_log tcp://herald.assistant.svc.cluster.local:8796 squid <acl>`.
 
 - Bitwarden: `herald config set bitwarden.server_url https://<vaultwarden>`,
   then `herald secret request bitwarden.client_id`, `bitwarden.client_secret`

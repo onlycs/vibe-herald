@@ -368,7 +368,18 @@ def container_jobs() -> dict[str, dict]:
     jobs = launchd_jobs()
     jobs.update(mcp_jobs())
     jobs.update(bridge_jobs())
+    jobs.update(egress_jobs())
     return jobs
+
+
+def egress_jobs() -> dict[str, dict]:
+    """The Office VM egress-alert listener (port 8793), unless
+    `egress_alerts.enabled` is off."""
+    if not config.get("egress_alerts.enabled", True):
+        return {}
+    label = f"{LABEL_PREFIX}.egress"
+    return {label: _plist(label, [config.python(), str(config.ROOT / "bin" / "herald-egress")],
+                          keepalive=True)}
 
 
 def bridge_jobs() -> dict[str, dict]:

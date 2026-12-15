@@ -2157,6 +2157,10 @@ def _opencode_turn(client, sid: str, text: str, *, state: dict, on_progress,
                 if mark is not None:
                     _mark(state, "model", None, mark)
                 state["round_trips"] = state.get("round_trips", 0) + 1
+                if state.get("watch_context"):
+                    from . import contextwatch  # noqa: PLC0415
+                    contextwatch.record(state["watch_context"], contextwatch.used_tokens(data.get("tokens")),
+                                        state.get("context_window"))
                 limit = ((data.get("native") or {}).get("rateLimit") or {})
                 if limit.get("status") == "rejected":
                     state["rate_limited"] = True
@@ -2303,6 +2307,10 @@ def _run_opencode(prompt: str, *, model: str | None, effort: str | None, cwd: Pa
                 "HERALD_RETRIEVAL_TURN": uuid.uuid4().hex,
                 "HERALD_OPENCODE_SESSION": sid,
             })
+            if not private:
+                # herald-mcp tells the session when it is nearly full (contextwatch)
+                state["watch_context"] = sid
+                state["context_window"] = _opencode_window(client, ref)
         out = json.dumps({"session_id": sid}) + "\n"
         if on_progress and not lean:
             on_progress(Progress("session", sid))

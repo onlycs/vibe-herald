@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Listen for the Office VM's egress proxy log (port 8796) and alert on refusals.
+
+See lib/herald/egress.py. The supervisor runs it while `egress_alerts.enabled`
+is on (the default). Squid on drive/msoffice-egress sends its access log here
+with `access_log tcp://herald.assistant.svc.cluster.local:8796 squid`; a
+NetworkPolicy should admit only that pod.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+
+from herald import egress  # noqa: E402
+
+if __name__ == "__main__":
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__)
+        raise SystemExit(0)
+    raise SystemExit(egress.serve())

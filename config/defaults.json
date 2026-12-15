@@ -261,6 +261,14 @@
     "worker_memory_max": "3G",
     "review_port": 8794
   },
+  "egress_alerts": {
+    "_comment": "Signal alerts when the Office Online Server VM (drive/msoffice) is refused by its allowlisting egress proxy (drive/msoffice-egress, Squid). bin/herald-egress listens on port (TCP) for Squid's native access log (access_log tcp://herald.assistant.svc.cluster.local:8796 squid); only TCP_DENIED lines count. One message per refused host per day after a 60 s burst window, at most daily_cap a day, then one 'and N more'. Ledger: facts source egress, kind egress_denied; `herald egress` lists them. name: what the alerts call the VM. bind: listen address (the Service must reach it). See lib/herald/egress.py.",
+    "enabled": true,
+    "port": 8796,
+    "daily_cap": 10,
+    "name": "Office VM",
+    "bind": "0.0.0.0"
+  },
   "bridge": {
     "_comment": "The browser bridge (bin/herald-bridge, lib/herald/browserbridge.py): port 8791, the one Herald port meant to be published through an ingress. A browser extension posts session cookies to it, and browsers subscribed at /push/ get a Web Push when Herald needs a login. url is its public address (env HERALD_BRIDGE_URL), shown with /pair codes. integrations: per service, the cookie hosts it accepts ({setting} or {setting|fallback} placeholders), the program in an extension's bin/ that checks and keeps them, the page a push opens, and its title.",
     "enabled": true,

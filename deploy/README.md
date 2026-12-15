@@ -63,6 +63,7 @@ Back up the PVC; it is the whole person. The program is in the image.
 | 8791 | `bin/herald-bridge`, the browser bridge: `/v1/pair`, `/v1/cookies/<integration>`, `/v1/push/subscribe`, `/push/` (page + service worker), `/healthz` | **The one port to publish through an ingress** (TLS, any hostname, e.g. `herald-bridge.<your domain>`): the canvas-bridge extension and the `/push/` page run in Angad's browser, wherever it is. Everything on it needs a device token except pairing (one-time codes, rate limited), the push page and health. Service port `bridge` on the same `herald` Service is fine. |
 | 8792 | `bin/herald-secrets`, the secret paste page (`/s/<one-time token>`, `/healthz`); runs once `surfaces.secret_intake.url` is set | Only to Angad's devices: a **private** ingress (tailnet, VPN or LAN-only entrypoint), TLS, hostname = `surfaces.secret_intake.url`. Needs `surfaces.secret_intake.bind: "0.0.0.0"` (or env `HERALD_SURFACES_BIND=0.0.0.0`) so the Service can reach it; tokens are single use and expire. Never on the public ingress. |
 | 8793 | `bin/herald-browser`, the browser view for `herald browse login` (`/v/<token>/...`, `/healthz`) **and** the live screen at `/vnc/` (relayed inside the pod to websockify on 127.0.0.1:6093, which needs the same token); runs once `surfaces.browser_view.url` is set | Same as 8792: private ingress only, TLS, hostname = `surfaces.browser_view.url`, route `/` (including `/vnc/` and WebSocket upgrades) to 8793 with no path rewriting. `surfaces.browser_view.bind: "0.0.0.0"`. |
+| 8796 | `bin/herald-egress`, raw TCP (not HTTP): Squid's access log from drive/msoffice-egress, for the Office VM refusal alerts; on by default (`egress_alerts.enabled`) | Cluster only: Service port `egress-log` (TCP 8796) on the `herald` Service, and a NetworkPolicy ingress rule admitting **only** the msoffice-egress pod to it. Never on an ingress. See "Office VM egress alerts" below. |
 | 5993, 6093 | x11vnc and websockify/noVNC, always 127.0.0.1 inside the pod | never; 8793 relays `/vnc/` |
 | 9333 | the profile browser's DevTools, 127.0.0.1 | never |
 | 8799 | setup page (`herald setup --web`, only while it runs) | not exposed; use `kubectl port-forward` |
@@ -337,6 +338,43 @@ Defaults in this fork (`config/defaults.json`), nothing required:
 
 If the ConfigMap overlay sets `chat.max_parallel_turns` (the old default was
 2), raise it or drop it; the overlay wins over these defaults.
+
+## Office VM egress alerts
+
+drive/msoffice (the Office Online Server VM) reaches the internet only through
+the allowlisting Squid in drive/msoffice-egress. Herald alerts on Signal when
+that proxy refuses a request: a missing allowlist entry, or the VM doing
+something it should not. Squid sends its log to `bin/herald-egress` (a
+supervised job, TCP **8796**; 8793 is the browser view and 8795 the debug
+page, so the port asked for originally was taken).
+
+Homelab side:
+
+- `herald` Service: add `{name: egress-log, port: 8796, targetPort: 8796,
+  protocol: TCP}`.
+- NetworkPolicy on the Herald pod: allow ingress to TCP 8796 from the
+  msoffice-egress pod only (namespace `drive`, its pod labels). The socket has
+  no authentication; that rule is what keeps others off it.
+- Squid (msoffice-egress), sending only refused requests:
+
+      acl refused http_status 403
+      access_log tcp://herald.assistant.svc.cluster.local:8796 squid refused
+
+  (or any acl that matches TCP_DENIED; Herald ignores every other line anyway).
+  The format must be Squid's native `squid` logformat.
+
+Herald side, all optional (`config/defaults.json`): `egress_alerts.enabled`
+(true), `egress_alerts.port` (8796), `egress_alerts.daily_cap` (10),
+`egress_alerts.name` ("Office VM"), `egress_alerts.bind` ("0.0.0.0").
+
+What it does: only TCP_DENIED lines count; one Signal message per refused host
+per day, sent about 60 s after the first refusal with the count ("Office VM
+was refused: example.com (CONNECT, 3 times in 40 s)"); at most `daily_cap` a
+day, then one "and N more" message. Lines that do not parse are ignored; lines
+over 4 KB, more than 8 connections and more than 200 lines/s are dropped.
+`herald egress` lists what was refused by day (facts `egress_denied` in the
+ledger); the denied lines themselves are kept 7 days in
+`$HERALD_HOME/raw/egress/`.
 
 ## `herald dev` and `herald homelab`
 
