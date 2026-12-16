@@ -994,7 +994,7 @@ def mail_trash(con, *, actor: str, message: str, tier: str = "amber") -> dict:
 def compose(*, to: str, subject: str, body: str, cc: str | None = None,
             in_reply_to: str | None = None, references: str | None = None,
             attachments: list[str] | None = None, account=None,
-            from_: str | None = None) -> EmailMessage:
+            from_: str | None = None, quote: dict | None = None) -> EmailMessage:
     """The message a draft or a send carries. Shared with red.py's mail.send.
 
     From is the account's sending address (`pim.send_from`), or `from_`,
@@ -1021,7 +1021,7 @@ def compose(*, to: str, subject: str, body: str, cc: str | None = None,
             refs = f"{refs} {in_reply_to}".strip()
     if refs:
         msg["References"] = refs
-    mailfmt.set_body(msg, body)
+    mailfmt.set_body(msg, body, quote)
     for path in attachments or []:
         f = pathlib.Path(path)
         ctype, _ = mimetypes.guess_type(f.name)
@@ -1035,7 +1035,8 @@ def mail_draft(con, *, actor: str, to: str, subject: str, body: str,
                cc: str | None = None, in_reply_to: str | None = None,
                references: str | None = None, tier: str = "green",
                attachments: list[str] | None = None,
-               draft_id: str | None = None, account: str | None = None) -> dict:
+               draft_id: str | None = None, account: str | None = None,
+               quote: bool = True) -> dict:
     """Save a draft in the Drafts folder. Green: only the user sees it until sent.
 
     With `draft_id` (the Message-ID a previous call returned), the old draft is
@@ -1045,14 +1046,22 @@ def mail_draft(con, *, actor: str, to: str, subject: str, body: str,
 
     `attachments` are local file paths. A draft that carries the file is the
     whole point when the user asked to send one.
+
+    A reply quotes the message it answers ("On <date>, <name> wrote:" and the
+    original, lib/herald/mailquote.py) unless `quote` is False; one whose
+    original cannot be found raises mailquote.NotFound before anything is saved.
     """
     if draft_id is not None and (not isinstance(draft_id, str) or not draft_id.strip()):
         raise ValueError("draft_id must be a nonempty string")
     # A reply is drafted in the account its thread came from.
     acct = pim.account(account) if account else (pim.account_of_message(con, in_reply_to)
                                                  or pim.default_account())
+    quoted = None
+    if in_reply_to and quote:
+        from . import mailquote  # noqa: PLC0415
+        quoted = mailquote.for_reply(con, in_reply_to, acct)
     msg = compose(to=to, subject=subject, body=body, cc=cc, in_reply_to=in_reply_to,
-                  references=references, attachments=attachments, account=acct)
+                  references=references, attachments=attachments, account=acct, quote=quoted)
     raw = msg.as_bytes(policy=email_policy.SMTP)
     with _imap(acct) as client:
         listed = pim.folders(client)
@@ -1073,6 +1082,7 @@ def mail_draft(con, *, actor: str, to: str, subject: str, body: str,
     _log(con, actor, tier, "mail.draft", to,
          f"{verb} '{subject[:60]}' to {to}{where}", f"mail-draft:{msg['Message-ID']}")
     return {"id": msg["Message-ID"], "folder": drafts.name, "replaced": replaced,
+            "quoted": quoted["attribution"] if quoted else None,
             "account": acct.id, "from": msg["From"]}
 
 

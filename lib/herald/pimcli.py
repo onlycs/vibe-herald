@@ -118,7 +118,7 @@ def cmd_mail(args) -> int:
                     con, actor=_actor(args), to=args.to, subject=args.subject, body=body,
                     cc=args.cc, in_reply_to=args.in_reply_to, references=args.references,
                     attachments=args.attach or None, draft_id=args.replace,
-                    account=args.account))
+                    account=args.account, quote=not args.no_quote))
                 return 0
             if op == "folder":
                 _out(pimwrite.mail_folder_create(con, actor=_actor(args), name=args.name,
@@ -358,8 +358,11 @@ def register(sub) -> None:
     d.add_argument("--body")
     d.add_argument("--body-file")
     d.add_argument("--cc")
-    d.add_argument("--in-reply-to", help="Message-ID being replied to")
+    d.add_argument("--in-reply-to", help="Message-ID being replied to; the draft quotes it "
+                                         "('On <date>, <name> wrote:' and '> ' lines)")
     d.add_argument("--references")
+    d.add_argument("--no-quote", action="store_true",
+                   help="with --in-reply-to: do not quote the original under the reply")
     d.add_argument("--attach", action="append", help="a local file; repeat for more")
     d.add_argument("--replace", metavar="DRAFT_ID",
                    help="the Message-ID of an earlier draft this one replaces")

@@ -33,7 +33,14 @@ def to_html(text: str) -> str:
     return "<div>" + "".join(parts) + "</div>"
 
 
-def set_body(msg: EmailMessage, text: str) -> None:
-    """Give `msg` a plain body plus its HTML rendering. Attach files after."""
+def set_body(msg: EmailMessage, text: str, quote: dict | None = None) -> None:
+    """Give `msg` a plain body plus its HTML rendering. Attach files after.
+
+    `quote` (lib/herald/mailquote.py) goes under the reply in both: its
+    attribution and "> " lines in the plain part, its blockquote in the HTML."""
+    if quote:
+        msg.set_content(f"{text.rstrip()}\n\n{quote['text']}\n")
+        msg.add_alternative(to_html(text) + quote["html"], subtype="html")
+        return
     msg.set_content(text)
     msg.add_alternative(to_html(text), subtype="html")

@@ -94,6 +94,15 @@ def prepare_mail(p: dict, con=None) -> dict:
                 with db.session() as c:
                     acct = pim.account_of_message(c, p["in_reply_to"])
         acct = acct or pim.default_account()
+    if p.get("in_reply_to") and "quote" not in p:
+        # The quote is part of what is approved: built now, shown on the card,
+        # sent from the payload. `"quote": None` (--no-quote) leaves it off.
+        from . import mailquote  # noqa: PLC0415
+        if con is not None:
+            p["quote"] = mailquote.for_reply(con, p["in_reply_to"], acct)
+        else:
+            with db.session() as c:
+                p["quote"] = mailquote.for_reply(c, p["in_reply_to"], acct)
     sender, note = pim.send_from(acct)
     p["account"] = acct.id
     p["from"] = sender
@@ -121,6 +130,9 @@ def _render_mail(p: dict) -> str:
     if p.get("from_note"):
         lines += ["", p["from_note"]]
     lines += ["", preview]
+    if p.get("quote"):
+        from . import mailquote  # noqa: PLC0415
+        lines += ["", mailquote.card_preview(p["quote"])]
     return "\n".join(lines)
 
 
@@ -183,7 +195,7 @@ def _perform_mail(p: dict) -> tuple[str, str]:
     msg = pimwrite.compose(to=p["to"], subject=p["subject"], body=p["body"],
                            cc=p.get("cc"), in_reply_to=p.get("in_reply_to"),
                            references=p.get("references"), account=acct,
-                           from_=p.get("from"))
+                           from_=p.get("from"), quote=p.get("quote") or None)
     rcpts = [a for _, a in getaddresses([p["to"], p.get("cc") or ""]) if a]
     if not rcpts:
         raise ValueError("mail.send has no recipient address")

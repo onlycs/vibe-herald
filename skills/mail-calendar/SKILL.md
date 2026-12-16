@@ -60,7 +60,7 @@ school email"). Calendars, tasks and contacts are only on the default account.
 ## Mail (green and amber)
 
     herald mail draft --to A --subject S --body-file F [--cc C]
-                      [--in-reply-to '<msgid>'] [--references '...']
+                      [--in-reply-to '<msgid>'] [--references '...'] [--no-quote]
                       [--attach PATH ...] [--replace '<earlier draft msgid>']
     herald mail label <id> LABEL [--remove]      # an IMAP keyword; spaces become _
     herald mail move <id> FOLDER [--create]      # a name, or \Archive / \Trash
@@ -73,8 +73,16 @@ collector did not read: `<id> --folder F` or `--uid N --folder F`. Restore a
 trashed message with `herald mail move --uid 2987 --folder Trash INBOX`.
 
 For a reply, take `message_id` and `references` from the fact
-(`herald mail show`) and pass them, so the reply threads. A reply is drafted
-in the account the message came from; `--account ID` chooses one for a new
+(`herald mail show`) and pass them, so the reply threads. A reply quotes the
+message it answers, as a mail client does: your text, then "On <date>, <name>
+wrote:" and the original with "> " before each line (a blockquote in the HTML
+version). Write only your reply in the body file; never paste the original
+into it yourself, or it appears twice. Leave the quote off with `--no-quote`
+only when the user asks, or when quoting would forward something the
+recipients should not see (a reply that adds people the original was not
+sent to). If the original cannot be found the command stops and says so;
+read it with `herald mail show <id> --folder F` first, or use `--no-quote`.
+A reply is drafted in the account the message came from; `--account ID` chooses one for a new
 message (default: the default account). Labels on a Gmail account are Gmail
 labels. A draft is green: nobody sees it until it is sent.
 
@@ -82,11 +90,14 @@ labels. A draft is green: nobody sees it until it is sent.
 
     herald act mail-send --to A --subject S --body-file F [--cc C]
                          [--in-reply-to '<msgid>'] [--references '...'] [--account ID]
+                         [--no-quote]
 
 Only when the user asked in this conversation. The user's phone shows the
 exact message, including the From it goes out as and which account sends it;
 nothing goes out without the tap, and the copy lands in Sent. A reply goes from
-the account the thread came from. A Gmail account whose address differs from
+the account the thread came from, and quotes the original as a draft does
+(above); the card shows the quote's first lines, so the user sees what is
+quoted before they tap. A Gmail account whose address differs from
 its login (angad@umd.edu signed in as angad@terpmail.umd.edu) can only send as
 the address if Gmail has it as a verified "Send mail as" alias; otherwise Gmail
 shows the login, and the card says so. Never try to make it look otherwise.

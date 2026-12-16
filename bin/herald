@@ -1627,6 +1627,8 @@ def cmd_act(args) -> int:
         for key in ("cc", "in_reply_to", "references", "account"):
             if getattr(args, key, None):
                 payload[key] = getattr(args, key)
+        if args.no_quote:
+            payload["quote"] = None
         try:
             payload = red.prepare_mail(payload)
         except (LookupError, ValueError) as exc:
@@ -2964,8 +2966,11 @@ def main() -> int:
     ms.add_argument("--body")
     ms.add_argument("--body-file")
     ms.add_argument("--cc")
-    ms.add_argument("--in-reply-to", help="Message-ID header being replied to")
+    ms.add_argument("--in-reply-to", help="Message-ID header being replied to; the reply quotes it "
+                                          "('On <date>, <name> wrote:' and '> ' lines)")
     ms.add_argument("--references", help="the References header of the message replied to")
+    ms.add_argument("--no-quote", action="store_true",
+                    help="with --in-reply-to: do not quote the original under the reply")
     ms.add_argument("--account", help="mail account id (default: the account the replied-to "
                                       "message came from, else the default account)")
     issue = act_sub.add_parser("issue-open", parents=[common],
