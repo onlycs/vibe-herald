@@ -3,9 +3,10 @@
 Reading is spread across the collectors (`collectors/mail.py`, `calendars.py`,
 `tasks.py`, `contacts.py`) and `pim.py`/`dav.py`. Writing is not: every IMAP
 STORE, APPEND, MOVE or CREATE and every CalDAV/CardDAV PUT, DELETE or
-MKCALENDAR Herald makes, and every file the drive extension puts, moves,
-copies or deletes on the user's Seafile drive over WebDAV, is in this module,
-and every call here records a row in the `actions` table before it returns. That is what makes the amber tier --
+MKCALENDAR Herald makes, and every DAV write to the user's Seafile drive, is
+in this module, and every call here records a row in the `actions` table
+before it returns (a drive edit or delete is red: red.py records it, after
+the owner's tap; see the drive section). That is what makes the amber tier --
 "reversible actions that only the user sees, never silent" -- real, because the
 dawn snapshot reads that table and the digest reports what accumulated.
 
@@ -51,6 +52,7 @@ Message-ID, so a message moved by hand is still found.
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import functools
 import hashlib
@@ -59,6 +61,7 @@ import mimetypes
 import pathlib
 import re
 import urllib.parse
+import xml.etree.ElementTree as ET
 from email import policy as email_policy
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -1106,24 +1109,71 @@ def contact_set_address(con, *, actor: str, card: str, etag: str | None,
 # --------------------------------------------------------------------------
 # Files on the user's Seafile drive, over WebDAV (seafdav), for the drive
 # extension ($HERALD_HOME/extensions/drive), which looks these up as
-# `pimwrite.drive_<op>` and refuses to write while one is missing. Amber: only
-# the user sees their own library, and Seafile keeps a deleted or overwritten
-# file in the library's trash and file history, so each of these can be undone
-# there. One actions row per call, after the server said yes.
+# `pimwrite.drive_<op>` and refuses to write while one is missing. Every DAV
+# write Herald makes to the drive is here; tools/guard.py refuses a session's
+# own curl, requests or rclone against /seafdav and points it at `herald drive`.
 #
-# Its own login (`auth`, the extension's Seafile account), so a fresh
-# requests.Session per call rather than dav.Client, which is the Purelymail
-# DAV login. PUT, MKCOL, MOVE, COPY and DELETE only: no POST, no ACL, nothing
-# that shares a file or reaches another person.
+# Each call is classified in code, never by the caller, from what is on the
+# drive now (a PROPFIND on the target first):
+#
+#   read    ls, tree, find, stat, cat, get: the extension's own, no door
+#   create  mkdir; put, cp or mv to a path that does not exist yet.
+#           Amber: logged, no card. The write still carries If-None-Match: *
+#           (put) or Overwrite: F (cp, mv), so a file that appears between
+#           the PROPFIND and the write is a Conflict, never replaced.
+#   edit    any put, cp or mv that would replace something: the target exists,
+#           or overwrite=True. Red: `drive.edit` in red.py.
+#   delete  rm. Red: `drive.delete` in red.py.
+#
+# A red call files the approval with red.run and waits for the owner's 👍. The
+# card is rendered from the payload (operation, exact paths, size of the new
+# file, what is there now), and the write runs only inside red.execute, after
+# the tap, where it checks the drive still matches what the card described:
+# a changed local file, source or target is a Conflict and nothing is written.
+#
+# The password is never stored. `auth` is (user, password) from the
+# environment variable the vault tap set for this one command; it lives in a
+# context variable for the length of one call, and is in no payload, approval,
+# actions row, URL, log line or setting. A URL with credentials in it is
+# refused. Its own login, so a fresh requests.Session per request rather than
+# dav.Client (the Purelymail DAV login). PUT, MKCOL, MOVE, COPY, DELETE and
+# the PROPFIND read only: no POST, no ACL, nothing that shares a file.
 # --------------------------------------------------------------------------
 
 DRIVE_PUT_TIMEOUT = (TIMEOUT, 600)   # (connect, between reads): uploads can be large
+DRIVE_EDIT, DRIVE_DELETE = "drive.edit", "drive.delete"
+
+#: (user, password) for the red call in flight, set by `_drive_red` and read
+#: by the performer inside red.execute. Never written anywhere.
+_DRIVE_AUTH: contextvars.ContextVar = contextvars.ContextVar("herald_drive_auth", default=None)
+
+_PROPFIND_BODY = ("<?xml version='1.0' encoding='utf-8'?>"
+                  "<d:propfind xmlns:d='DAV:'><d:prop><d:resourcetype/><d:getcontentlength/>"
+                  "<d:getetag/><d:getlastmodified/></d:prop></d:propfind>")
+
+
+def _drive_auth(auth) -> tuple[str, str]:
+    if not (isinstance(auth, (tuple, list)) and len(auth) == 2
+            and all(isinstance(a, str) and a for a in auth)):
+        raise ValueError("auth is (user, password), from the vault-tapped environment variable")
+    return (auth[0], auth[1])
+
+
+def _drive_url(url: str) -> str:
+    parts = urlsplit(str(url))
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"not a drive URL: {_drive_path(str(url))}")
+    if parts.username is not None or parts.password is not None:
+        # Credentials in a URL end up in payloads, logs and the actions table.
+        raise ValueError("a drive URL must not carry credentials; pass them as auth")
+    return str(url)
 
 
 def _drive_session(auth: tuple[str, str]):
     import requests  # noqa: PLC0415 -- only the drive needs it at import time
     s = requests.Session()
     s.auth = tuple(auth)
+    s.trust_env = False          # no ~/.netrc logins or proxies picked up behind our back
     return s
 
 
@@ -1146,35 +1196,112 @@ def _drive_request(method: str, url: str, auth, *, headers: dict | None = None,
     return r
 
 
+def _drive_stat(url: str, auth) -> dict | None:
+    """What is at `url` now (PROPFIND, Depth 0), or None if nothing is."""
+    r = _drive_request("PROPFIND", url, auth, data=_PROPFIND_BODY.encode(),
+                       headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"})
+    if r.status_code == 404:
+        return None
+    if r.status_code != 207:
+        raise RuntimeError(f"PROPFIND {_drive_path(url)} answered {r.status_code}")
+    try:
+        root = ET.fromstring(r.content)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"PROPFIND {_drive_path(url)}: unreadable answer ({exc})") from None
+    ns = "{DAV:}"
+    for resp in root.iter(f"{ns}response"):
+        for propstat in resp.iter(f"{ns}propstat"):
+            status = propstat.findtext(f"{ns}status") or ""
+            if " 200" not in status:
+                continue
+            prop = propstat.find(f"{ns}prop")
+            if prop is None:
+                continue
+            kind = prop.find(f"{ns}resourcetype")
+            folder = kind is not None and kind.find(f"{ns}collection") is not None
+            length = (prop.findtext(f"{ns}getcontentlength") or "").strip()
+            return {"dir": folder, "size": int(length) if length.isdigit() else None,
+                    "etag": (prop.findtext(f"{ns}getetag") or "").strip() or None,
+                    "modified": (prop.findtext(f"{ns}getlastmodified") or "").strip() or None}
+    raise RuntimeError(f"PROPFIND {_drive_path(url)}: no properties in the answer")
+
+
 def _drive_log(actor: str, kind: str, path: str, summary: str, url: str) -> None:
     with db.session() as con:
-        _log(con, actor, "amber", kind, path, summary, f"drive:{url}")
+        _log(con, actor, "amber", kind, path, summary, f"drive:{_drive_path(url)}")
 
+
+def _sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _there(stat: dict | None) -> dict | None:
+    return None if stat is None else {k: stat.get(k) for k in ("dir", "size", "etag", "modified")}
+
+
+def _drive_red(kind: str, payload: dict, auth, actor: str) -> str:
+    """File the card, wait for the tap, and let red.execute do the write."""
+    from . import red  # noqa: PLC0415 -- red imports notify, which imports chat
+    token = _DRIVE_AUTH.set(_drive_auth(auth))
+    try:
+        result = red.run(kind, payload, actor=actor)
+    finally:
+        _DRIVE_AUTH.reset(token)
+    if result.get("state") != "done":
+        raise PermissionError(f"not done: the owner's answer was {result.get('state')} "
+                              f"(approval {result.get('approval_id')})")
+    return result["summary"]
+
+
+# -- the extension's door: drive_put, drive_mkdir, drive_mv, drive_cp, drive_rm
 
 def drive_put(url: str, local_path, *, auth, actor: str, overwrite: bool = False) -> str:
-    """Upload one file, streamed. Without `overwrite` it is a create
-    (`If-None-Match: *`): a file already there is a Conflict and is left alone."""
-    src = pathlib.Path(local_path)
+    """Upload one file. A new path is a create (amber); replacing anything, or
+    `overwrite`, is an edit and waits for the owner's 👍."""
+    auth, url = _drive_auth(auth), _drive_url(url)
+    src = pathlib.Path(local_path).resolve()
     size = src.stat().st_size                      # FileNotFoundError before connecting
+    if not src.is_file():
+        raise IsADirectoryError(f"{src} is not a file")
     path = _drive_path(url)
-    headers = {"Content-Type": mimetypes.guess_type(src.name)[0] or "application/octet-stream"}
-    if not overwrite:
-        headers["If-None-Match"] = "*"
-    with src.open("rb") as fh:
-        r = _drive_request("PUT", url, auth, headers=headers, data=fh, timeout=DRIVE_PUT_TIMEOUT)
+    there = _drive_stat(url, auth)
+    if there and there["dir"]:
+        raise Conflict(f"{path} is a folder on the drive; nothing written")
+    if there is not None or overwrite:
+        return _drive_red(DRIVE_EDIT, {"op": "put", "url": url, "local_path": str(src),
+                                       "size": size, "sha256": _sha256(src),
+                                       "replaces": _there(there)}, auth, actor)
+    r = _drive_put_file(url, src, auth, headers={"If-None-Match": "*"})
     if r.status_code == 412:
-        raise Conflict(f"{path} already exists on the drive; nothing written "
-                       f"(overwrite to replace it)")
+        raise Conflict(f"{path} appeared on the drive just now; nothing written "
+                       f"(run it again: replacing it needs the owner's 👍)")
+    _drive_put_ok(r, path)
+    _drive_log(actor, "drive.put", path, f"uploaded {src.name} ({size} bytes) to {path}", url)
+    return f"uploaded {src.name} ({size} bytes) to {path}"
+
+
+def _drive_put_file(url: str, src: pathlib.Path, auth, *, headers: dict):
+    headers = {"Content-Type": mimetypes.guess_type(src.name)[0] or "application/octet-stream",
+               **headers}
+    with src.open("rb") as fh:                     # streamed, never read into memory
+        return _drive_request("PUT", url, auth, headers=headers, data=fh,
+                              timeout=DRIVE_PUT_TIMEOUT)
+
+
+def _drive_put_ok(r, path: str) -> None:
     if r.status_code == 409:
         raise FileNotFoundError(f"the folder for {path} does not exist on the drive")
     if r.status_code not in (200, 201, 204):
         raise RuntimeError(f"PUT {path} answered {r.status_code}")
-    verb = "uploaded" if r.status_code == 201 or not overwrite else "replaced"
-    _drive_log(actor, "drive.put", path, f"{verb} {src.name} ({size} bytes) to {path}", url)
-    return f"{verb} {src.name} ({size} bytes) to {path}"
 
 
 def drive_mkdir(url: str, *, auth, actor: str) -> str:
+    """Create a folder. Amber: it replaces nothing (an existing one is a Conflict)."""
+    auth, url = _drive_auth(auth), _drive_url(url)
     path = _drive_path(url)
     r = _drive_request("MKCOL", url, auth)
     if r.status_code == 405:
@@ -1187,45 +1314,200 @@ def drive_mkdir(url: str, *, auth, actor: str) -> str:
     return f"created folder {path}"
 
 
-def _drive_relocate(method: str, kind: str, verb: str, src_url: str, dest_url: str, *,
-                    auth, actor: str, overwrite: bool) -> str:
+def _drive_relocate(op: str, src_url: str, dest_url: str, *, auth, actor: str,
+                    overwrite: bool) -> str:
+    auth, src_url, dest_url = _drive_auth(auth), _drive_url(src_url), _drive_url(dest_url)
     src, dest = _drive_path(src_url), _drive_path(dest_url)
+    source = _drive_stat(src_url, auth)
+    if source is None:
+        raise FileNotFoundError(f"{src} is not on the drive")
+    target = _drive_stat(dest_url, auth)
+    if target is not None or overwrite:
+        return _drive_red(DRIVE_EDIT, {"op": op, "url": src_url, "dest_url": dest_url,
+                                       "size": None if source["dir"] else source["size"],
+                                       "source": _there(source), "replaces": _there(target)},
+                          auth, actor)
+    method, kind, verb = ("MOVE", "drive.move", "moved") if op == "move" else \
+        ("COPY", "drive.copy", "copied")
     r = _drive_request(method, src_url, auth,
-                       headers={"Destination": dest_url, "Overwrite": "T" if overwrite else "F"})
+                       headers={"Destination": dest_url, "Overwrite": "F"})
     if r.status_code == 412:
-        raise Conflict(f"{dest} already exists on the drive; nothing {verb} "
-                       f"(overwrite to replace it)")
+        raise Conflict(f"{dest} appeared on the drive just now; nothing {verb} "
+                       f"(run it again: replacing it needs the owner's 👍)")
+    _drive_relocate_ok(r, method, src, dest)
+    _drive_log(actor, kind, src, f"{verb} {src} to {dest}", src_url)
+    return f"{verb} {src} to {dest}"
+
+
+def _drive_relocate_ok(r, method: str, src: str, dest: str) -> None:
     if r.status_code == 404:
         raise FileNotFoundError(f"{src} is not on the drive")
     if r.status_code == 409:
         raise FileNotFoundError(f"the folder for {dest} does not exist on the drive")
     if r.status_code not in (201, 204):
         raise RuntimeError(f"{method} {src} answered {r.status_code}")
-    replaced = " (replacing what was there)" if r.status_code == 204 else ""
-    _drive_log(actor, kind, src, f"{verb} {src} to {dest}{replaced}", src_url)
-    return f"{verb} {src} to {dest}{replaced}"
 
 
 def drive_mv(src_url: str, dest_url: str, *, auth, actor: str, overwrite: bool = False) -> str:
-    return _drive_relocate("MOVE", "drive.move", "moved", src_url, dest_url,
-                           auth=auth, actor=actor, overwrite=overwrite)
+    """Move to a new path (amber), or onto something (an edit, 👍 first)."""
+    return _drive_relocate("move", src_url, dest_url, auth=auth, actor=actor, overwrite=overwrite)
 
 
 def drive_cp(src_url: str, dest_url: str, *, auth, actor: str, overwrite: bool = False) -> str:
-    return _drive_relocate("COPY", "drive.copy", "copied", src_url, dest_url,
-                           auth=auth, actor=actor, overwrite=overwrite)
+    """Copy to a new path (amber), or onto something (an edit, 👍 first)."""
+    return _drive_relocate("copy", src_url, dest_url, auth=auth, actor=actor, overwrite=overwrite)
 
 
 def drive_rm(url: str, *, auth, actor: str) -> str:
-    """Delete a file or folder. Seafile keeps it in the library's trash."""
+    """Delete a file or folder: always red, the owner's 👍 first. Seafile keeps
+    it in the library's trash."""
+    auth, url = _drive_auth(auth), _drive_url(url)
+    there = _drive_stat(url, auth)
+    if there is None:
+        raise FileNotFoundError(f"{_drive_path(url)} is not on the drive")
+    return _drive_red(DRIVE_DELETE, {"op": "delete", "url": url, "target": _there(there)},
+                      auth, actor)
+
+
+# -- red.py's side: the card, and the write after the tap ---------------------
+
+def _bytes(n) -> str:
+    if n is None:
+        return "size unknown"
+    return f"{n:,} bytes" + (f" ({n / 1e6:.1f} MB)" if n >= 1_000_000 else "")
+
+
+def _what(stat: dict | None) -> str:
+    if stat is None:
+        return "nothing is there now"
+    if stat.get("dir"):
+        return "a folder" + (f", modified {stat['modified']}" if stat.get("modified") else "")
+    return _bytes(stat.get("size")) + (f", modified {stat['modified']}" if stat.get("modified") else "")
+
+
+def drive_render(kind: str, p: dict) -> str:
+    """The card for a drive.edit or drive.delete payload. Paths come from the
+    URLs that will be used, never from a description."""
+    op = p.get("op")
+    url = _drive_url(p.get("url") or "")
     path = _drive_path(url)
-    r = _drive_request("DELETE", url, auth)
+    old = "\n\nThe old version stays in the library's file history."
+    if kind == DRIVE_DELETE:
+        if op != "delete":
+            raise ValueError("drive.delete is only for rm")
+        target = p.get("target")
+        return "\n".join([
+            "Delete from your drive?", "",
+            f"Path: {path}",
+            f"What: {_what(target)}", "",
+            "Seafile keeps it in the library's trash."])
+    if kind != DRIVE_EDIT:
+        raise ValueError(f"not a drive kind: {kind}")
+    replaces = p.get("replaces")
+    if op == "put":
+        size, local = p.get("size"), p.get("local_path")
+        if not isinstance(size, int) or not local or not p.get("sha256"):
+            raise ValueError("a drive.edit upload needs local_path, size and sha256")
+        head = "Replace a file on your drive?" if replaces else \
+            "Write a file on your drive, replacing whatever is there by then?"
+        return "\n".join([
+            head, "",
+            "Operation: upload",
+            f"Path: {path}",
+            f"Now there: {_what(replaces)}",
+            f"New file: {_bytes(size)}, from {local}"]) + (old if replaces else
+            "\n\nIf something appears there before this runs, nothing is written.")
+    if op in ("move", "copy"):
+        dest = _drive_path(_drive_url(p.get("dest_url") or ""))
+        verb = "Move" if op == "move" else "Copy"
+        source = p.get("source") or {}
+        new = "a folder" if source.get("dir") else _bytes(p.get("size"))
+        head = f"{verb} onto an existing {'folder' if (replaces or {}).get('dir') else 'file'} " \
+               f"on your drive?" if replaces else f"{verb} on your drive, replacing whatever is there by then?"
+        return "\n".join([
+            head, "",
+            f"Operation: {op}",
+            f"From: {path}",
+            f"To: {dest}",
+            f"Now at {dest}: {_what(replaces)}",
+            f"New file: {new}"]) + (old if replaces else
+            "\n\nIf something appears there before this runs, nothing is written.")
+    raise ValueError(f"unknown drive.edit operation {op!r}")
+
+
+def _drive_acting(what: str) -> tuple[str, str]:  # (user, password)
+    from . import red  # noqa: PLC0415
+    if red.acting() is None:
+        raise PermissionError(f"a drive {what} runs only inside red.execute, after the owner's 👍")
+    auth = _DRIVE_AUTH.get()
+    if auth is None:
+        # Another process holds the approval but not the password: fail closed.
+        raise PermissionError(f"the drive password was not given to this process; "
+                              f"run the {what} again from `herald drive`")
+    return auth
+
+
+def _same(now: dict | None, then: dict | None, what: str) -> None:
+    if (now is None) != (then is None) or (now and then and (
+            now.get("dir") != then.get("dir")
+            or (then.get("etag") and now.get("etag") != then.get("etag"))
+            or (not then.get("etag") and now.get("size") != then.get("size")))):
+        raise Conflict(f"{what} changed since the card was shown; nothing written. "
+                       f"Run it again for a new card.")
+
+
+def drive_perform_edit(p: dict) -> tuple[str, str]:
+    auth = _drive_acting("edit")
+    drive_render(DRIVE_EDIT, p)                    # the payload is still well formed
+    url, op, replaces = p["url"], p["op"], p.get("replaces")
+    path = _drive_path(url)
+    if op == "put":
+        src = pathlib.Path(p["local_path"])
+        if src.stat().st_size != p["size"] or _sha256(src) != p["sha256"]:
+            raise Conflict(f"{src} changed since the card was shown; nothing written. "
+                           f"Run it again for a new card.")
+        _same(_drive_stat(url, auth), replaces, path)
+        headers = {"If-Match": replaces["etag"]} if replaces and replaces.get("etag") else \
+            ({} if replaces else {"If-None-Match": "*"})
+        r = _drive_put_file(url, src, auth, headers=headers)
+        if r.status_code == 412:
+            raise Conflict(f"{path} changed since the card was shown; nothing written")
+        _drive_put_ok(r, path)
+        what = "replaced" if replaces else "wrote"
+        return (f"{what} {path} with {src.name} ({p['size']} bytes)", f"drive:{path}")
+    dest_url = p["dest_url"]
+    dest = _drive_path(dest_url)
+    _same(_drive_stat(url, auth), p.get("source"), path)
+    _same(_drive_stat(dest_url, auth), replaces, dest)
+    method, verb = ("MOVE", "moved") if op == "move" else ("COPY", "copied")
+    r = _drive_request(method, url, auth, headers={
+        "Destination": dest_url, "Overwrite": "T" if replaces else "F"})
+    if r.status_code == 412:
+        raise Conflict(f"{dest} changed since the card was shown; nothing {verb}")
+    _drive_relocate_ok(r, method, path, dest)
+    return (f"{verb} {path} to {dest}" + (", replacing what was there" if replaces else ""),
+            f"drive:{dest}")
+
+
+def drive_perform_delete(p: dict) -> tuple[str, str]:
+    auth = _drive_acting("delete")
+    drive_render(DRIVE_DELETE, p)
+    url, then = p["url"], p.get("target")
+    path = _drive_path(url)
+    now = _drive_stat(url, auth)
+    if now is None:
+        raise FileNotFoundError(f"{path} is not on the drive")
+    _same(now, then, path)
+    headers = {"If-Match": then["etag"]} if then and then.get("etag") and not then.get("dir") else {}
+    r = _drive_request("DELETE", url, auth, headers=headers)
     if r.status_code == 404:
         raise FileNotFoundError(f"{path} is not on the drive")
+    if r.status_code == 412:
+        raise Conflict(f"{path} changed since the card was shown; nothing deleted")
     if r.status_code not in (200, 204):
         raise RuntimeError(f"DELETE {path} answered {r.status_code}")
-    _drive_log(actor, "drive.delete", path, f"deleted {path} (recoverable from the library's trash)", url)
-    return f"deleted {path}"
+    return (f"deleted {path} ({'a folder' if then and then.get('dir') else _bytes((then or {}).get('size'))}; "
+            f"recoverable from the library's trash)", f"drive:{path}")
 
 
 # --------------------------------------------------------------------------

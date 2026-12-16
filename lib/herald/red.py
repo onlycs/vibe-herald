@@ -378,8 +378,33 @@ def _perform_devwork(p: dict) -> tuple[str, str]:
     return (f"queued {what} #{row['id']}: {p.get('request', '')[:80]}", f"agent:{row['id']}")
 
 
+def _render_drive_edit(p: dict) -> str:
+    from . import pimwrite  # noqa: PLC0415
+    return pimwrite.drive_render("drive.edit", p)
+
+
+def _perform_drive_edit(p: dict) -> tuple[str, str]:
+    """A put, cp or mv that replaces something on the drive. Filed only by
+    pimwrite.drive_put/cp/mv, which hold the password for this one call;
+    the write re-checks that the drive still matches the card."""
+    from . import pimwrite  # noqa: PLC0415
+    return pimwrite.drive_perform_edit(p)
+
+
+def _render_drive_delete(p: dict) -> str:
+    from . import pimwrite  # noqa: PLC0415
+    return pimwrite.drive_render("drive.delete", p)
+
+
+def _perform_drive_delete(p: dict) -> tuple[str, str]:
+    from . import pimwrite  # noqa: PLC0415
+    return pimwrite.drive_perform_delete(p)
+
+
 KINDS = {
     "mail.send": (_render_mail, _perform_mail),
+    "drive.edit": (_render_drive_edit, _perform_drive_edit),
+    "drive.delete": (_render_drive_delete, _perform_drive_delete),
     "dev.request": (_render_devwork, _perform_devwork),
     "homelab.request": (_render_devwork, _perform_devwork),
     "agent.followup": (_render_devwork, _perform_devwork),
@@ -474,6 +499,9 @@ def request(kind: str, payload: dict, *, actor: str,
         target = payload.get("repo")
     elif kind == "mail.send":
         target = payload.get("to")
+    elif kind in ("drive.edit", "drive.delete"):
+        from . import pimwrite  # noqa: PLC0415
+        target = pimwrite._drive_path(payload.get("url") or "")
     else:
         target = payload.get("target") if kind not in KINDS or kind == "github.pr" else None
     approval_id = approvals.request(actor=actor, kind=kind, target=target,

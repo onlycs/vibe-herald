@@ -52,6 +52,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import os
+import pathlib
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -89,6 +90,8 @@ class Settings:
     allowed: set = field(default_factory=set)       # rules lifted by a tap, now
 
     def mode(self, rule: str) -> str:
+        if rule == "drive":
+            return BLOCK         # no setting or tap lifts it: `herald drive` is the way
         if rule in self.allowed:
             return OFF
         m = (self.rules or {}).get(rule, BLOCK)
@@ -608,9 +611,113 @@ def rule_paths(command: str, cwd: str, s: Settings, depth: int = 0) -> list[Find
 # Entry points
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# The drive. Every DAV write to the user's Seafile drive goes through
+# lib/herald/pimwrite.py, which classifies it (create, edit, delete) and
+# puts edits and deletes on the owner's phone first (red.py `drive.edit`,
+# `drive.delete`). A session's own curl, requests or rclone against the
+# drive's WebDAV mount (/seafdav) would skip all of that, so it is refused
+# here and pointed at `herald drive`. Reads are refused too: they need the
+# password, which only the vault tap for `herald drive` hands out.
+# A tripwire like the rest: a URL assembled at runtime gets past it, and what
+# stops that is the password never being in reach of the session.
+# --------------------------------------------------------------------------
+
+DRIVE_MARK = "/seafdav"
+DAV_CLIENTS = {"rclone", "cadaver", "mount.davfs", "davfs2", "duck", "litmus", "dave"}
+_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _drive_door_dirs() -> list[str]:
+    home = os.path.expanduser(os.environ.get("HERALD_HOME", "~/.herald"))
+    return [str(_ROOT / "lib" / "herald"), str(_ROOT / "extensions" / "drive"),
+            os.path.join(home, "extensions", "drive")]
+
+
+def _rclone_drive_remotes(w: list[str]) -> set[str]:
+    """rclone remotes whose URL is the drive's WebDAV mount."""
+    conf = os.environ.get("RCLONE_CONFIG") or os.path.expanduser("~/.config/rclone/rclone.conf")
+    for i, a in enumerate(w):
+        if a == "--config" and i + 1 < len(w):
+            conf = w[i + 1]
+        elif a.startswith("--config="):
+            conf = a.split("=", 1)[1]
+    found, section = set(), None
+    try:
+        text = pathlib.Path(conf).expanduser().read_text(errors="replace")[:1_000_000]
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+        elif section and line.lower().startswith("url") and DRIVE_MARK in line.lower():
+            found.add(section)
+    for k, v in os.environ.items():           # RCLONE_CONFIG_<NAME>_URL
+        m = re.fullmatch(r"RCLONE_CONFIG_([A-Z0-9_]+)_URL", k)
+        if m and DRIVE_MARK in v.lower():
+            found.add(m.group(1).lower())
+    return found
+
+
+def _script_mentions_drive(path: str, cwd: str) -> bool:
+    full = norm(path, cwd)
+    if under(full, _drive_door_dirs()):
+        return False
+    try:
+        with open(full, "rb") as fh:
+            return DRIVE_MARK.encode() in fh.read(2_000_000).lower()
+    except OSError:
+        return False
+
+
+def _interp(p: str) -> bool:
+    return p in INTERPRETERS or bool(re.fullmatch(r"(python|pypy)[\d.]*", p))
+
+
+def rule_drive(cmds, cwd, s: Settings, raw: str = "") -> list[Finding]:
+    out = []
+    for pipeline in cmds:
+        for w in pipeline:
+            p = prog(w)
+            text = " ".join(w[1:]).lower()
+            if p in NET_TOOLS | DAV_CLIENTS and DRIVE_MARK in text:
+                out.append(Finding("drive", f"`{p}` against the drive's WebDAV ({DRIVE_MARK})"))
+            elif p == "rclone":
+                remotes = _rclone_drive_remotes(w)
+                hit = [a for a in w[1:] if ":" in a and a.split(":", 1)[0].lower() in remotes]
+                if hit:
+                    out.append(Finding("drive", f"rclone on the drive's WebDAV remote "
+                                                f"{hit[0].split(':', 1)[0]}:"))
+            elif _interp(p):
+                if DRIVE_MARK in text:
+                    out.append(Finding("drive", f"`{p}` code using the drive's WebDAV ({DRIVE_MARK})"))
+                else:
+                    scripts = [a for a in w[1:] if not a.startswith("-")][:1]
+                    if scripts and _script_mentions_drive(scripts[0], cwd):
+                        out.append(Finding("drive", f"`{p} {scripts[0]}` uses the drive's "
+                                                    f"WebDAV ({DRIVE_MARK})"))
+    for lead, body in heredocs(raw):
+        lw = argv(lead)
+        if DRIVE_MARK in body.lower() and lw and any(_interp(prog([x])) for x in lw):
+            out.append(Finding("drive", f"a script fed to `{prog(lw)}` using the drive's "
+                                        f"WebDAV ({DRIVE_MARK})"))
+    return out
+
+
+DRIVE_HELP = (
+    "Blocked: every read and write on the user's Seafile drive goes through `herald drive` "
+    "(ls, tree, find, stat, cat, get, put, mkdir, mv, cp, rm), never curl, requests, rclone "
+    "or another WebDAV client against /seafdav. `herald drive` logs creates, and puts every "
+    "replacement and delete on the user's phone for a 👍 first, showing the exact paths and "
+    "sizes. The password comes only from the vault tap for that command. Do not look for "
+    "another way to reach the drive; if `herald drive` cannot do what the user asked, tell them.")
+
+
 def check_bash(command: str, cwd: str, s: Settings) -> list[Finding]:
     cmds = all_commands(command)
     found = []
+    found += rule_drive(cmds, cwd, s, command)
     found += rule_egress(cmds, cwd, s)
     found += rule_remote_exec(cmds, cwd, s)
     found += rule_tunnels(cmds, cwd, s, command)
@@ -728,6 +835,9 @@ def verdict(findings: list[Finding], s: Settings) -> tuple[list[Finding], list[F
 
 
 def explain(block: list[Finding]) -> str:
+    drive = [f for f in block if f.rule == "drive"]
+    if drive:
+        return DRIVE_HELP + "\n  - " + "\n  - ".join(f.what for f in drive[:3])
     rules = sorted({f.rule for f in block})
     lines = [f"Blocked by Herald's safety rules ({', '.join(rules)}):"]
     lines += [f"  - {f.what}" for f in block[:5]]

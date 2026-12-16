@@ -774,6 +774,35 @@ DM3. Replies use the same timer without Herald setting it: signal-cli stores
      an incoming message's timer on the contact and puts the contact's timer on
      every message it sends there (SendHelper, 0.14.10).
 
+### The drive's DAV door (pimwrite.drive_*, red drive.edit/drive.delete)
+
+DR1. Every DAV write to the Seafile drive is in `lib/herald/pimwrite.py`, for
+     the drive extension (`$HERALD_HOME/extensions/drive`, which calls
+     `pimwrite.drive_put/mkdir/mv/cp/rm`). Classified in code after a
+     PROPFIND on the target: create (mkdir; put/cp/mv to an empty path) is
+     amber, logged, no card, and still sent with If-None-Match: * or
+     Overwrite: F so nothing that appears meanwhile is replaced; edit (put,
+     cp or mv onto something, or overwrite=True) and delete (rm) are red,
+     `drive.edit` / `drive.delete` in red.py. Reads (ls, tree, find, stat,
+     cat, get) are the extension's own.
+DR2. A red drive call is `red.run` inside pimwrite: the card is rendered from
+     the payload (operation, paths from the URLs, size of the new file, what
+     is there now) and the write runs only inside `red.execute`. After the
+     tap it checks the drive still matches the card (local file sha256,
+     source and target etag or size) and sends If-Match where DAV allows, so
+     a change in between is a Conflict, never a silent replace.
+DR3. No password is stored. `auth` arrives per call from the vault-tapped
+     environment variable (`bitwarden.use`), lives in a context variable for
+     the length of that one call, and is in no payload, approval, actions
+     row, URL, log or setting. A URL with credentials is refused. An approval
+     executed by a process without the password fails closed.
+DR4. `safety.rule_drive` (applied by tools/guard.py and herald-mcp): a
+     session's own curl/wget/httpie, WebDAV client, rclone (including a
+     remote whose rclone.conf URL is /seafdav) or interpreter code naming
+     /seafdav is refused and pointed at `herald drive`. Not in RULES: no
+     setting or `herald safety allow` tap lifts it. A tripwire: a URL built
+     at runtime passes it, which is why DR3 keeps the password out of reach.
+
 ### Reply quoting, both ways
 
 Q1. Inbound (upstream 73c058f, for Telegram, ported to Signal and Matrix):
