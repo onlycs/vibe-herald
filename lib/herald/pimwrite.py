@@ -1,10 +1,11 @@
-"""Herald's one door out to the user's mailbox, calendars, tasks and contacts.
+"""Herald's one door out to the user's mailbox, calendars, tasks, contacts and drive.
 
 Reading is spread across the collectors (`collectors/mail.py`, `calendars.py`,
 `tasks.py`, `contacts.py`) and `pim.py`/`dav.py`. Writing is not: every IMAP
 STORE, APPEND, MOVE or CREATE and every CalDAV/CardDAV PUT, DELETE or
-MKCALENDAR Herald makes is in this module, and every call here records a row in
-the `actions` table before it returns. That is what makes the amber tier --
+MKCALENDAR Herald makes, and every file the drive extension puts, moves,
+copies or deletes on the user's Seafile drive over WebDAV, is in this module,
+and every call here records a row in the `actions` table before it returns. That is what makes the amber tier --
 "reversible actions that only the user sees, never silent" -- real, because the
 dawn snapshot reads that table and the digest reports what accumulated.
 
@@ -1100,6 +1101,131 @@ def contact_set_address(con, *, actor: str, card: str, etag: str | None,
     _log(con, actor, tier, "contacts.update", who,
          f"added a home address to '{who}'", f"contact:{card}")
     return {"id": card, "etag": new_etag, **ical.vcard(new)}
+
+
+# --------------------------------------------------------------------------
+# Files on the user's Seafile drive, over WebDAV (seafdav), for the drive
+# extension ($HERALD_HOME/extensions/drive), which looks these up as
+# `pimwrite.drive_<op>` and refuses to write while one is missing. Amber: only
+# the user sees their own library, and Seafile keeps a deleted or overwritten
+# file in the library's trash and file history, so each of these can be undone
+# there. One actions row per call, after the server said yes.
+#
+# Its own login (`auth`, the extension's Seafile account), so a fresh
+# requests.Session per call rather than dav.Client, which is the Purelymail
+# DAV login. PUT, MKCOL, MOVE, COPY and DELETE only: no POST, no ACL, nothing
+# that shares a file or reaches another person.
+# --------------------------------------------------------------------------
+
+DRIVE_PUT_TIMEOUT = (TIMEOUT, 600)   # (connect, between reads): uploads can be large
+
+
+def _drive_session(auth: tuple[str, str]):
+    import requests  # noqa: PLC0415 -- only the drive needs it at import time
+    s = requests.Session()
+    s.auth = tuple(auth)
+    return s
+
+
+def _drive_path(url: str) -> str:
+    return urllib.parse.unquote(urlsplit(url).path) or "/"
+
+
+def _drive_request(method: str, url: str, auth, *, headers: dict | None = None,
+                   data=None, timeout=TIMEOUT):
+    s = _drive_session(auth)
+    try:
+        r = s.request(method, url, headers=headers or {}, data=data, timeout=timeout,
+                      allow_redirects=False)
+    finally:
+        s.close()
+    if r.status_code == 401:
+        raise PermissionError("drive login failed; check the Seafile account and password")
+    if r.status_code == 403:
+        raise PermissionError(f"the drive refused {method} {_drive_path(url)} (403)")
+    return r
+
+
+def _drive_log(actor: str, kind: str, path: str, summary: str, url: str) -> None:
+    with db.session() as con:
+        _log(con, actor, "amber", kind, path, summary, f"drive:{url}")
+
+
+def drive_put(url: str, local_path, *, auth, actor: str, overwrite: bool = False) -> str:
+    """Upload one file, streamed. Without `overwrite` it is a create
+    (`If-None-Match: *`): a file already there is a Conflict and is left alone."""
+    src = pathlib.Path(local_path)
+    size = src.stat().st_size                      # FileNotFoundError before connecting
+    path = _drive_path(url)
+    headers = {"Content-Type": mimetypes.guess_type(src.name)[0] or "application/octet-stream"}
+    if not overwrite:
+        headers["If-None-Match"] = "*"
+    with src.open("rb") as fh:
+        r = _drive_request("PUT", url, auth, headers=headers, data=fh, timeout=DRIVE_PUT_TIMEOUT)
+    if r.status_code == 412:
+        raise Conflict(f"{path} already exists on the drive; nothing written "
+                       f"(overwrite to replace it)")
+    if r.status_code == 409:
+        raise FileNotFoundError(f"the folder for {path} does not exist on the drive")
+    if r.status_code not in (200, 201, 204):
+        raise RuntimeError(f"PUT {path} answered {r.status_code}")
+    verb = "uploaded" if r.status_code == 201 or not overwrite else "replaced"
+    _drive_log(actor, "drive.put", path, f"{verb} {src.name} ({size} bytes) to {path}", url)
+    return f"{verb} {src.name} ({size} bytes) to {path}"
+
+
+def drive_mkdir(url: str, *, auth, actor: str) -> str:
+    path = _drive_path(url)
+    r = _drive_request("MKCOL", url, auth)
+    if r.status_code == 405:
+        raise Conflict(f"{path} already exists on the drive")
+    if r.status_code == 409:
+        raise FileNotFoundError(f"the parent folder of {path} does not exist on the drive")
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"MKCOL {path} answered {r.status_code}")
+    _drive_log(actor, "drive.mkdir", path, f"created folder {path}", url)
+    return f"created folder {path}"
+
+
+def _drive_relocate(method: str, kind: str, verb: str, src_url: str, dest_url: str, *,
+                    auth, actor: str, overwrite: bool) -> str:
+    src, dest = _drive_path(src_url), _drive_path(dest_url)
+    r = _drive_request(method, src_url, auth,
+                       headers={"Destination": dest_url, "Overwrite": "T" if overwrite else "F"})
+    if r.status_code == 412:
+        raise Conflict(f"{dest} already exists on the drive; nothing {verb} "
+                       f"(overwrite to replace it)")
+    if r.status_code == 404:
+        raise FileNotFoundError(f"{src} is not on the drive")
+    if r.status_code == 409:
+        raise FileNotFoundError(f"the folder for {dest} does not exist on the drive")
+    if r.status_code not in (201, 204):
+        raise RuntimeError(f"{method} {src} answered {r.status_code}")
+    replaced = " (replacing what was there)" if r.status_code == 204 else ""
+    _drive_log(actor, kind, src, f"{verb} {src} to {dest}{replaced}", src_url)
+    return f"{verb} {src} to {dest}{replaced}"
+
+
+def drive_mv(src_url: str, dest_url: str, *, auth, actor: str, overwrite: bool = False) -> str:
+    return _drive_relocate("MOVE", "drive.move", "moved", src_url, dest_url,
+                           auth=auth, actor=actor, overwrite=overwrite)
+
+
+def drive_cp(src_url: str, dest_url: str, *, auth, actor: str, overwrite: bool = False) -> str:
+    return _drive_relocate("COPY", "drive.copy", "copied", src_url, dest_url,
+                           auth=auth, actor=actor, overwrite=overwrite)
+
+
+def drive_rm(url: str, *, auth, actor: str) -> str:
+    """Delete a file or folder. Seafile keeps it in the library's trash."""
+    path = _drive_path(url)
+    r = _drive_request("DELETE", url, auth)
+    if r.status_code == 404:
+        raise FileNotFoundError(f"{path} is not on the drive")
+    if r.status_code not in (200, 204):
+        raise RuntimeError(f"DELETE {path} answered {r.status_code}")
+    _drive_log(actor, "drive.delete", path, f"deleted {path} (recoverable from the library's trash)", url)
+    return f"deleted {path}"
 
 
 # --------------------------------------------------------------------------
